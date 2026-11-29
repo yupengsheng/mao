@@ -1511,3 +1511,41 @@ describe('PromptEngine 运行身份（技术方案 2026-11-04）', () => {
     expect(request.messages[1].content as string).toContain('review-by-7');
   });
 });
+
+describe('PromptEngine 任务台账请求副本注入', () => {
+  function makeEngine(): PromptEngine {
+    return new PromptEngine(
+      { hasSkill: () => false, getAllNames: () => [], getAllDocuments: () => [] } as never,
+      { getWorkspaceRoot: () => '/tmp' } as never,
+      RuntimeDataResolver.forTest('/tmp/runtime', '/tmp/home'),
+      { getByUserIdAndName: async () => null } as never,
+      { getUserSkillDocuments: () => [] } as never,
+    );
+  }
+
+  it('仅追加请求副本尾部，不落库且 system 前缀保持不变', async () => {
+    const context = new AgentExecutionContext();
+    context.sessionId = 9;
+    context.messages = [{ role: 'user', content: '继续执行' }];
+    context.todoStateNotice = '当前任务台账：0/1。';
+    const originalMessages = context.messages.map((message) => ({ ...message }));
+    const engine = makeEngine();
+    const first = await engine.buildRequest(context);
+    context.todoStateNotice = '当前任务台账：1/1。';
+    const second = await engine.buildRequest(context);
+
+    expect(context.messages).toEqual(originalMessages);
+    expect(first.messages[0]).toEqual(second.messages[0]);
+    expect(first.messages[first.messages.length - 1]?.content).toContain('<system-notice>');
+    expect(second.messages[second.messages.length - 1]?.content).toContain('1/1');
+    expect(second.messages.slice(0, -1)).toEqual(first.messages.slice(0, -1));
+  });
+
+  it('无 notice 时不追加请求消息', async () => {
+    const context = new AgentExecutionContext();
+    context.sessionId = 10;
+    context.messages = [{ role: 'user', content: '普通问题' }];
+    const request = await makeEngine().buildRequest(context);
+    expect(request.messages[request.messages.length - 1]?.content).toBe('普通问题');
+  });
+});

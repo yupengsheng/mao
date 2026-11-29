@@ -51,3 +51,33 @@ describe('SessionHistoryLoader 归档提示身份口径（技术方案 2026-11-0
     );
   });
 });
+
+describe('SessionHistoryLoader 任务台账恢复', () => {
+  it('执行开始或压缩重载 applyHistory 都从 SessionTodoMapper 重建 notice，查询失败清空旧值', async () => {
+    const mapper = { listBySession: vi.fn(async () => [
+      { id: 1, sessionId: 11, content: '保留任务', status: 'in_progress', sortOrder: 0 },
+    ]) };
+    const sessionService = {
+      getLastUserMessage: vi.fn(async () => null),
+      getPreviousUserStamp: vi.fn(async () => null),
+    };
+    const contextManager = {
+      prependSessionSummary: vi.fn(() => [{ role: 'user', content: 'summary' }]),
+    };
+    const loader = new SessionHistoryLoader(
+      sessionService as never,
+      contextManager as never,
+      { buildArchiveHint: () => null } as never,
+      mapper as never,
+    );
+    const context = contextOf(17, 17);
+    context.todoStateNotice = '旧值';
+    await loader.applyHistory(context, 'summary', EMPTY_HISTORY);
+    expect(context.todoStateNotice).toContain('#1 in_progress 保留任务');
+    expect(mapper.listBySession).toHaveBeenCalledWith(11);
+
+    mapper.listBySession.mockRejectedValueOnce(new Error('db down'));
+    await loader.applyHistory(context, 'summary', EMPTY_HISTORY);
+    expect(context.todoStateNotice).toBeNull();
+  });
+});

@@ -1486,4 +1486,253 @@ describe('AgentLoop', () => {
     expect(toolDispatcher.dispatchInvocation).toHaveBeenCalledTimes(16);
     expect(ctx.noProgressNotices).toEqual([]);
   });
+
+  describe('任务台账 notice 刷新', () => {
+    function stubToolThenDoneWithCapture(notices: Array<string | null>): void {
+      let call = 0;
+      promptEngine.buildRequest.mockImplementation(async (ctx: AgentExecutionContext) => {
+        notices.push(ctx.todoStateNotice);
+        return { messages: [], stream: true };
+      });
+      llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+        if (call++ === 0) {
+          callback.onChunk(toolChunk({
+            id: 'todo-call-1',
+            function: { name: 'task_update', arguments: '{"items":[{"id":1,"status":"completed"}]}' },
+          }));
+          callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+        } else {
+          callback.onChunk(contentChunk(null, 'done'));
+          callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+        }
+      });
+    }
+
+    function prepareTodoRun(): { ctx: AgentExecutionContext; notices: Array<string | null> } {
+      const ctx = context();
+      ctx.tools = [namedTool('task_update')];
+      const notices: Array<string | null> = [];
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(42);
+      return { ctx, notices };
+    }
+
+    it('task_* 成功后刷新下一请求，且 notice 不进入 context.messages 或落库', async () => {
+      const { ctx, notices } = prepareTodoRun();
+      ctx.todoStateNotice = '旧台账';
+      const p = persistence();
+      toolDispatcher.dispatchInvocation.mockResolvedValue(toolResult(JSON.stringify({
+        todos: [{ id: 1, sessionId: 11, content: '完成实现', status: 'completed', sortOrder: 0 }],
+      })));
+      stubToolThenDoneWithCapture(notices);
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      expect(notices).toEqual(['旧台账', '任务台账：1/1 已完成。']);
+      expect(ctx.todoStateNotice).toBe('任务台账：1/1 已完成。');
+      expect(JSON.stringify(ctx.messages)).not.toContain('当前任务台账');
+      expect(JSON.stringify(p.onSaveToolMessage.mock.calls)).not.toContain('当前任务台账');
+    });
+
+    it('task_delete 返回 todos[] 时清除旧 notice', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('task_delete')];
+      ctx.todoStateNotice = '幽灵台账';
+      const notices: Array<string | null> = [];
+      promptEngine.buildRequest.mockImplementation(async (current: AgentExecutionContext) => {
+        notices.push(current.todoStateNotice);
+        return { messages: [], stream: true };
+      });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(42);
+      toolDispatcher.dispatchInvocation.mockResolvedValue(toolResult(JSON.stringify({ todos: [], message: '已删除 1 个事项' })));
+      let call = 0;
+      llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+        if (call++ === 0) {
+          callback.onChunk(toolChunk({ id: 'delete-1', function: { name: 'task_delete', arguments: '{"items":[{"id":1}]}' } }));
+          callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+        } else {
+          callback.onChunk(contentChunk(null, 'done'));
+          callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+        }
+      });
+
+      await agentLoop.execute(ctx, listener(), persistence());
+
+      expect(notices).toEqual(['幽灵台账', null]);
+      expect(ctx.todoStateNotice).toBeNull();
+    });
+
+    it('task_* 错误结果和非 task 工具都保留旧 notice', async () => {
+      const cases: Array<{ name: string; status: 'error' | 'success'; content: string }> = [
+        { name: 'task_update', status: 'error', content: JSON.stringify({ error: '无效的待办事项 ID: 9' }) },
+        { name: 'read_file', status: 'success', content: JSON.stringify({ content: 'file' }) },
+      ];
+      for (const current of cases) {
+        const ctx = context();
+        ctx.tools = [namedTool(current.name)];
+        ctx.todoStateNotice = '保留台账';
+        const notices: Array<string | null> = [];
+        promptEngine.buildRequest.mockImplementation(async (currentContext: AgentExecutionContext) => {
+          notices.push(currentContext.todoStateNotice);
+          return { messages: [], stream: true };
+        });
+        backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+        stubActiveContext(42);
+        toolDispatcher.dispatchInvocation.mockResolvedValue(toolResult(current.content, current.status));
+        let call = 0;
+        llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+          if (call++ === 0) {
+            callback.onChunk(toolChunk({ id: `call-${current.name}`, function: { name: current.name, arguments: '{}' } }));
+            callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+          } else {
+            callback.onChunk(contentChunk(null, 'done'));
+            callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+          }
+        });
+
+        await agentLoop.execute(ctx, listener(), persistence());
+        expect(notices).toEqual(['保留台账', '保留台账']);
+        expect(ctx.todoStateNotice).toBe('保留台账');
+      }
+    });
+
+    it('同批多个 task_* 按 dispatch 顺序串行，最终 notice 不被旧快照覆盖', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('task_update'), namedTool('task_delete')];
+      ctx.todoStateNotice = '旧台账';
+      const notices: Array<string | null> = [];
+      const order: string[] = [];
+      promptEngine.buildRequest.mockImplementation(async (current: AgentExecutionContext) => {
+        notices.push(current.todoStateNotice);
+        return { messages: [], stream: true };
+      });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(42);
+      toolDispatcher.dispatchInvocation.mockImplementation(async (input: { toolName: string }) => {
+        order.push(`${input.toolName}:start`);
+        await Promise.resolve();
+        order.push(`${input.toolName}:end`);
+        if (input.toolName === 'task_update') {
+          return toolResult(JSON.stringify({ todos: [{ id: 1, sessionId: 11, content: '旧任务', status: 'pending', sortOrder: 0 }] }));
+        }
+        return toolResult(JSON.stringify({ todos: [] }));
+      });
+      let call = 0;
+      llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+        if (call++ === 0) {
+          callback.onChunk(toolChunk({ id: 'update-1', function: { name: 'task_update', arguments: '{}' } }));
+          callback.onChunk(toolChunk({ id: 'delete-1', function: { name: 'task_delete', arguments: '{}' } }));
+          callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+        } else {
+          callback.onChunk(contentChunk(null, 'done'));
+          callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+        }
+      });
+
+      await agentLoop.execute(ctx, listener(), persistence());
+
+      expect(order).toEqual([
+        'task_update:start', 'task_update:end', 'task_delete:start', 'task_delete:end',
+      ]);
+      expect(notices).toEqual(['旧台账', null]);
+      expect(ctx.todoStateNotice).toBeNull();
+    });
+
+    it('取消首个 task_* 后不派发排队 task，沿用取消收尾而非普通失败', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('task_update'), namedTool('task_delete')];
+      const l = listener();
+      const p = persistence();
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(42);
+      const flag = agentLoop.registerCancelFlag(11);
+      let firstStarted!: () => void;
+      let releaseFirst!: () => void;
+      const firstStartedPromise = new Promise<void>((resolve) => { firstStarted = resolve; });
+      const firstReleasePromise = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      toolDispatcher.dispatchInvocation.mockImplementation(async (input: { toolName: string }) => {
+        if (input.toolName === 'task_delete') throw new Error('queued task must not dispatch');
+        firstStarted();
+        await firstReleasePromise;
+        return toolResult(JSON.stringify({ todos: [{ id: 1, sessionId: 11, content: '任务', status: 'pending', sortOrder: 0 }] }));
+      });
+      llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+        callback.onChunk(toolChunk({ id: 'update-1', function: { name: 'task_update', arguments: '{}' } }));
+        callback.onChunk(toolChunk({ id: 'delete-1', function: { name: 'task_delete', arguments: '{}' } }));
+        callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+      });
+
+      const execution = agentLoop.execute(ctx, l, p);
+      await firstStartedPromise;
+      flag.set(true);
+      releaseFirst();
+      await expect(execution).resolves.toBeUndefined();
+
+      expect(toolDispatcher.dispatchInvocation).toHaveBeenCalledTimes(1);
+      expect(toolDispatcher.dispatchInvocation.mock.calls[0][0].toolName).toBe('task_update');
+      expect(l.onError).not.toHaveBeenCalled();
+      expect(l.onMessageEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('混合 task、shell、wait 工具时非 task 立即并行，task 按原顺序串行且结果顺序不变', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('task_update'), namedTool('shell'), namedTool('wait_subagents'), namedTool('task_delete')];
+      ctx.todoStateNotice = '旧台账';
+      const l = listener();
+      const notices: Array<string | null> = [];
+      const order: string[] = [];
+      promptEngine.buildRequest.mockImplementation(async (current: AgentExecutionContext) => {
+        notices.push(current.todoStateNotice);
+        return { messages: [], stream: true };
+      });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(42);
+      let taskStarted!: () => void;
+      let releaseTask!: () => void;
+      const taskStartedPromise = new Promise<void>((resolve) => { taskStarted = resolve; });
+      const taskReleasePromise = new Promise<void>((resolve) => { releaseTask = resolve; });
+      toolDispatcher.dispatchInvocation.mockImplementation(async (input: { toolName: string }) => {
+        order.push(`${input.toolName}:start`);
+        if (input.toolName === 'task_update') {
+          taskStarted();
+          await taskReleasePromise;
+          order.push('task_update:end');
+          return toolResult(JSON.stringify({ todos: [{ id: 1, sessionId: 11, content: '任务', status: 'pending', sortOrder: 0 }] }));
+        }
+        await Promise.resolve();
+        order.push(`${input.toolName}:end`);
+        if (input.toolName === 'task_delete') return toolResult(JSON.stringify({ todos: [] }));
+        return toolResult(JSON.stringify({ ok: true }));
+      });
+      let call = 0;
+      llmAdapter.stream.mockImplementation(async (_request: unknown, _config: unknown, callback: StreamCallback) => {
+        if (call++ === 0) {
+          callback.onChunk(toolChunk({ id: 'task-1', function: { name: 'task_update', arguments: '{}' } }));
+          callback.onChunk(toolChunk({ id: 'shell-1', function: { name: 'shell', arguments: '{}' } }));
+          callback.onChunk(toolChunk({ id: 'wait-1', function: { name: 'wait_subagents', arguments: '{}' } }));
+          callback.onChunk(toolChunk({ id: 'task-2', function: { name: 'task_delete', arguments: '{}' } }));
+          callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+        } else {
+          callback.onChunk(contentChunk(null, 'done'));
+          callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+        }
+      });
+
+      const execution = agentLoop.execute(ctx, l, persistence());
+      await taskStartedPromise;
+      expect(order).toContain('shell:start');
+      expect(order).toContain('wait_subagents:start');
+      expect(order).not.toContain('task_delete:start');
+      releaseTask();
+      await execution;
+
+      expect(order.indexOf('task_update:end')).toBeLessThan(order.indexOf('task_delete:start'));
+      expect(l.onToolCallResult.mock.calls.map((call) => call[0])).toEqual(['task-1', 'shell-1', 'wait-1', 'task-2']);
+      expect(notices).toEqual(['旧台账', null]);
+      expect(ctx.todoStateNotice).toBeNull();
+    });
+  });
 });

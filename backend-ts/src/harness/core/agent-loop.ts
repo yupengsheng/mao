@@ -31,6 +31,7 @@ import type { Tool } from '../tool/tool.js';
 import type { ShellSessionManager } from '../shell/shell-session-manager.js';
 import type { McpClientManager } from '../mcp/mcp-client-manager.js';
 import { NoProgressGuard, NoProgressLoopException } from './no-progress-guard.js';
+import { noticeFromTaskToolResult } from './todo-state-notice.js';
 import type { InFlightToolRegistry } from './in-flight-tool-registry.js';
 
 /**
@@ -39,6 +40,7 @@ import type { InFlightToolRegistry } from './in-flight-tool-registry.js';
  * 每个工具轮都会重试一次全量历史压缩（40MB × 轮数），成本随工具轮数放大。
  */
 const MAX_PAYLOAD_COMPACTION_ATTEMPTS = 2;
+const TASK_TOOL_NAMES = new Set(['task_create', 'task_update', 'task_list', 'task_delete']);
 
 export interface MessagePersistenceCallback {
   onSaveAssistantMessage(
@@ -734,6 +736,7 @@ export class AgentLoop {
       const tc = pendingCalls[0];
       const result = await runOne(tc);
       const rawResult = result.content;
+      this.observeTodoStateNotice(tc, result, context);
       const toolSave = this.processToolResult(rawResult, tc, context, result.approvalMark);
       if (cancelFlag?.get()) return;
       tc.summary = ToolResultSummarizer.summarize(
@@ -748,12 +751,29 @@ export class AgentLoop {
     }
 
     if (cancelFlag?.get()) return;
-    const results = await Promise.all(pendingCalls.map((tc) => runOne(tc)));
+    const taskChain = { tail: Promise.resolve() };
+    const results = pendingCalls.map((tc) => {
+      const isTask = TASK_TOOL_NAMES.has(tc.function?.name ?? '');
+      if (!isTask) return runOne(tc);
+      const current = taskChain.tail.then(async () => {
+        if (cancelFlag?.get()) {
+          return null;
+        }
+        return runOne(tc);
+      });
+      taskChain.tail = current.then(() => undefined);
+      return current;
+    });
+    const resolvedResults = await Promise.all(results);
     if (cancelFlag?.get()) return;
+    // A task skipped after cancellation has no result to persist; the outer execute path
+    // observes the same cancel flag and performs rollback/abort instead of treating it as failure.
+    if (resolvedResults.some((result) => result == null)) return;
     for (let i = 0; i < pendingCalls.length; i++) {
       const tc = pendingCalls[i];
-      const result = results[i];
+      const result = resolvedResults[i]!;
       const rawResult = result.content;
+      this.observeTodoStateNotice(tc, result, context);
       const toolSave = this.processToolResult(rawResult, tc, context, result.approvalMark);
       tc.summary = ToolResultSummarizer.summarize(
         tc.function?.name ?? '', tc.function?.arguments ?? '', toolSave.content,
@@ -764,6 +784,13 @@ export class AgentLoop {
       pendingToolSaves.push(toolSave);
       this.observeNoProgress(noProgress, tc, toolSave, context);
     }
+  }
+
+  private observeTodoStateNotice(tc: ToolCall, result: ToolResult, context: AgentExecutionContext): void {
+    if (result.status !== 'success') return;
+    const parsed = noticeFromTaskToolResult(tc.function?.name ?? '', result.content);
+    // 外层 null 表示解析失败/错误结果，保留旧值；成功返回 null 表示台账已清空，必须清除。
+    if (parsed != null) context.todoStateNotice = parsed.notice;
   }
 
   /** 把本轮每个已落库的工具结果交给无进展 guard（含图片附件，保证与历史重放同源）。 */

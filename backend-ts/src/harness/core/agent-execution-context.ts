@@ -108,6 +108,8 @@ export class AgentExecutionContext {
    * 压缩前后都为 null 会让 resetFrom 被跳过，运行时 streak 与重放结果分叉。
    */
   noProgressEpoch = 0;
+  /** 当前任务台账的请求期 notice；null 表示没有可注入的待办状态，不落库。 */
+  todoStateNotice: string | null = null;
   agentsMdContent?: string | null;
 
   addUserMessage(content: string | ContentPart[]): void {

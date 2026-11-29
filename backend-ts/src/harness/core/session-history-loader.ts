@@ -9,6 +9,8 @@ import { MessageHistoryNormalizer } from './message-history-normalizer.js';
 import { PersistedChatMessage } from './persisted-chat-message.js';
 import { ToolAttachmentLoader } from './tool-attachment-loader.js';
 import { scanNoProgressNotices } from './no-progress-notice.js';
+import { buildTodoStateNotice } from './todo-state-notice.js';
+import type { SessionTodoMapper } from '../todo/session-todo.mapper.js';
 import { harnessLog } from '../log.js';
 
 export interface HistorySnapshot {
@@ -22,6 +24,7 @@ export class SessionHistoryLoader {
     private readonly sessionService: SessionService,
     private readonly contextManager: ContextManager,
     private readonly compactionArchiveService: CompactionArchiveService,
+    private readonly sessionTodoMapper: SessionTodoMapper | null = null,
   ) {}
 
   async loadHistoryAfterBoundary(sessionId: number, boundary: number): Promise<HistorySnapshot> {
@@ -72,6 +75,18 @@ export class SessionHistoryLoader {
     context.noProgressNotices = noProgress.notices;
     context.noProgressTail = noProgress.tail;
     context.noProgressEpoch += 1;
+    context.todoStateNotice = await this.resolveTodoStateNotice(context);
+  }
+
+  private async resolveTodoStateNotice(context: AgentExecutionContext): Promise<string | null> {
+    if (context.sessionId == null || this.sessionTodoMapper == null) return null;
+    try {
+      return buildTodoStateNotice(await this.sessionTodoMapper.listBySession(context.sessionId));
+    } catch (error) {
+      harnessLog('warn',
+        `Failed to rebuild todo state notice for session ${context.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
   }
 
   private async resolveLatestUserMessage(

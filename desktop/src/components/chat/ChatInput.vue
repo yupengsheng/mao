@@ -197,6 +197,7 @@ import { insertPlainParagraphs } from './paste-insert'
 import { convertHtmlToMarkdown, ensureHtmlConverter, shouldConvertHtmlPaste } from '../../utils/html-to-markdown'
 import ImageAnnotatorDialog from './ImageAnnotatorDialog.vue'
 import { fileEntriesOf, hasWorkspaceDragPayload, parseWorkspaceDrag } from '../../utils/workspaceDrag'
+import { coerceDraftHtml, resolveDraftHtml } from './draft-html'
 
 const props = withDefaults(defineProps<{
   disabled?: boolean
@@ -396,7 +397,11 @@ const dynamicPlaceholder = computed(() => {
   return props.placeholder
 })
 
-// ===== Editor =====
+// useEditor 注册的卸载钩子会先销毁编辑器；本钩子必须在 useEditor 之前注册，
+// 才能在销毁前拿到真实 HTML。底部 onBeforeUnmount 只做销毁后的清理。
+onBeforeUnmount(() => {
+  saveDraft(props.draftKey)
+})
 
 const editor = useEditor({
   editable: !props.disabled,
@@ -608,19 +613,26 @@ const {
 
 // ===== Draft (per-session input draft) =====
 
-function buildCurrentDraft(): DraftEntry {
-  let html = editorContent.value || ''
+function buildCurrentDraft(key?: string | null): DraftEntry {
+  const plainText = editorContent.value
+  const current = draftStore.getDraft(key || '')
+  let liveHtml: string | null = null
   const ed = editor.value
-  if (ed) {
+  if (ed && !ed.isDestroyed) {
     try {
-      if (!ed.isDestroyed) html = ed.getHTML()
+      liveHtml = ed.getHTML()
     } catch {
-      // 卸载过程中 schema 可能已空，回退纯文本
+      // 编辑器在卸载边界失效时，resolveDraftHtml 会选择同文旧 HTML 或安全转换。
     }
   }
   return {
-    html,
-    text: editorContent.value,
+    html: resolveDraftHtml({
+      liveHtml,
+      plainText,
+      storedHtml: current?.html,
+      storedText: current?.text,
+    }),
+    text: plainText,
     files: pendingFiles.value.map((item) => ({ ...item })),
     quotes: replyQuotes.value.map(quote => ({ ...quote })),
   }
@@ -629,7 +641,7 @@ function buildCurrentDraft(): DraftEntry {
 /** 将当前输入内容写入草稿槽位；key 为空或已被显式清除时跳过 */
 function saveDraft(key?: string | null) {
   if (!key || draftStore.isCleared(key)) return
-  draftStore.setDraft(key, buildCurrentDraft())
+  draftStore.setDraft(key, buildCurrentDraft(key))
 }
 
 /**
@@ -640,7 +652,7 @@ function restoreDraft(key?: string | null) {
   if (!editor.value) return
   const d = key ? draftStore.getDraft(key) : undefined
   if (d) {
-    editor.value.commands.setContent(d.html || '')
+    editor.value.commands.setContent(coerceDraftHtml(d.html || '', d.text || ''))
     editorContent.value = d.text
     // 浅拷贝隔离 store 快照：移除待发文件时的 splice/revoke 不影响草稿槽位
     pendingFiles.value = d.files.map((item) => ({ ...item }))
@@ -1090,7 +1102,8 @@ function clearInput() {
   replyQuotes.value = []
   pendingFiles.value.forEach((item) => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
   pendingFiles.value = []
-  // 发送成功清空输入时同步清除对应草稿
+  // 发送成功清空输入时同步清除对应草稿。卸载时仍按当前文本、附件和引用保存；
+  // setDraft 对空稿会删除条目，isCleared 则拦截删除类清除后的晚到保存。
   if (props.draftKey) draftStore.clearDraft(props.draftKey)
 }
 
@@ -1135,12 +1148,7 @@ onBeforeUnmount(() => {
   }
   // 关闭面板并清理文件搜索防抖，避免卸载后的异步结果回写。
   panels.closeAll()
-  // 兜底保存当前草稿（覆盖 KeepAlive 淘汰 / 路由离开）
-  try {
-    saveDraft(props.draftKey)
-  } catch {
-    // 编辑器已随父级卸载时 getHTML 可能抛错，不能阻断路由切换
-  }
+  // 草稿已在 useEditor destroy 之前写入。这里再写会撞上已销毁的编辑器，把换行存成纯文本。
   const entry = props.draftKey ? draftStore.getDraft(props.draftKey) : undefined
   // 预览 URL 所有权已随草稿转移：仍有草稿条目时不 revoke，避免切回后预览失效
   if (!entry) {
