@@ -18,6 +18,8 @@
 
 首次启动弹原生对话框填写服务器地址（仅 `https` 根地址，缺协议自动补、带路径会被拒），确认前请求 `<地址>/api/v1/health` 并校验响应体 `code == 0`（只认真 Mao 后端，静态站点不算），失败原地报错；保存进 SharedPreferences（`mao_server`）后用新地址重建 Activity。登录页底部显示当前地址，并提供「更换服务器」入口；首屏加载超过 8s 时遮罩上除「重新连接」外也给出「更换服务器」，地址填错不必重装 APK。
 
+飞书 OAuth 在安卓系统浏览器完成后，成功页提供 `mao://return` 链接返回 Mao App；AndroidManifest 的 `MainActivity` 使用 `singleTask` 并注册 `VIEW` / `DEFAULT` / `BROWSABLE` 的 `mao` scheme。深链只负责把已有 App 拉回前台，不携带认证参数；登录状态仍由 App 内飞书轮询完成。该原生壳改动需重新安装/打包 APK 才会生效，旧版 App 或链接无法唤起时可手动切回。
+
 - `MainActivity` 覆盖 `BridgeActivity.load()`：有地址就用「复制 assets 配置、只替换 `server.url` 的 `CapConfig`」启动 bridge；没有地址先弹框、**不创建 bridge**（不加载任何远端页面）。
 - 「更换服务器」走自研 `MaoServer` 插件（`get` / `open`）→ `promptServerChange()` → `recreate()`，重建后 `load()` 自然读到新地址。
 - 相关文件：`MaoServerAddress.java`、`MaoServerPlugin.java`、`MainActivity` 的 `load()` / `showServerDialog()`；前端入口 `desktop/src/utils/nativeServer.ts` + `LoginView.vue`。

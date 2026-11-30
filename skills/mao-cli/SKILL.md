@@ -38,6 +38,8 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 任务通知邮件渠道（SMTP 配置 / 用户选邮件推送） | [reference/settings.md](reference/settings.md#邮件通知配置notifyemail0.0.318-起) |
 | Electron LOCAL、工具审批、LOCAL 附件、托盘/通知/快捷键、打包与自动更新 | [reference/electron.md](reference/electron.md) |
 | 安卓壳、远程前端、APK OTA | [reference/android.md](reference/android.md) |
+| 审批规则（工具「总是允许」） | [reference/approval-rule.md](reference/approval-rule.md) |
+| 每日运营摘要（偏好与试发） | [reference/digest.md](reference/digest.md) |
 | iOS 壳、远程前端、Xcode 签名与 TestFlight / Ad Hoc 分发 | [reference/ios.md](reference/ios.md) |
 | 终端对话客户端 mao-agent（含常驻本地执行端 `local --serve`） | [reference/mao-agent.md](reference/mao-agent.md) |
 | Web 页面嵌入对话浮窗（Embed SDK 接入，含管理后台内置浮窗助手） | [reference/embed-sdk.md](reference/embed-sdk.md)（设计细节见仓库 [docs/plan/2026-09-04-embed-sdk-technical-design.md](../../docs/plan/2026-09-04-embed-sdk-technical-design.md)；管理后台接入见 [docs/plan/2026-10-16-admin-embed-chat-technical-design.md](../../docs/plan/2026-10-16-admin-embed-chat-technical-design.md)） |
@@ -51,6 +53,8 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 - 登录并缓存 JWT；查询/配置用户、角色、Agent、模型（含价格）、Skill、会话元数据、文件诊断、定时任务、微信、MCP、审计等
 - 管理开放接口：API Token、入站 Webhook 触发器、出站事件订阅的 CRUD（见 [reference/open-api.md](reference/open-api.md)）
 - 管理信号哨兵：定时探测外部接口、变化触发 Agent 的 CRUD / 启停 / 轮询记录 / 试运行，以及管理端只读清单 `admin-list`（需 `signal:read`，见 [reference/signal-watcher.md](reference/signal-watcher.md)）
+- 管理工具审批规则：本人规则增删改查、启停、会话级规则提升，以及管理端只读清单（见 [reference/approval-rule.md](reference/approval-rule.md)）
+- 配置每日运营摘要：读取 / 修改本人偏好，按 `Asia/Shanghai` 时间立即试发昨日摘要（见 [reference/digest.md](reference/digest.md)）
 - 管理自定义 HTTP 工具：清单 / 新建 / 编辑 / 启停 / 删除 / 试运行与调用统计（需 `http_tool:read` / `http_tool:write`，见 [reference/http-tool.md](reference/http-tool.md)）
 - 管理用量预算：全局 / 用户 / Agent 月度预算，金额或 token 口径，超额提醒或拦截（见 [reference/budget.md](reference/budget.md)）
 - 管理三级 Shell 环境变量：用户 `env user`、工作区 `env workspace`、系统全局 `env system`（见 [reference/env.md](reference/env.md)）

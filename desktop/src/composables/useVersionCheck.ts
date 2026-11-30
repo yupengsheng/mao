@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { isAndroidCapacitor } from '../utils/capacitor'
 import { safeSetItem } from '../utils/safe-storage'
 
@@ -9,7 +9,6 @@ const APP_UPDATE_CHECK_INTERVAL = 60_000
 /* ---- 安卓 OTA（原生壳 APK）---- */
 const _apiBase = import.meta.env.VITE_API_BASE_URL || ''  // e.g. https://mao.yupengsheng.cn/api/v1
 const ANDROID_MANIFEST_URL = _apiBase ? _apiBase.replace(/\/api\/v1\/?$/, '/uploads/releases/android-latest.json') : '/uploads/releases/android-latest.json'
-const IGNORED_VERSION_KEY = 'mao_android_ignored_version_code'
 
 /** 旧版内嵌资源包（localhost）；远程加载后与 Web/Electron 一致 */
 function isAndroidCapacitorLocalBundle(): boolean {
@@ -152,7 +151,7 @@ export function useVersionCheck() {
       appUpdaterStarted = true
       void checkAndroidUpdate()
       appUpdateTimer = setInterval(() => {
-        if (!appUpdateAvailable.value && !appUpdateDownloaded.value && appUpdateStatus.value !== 'downloading') {
+        if (!appUpdateDownloaded.value && appUpdateStatus.value !== 'downloading') {
           void checkAndroidUpdate()
         }
       }, APP_UPDATE_CHECK_INTERVAL)
@@ -284,13 +283,7 @@ export function useVersionCheck() {
       }
 
       if (manifest.versionCode <= currentVersionCode) {
-        appUpdateStatus.value = 'not-available'
-        return
-      }
-
-      // 是否被用户忽略
-      const ignored = Number(localStorage.getItem(IGNORED_VERSION_KEY) || 0)
-      if (manifest.versionCode === ignored && (manifest.minVersionCode ?? 0) <= currentVersionCode) {
+        appUpdateAvailable.value = false
         appUpdateStatus.value = 'not-available'
         return
       }
@@ -298,11 +291,20 @@ export function useVersionCheck() {
       // 有更新：先写入全部元数据与状态，再置 appUpdateAvailable 触发 UI watch。
       // 注意：如果先置 appUpdateAvailable，TopNav 的 watch 触发时状态仍可能是 checking，导致弹窗不出现。
       const isForced = (manifest.minVersionCode ?? 0) > currentVersionCode
+      const metadataChanged =
+        _androidManifestVersionCode !== manifest.versionCode
+        || _androidIsForced !== isForced
+        || _androidDownloadUrl !== manifest.downloadUrl
       _androidDownloadUrl = manifest.downloadUrl
       _androidIsForced = isForced
       _androidManifestVersionCode = manifest.versionCode
       appUpdateVersion.value = manifest.versionName || String(manifest.versionCode)
       appUpdateProgress.value = null
+      if (appUpdateAvailable.value && metadataChanged) {
+        // 已有提示时先让 watch 看到一次 false，清单变化后才能重新触发提示。
+        appUpdateAvailable.value = false
+        await nextTick()
+      }
       appUpdateStatus.value = 'available'
       appUpdateAvailable.value = true
     } catch (error) {
@@ -359,14 +361,6 @@ export function useVersionCheck() {
     }
   }
 
-  function ignoreAndroidUpdate() {
-    if (_androidManifestVersionCode) {
-      safeSetItem(IGNORED_VERSION_KEY, String(_androidManifestVersionCode))
-    }
-    appUpdateAvailable.value = false
-    appUpdateStatus.value = 'not-available'
-  }
-
   function isAndroidForcedUpdate() {
     return isAndroidCapacitor() && _androidIsForced && appUpdateAvailable.value
   }
@@ -401,7 +395,6 @@ export function useVersionCheck() {
     checkAppUpdate,
     installAppUpdate,
     // 安卓 OTA 专属（Electron / Web 环境下调用无副作用）
-    ignoreAndroidUpdate,
     isAndroidForcedUpdate,
     isAndroidCapacitor
   }

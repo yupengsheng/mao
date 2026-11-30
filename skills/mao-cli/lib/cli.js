@@ -34,6 +34,8 @@ const open = require('./commands/open');
 const budget = require('./commands/budget');
 const httpTool = require('./commands/http-tool');
 const signalWatcher = require('./commands/signal-watcher');
+const approvalRule = require('./commands/approval-rule');
+const digest = require('./commands/digest');
 
 const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
 
@@ -65,6 +67,8 @@ const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
   scheduled-task  定时任务列表、详情、更新、立即执行、删除
   open            开放接口：API Token / 入站 Webhook 触发器 / 出站订阅 CRUD，以及以 mao_ Token 触发运行
   signal-watcher  信号哨兵：探测外部接口、变化触发 Agent（本人 CRUD / 启停 / 轮询记录 / 试运行；admin-list 为只读清单，需 signal:read）
+  approval-rule   工具审批「总是允许」规则：本人增删改查 / 启停 / 会话级提升（admin-list 只读，需 approval-rule:read）
+  digest          每日运营摘要：本人偏好与试发
   weixin          微信 Bot 绑定与二维码状态
   git             Git 凭证
   env             三级 Shell 环境变量：用户 / 工作区（本人），系统全局与他人只读（管理员）
@@ -165,6 +169,8 @@ const MODULES = {
   budget,
   'http-tool': httpTool,
   'signal-watcher': signalWatcher,
+  'approval-rule': approvalRule,
+  digest,
 };
 
 const ADMIN_COMPAT = {

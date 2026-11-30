@@ -1,3 +1,4 @@
+import { watch } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const STORAGE_KEY = 'app_version'
@@ -96,5 +97,90 @@ describe('页面版本检查的本地基线语义', () => {
     const third = await pollOnce()
     expect(third.hasUpdate.value).toBe(false)
     expect(third.newVersion.value).toBeNull()
+  })
+
+  it('安卓更新不再受永久忽略版本状态影响，也不暴露忽略操作', async () => {
+    store.set('mao_android_ignored_version_code', '42')
+    ;(globalThis as any).window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        AppUpdate: {
+          getVersionCode: async () => ({ versionCode: 41 }),
+        },
+      },
+    }
+    ;(globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        versionCode: 42,
+        versionName: '1.2.0',
+        downloadUrl: 'https://mao.example.com/app.apk',
+      }),
+    }))
+
+    const { useVersionCheck } = await import('./useVersionCheck')
+    const vc = useVersionCheck()
+    vc.startAppUpdater()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    vc.stopAppUpdater()
+
+    expect(vc.appUpdateStatus.value).toBe('available')
+    expect(vc.appUpdateAvailable.value).toBe(true)
+    expect('ignoreAndroidUpdate' in vc).toBe(false)
+  })
+
+  it('安卓更新可用后继续轮询，并用变化后的清单更新强制状态和下载地址', async () => {
+    vi.useFakeTimers()
+    const manifests = [
+      {
+        versionCode: 42,
+        versionName: '1.2.0',
+        downloadUrl: 'https://mao.example.com/app-42.apk',
+      },
+      {
+        versionCode: 43,
+        versionName: '1.3.0',
+        downloadUrl: 'https://mao.example.com/app-43.apk',
+        minVersionCode: 42,
+      },
+    ]
+    ;(globalThis as any).window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        AppUpdate: {
+          getVersionCode: async () => ({ versionCode: 41 }),
+        },
+      },
+    }
+    ;(globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => manifests.shift() ?? manifests[manifests.length - 1],
+    }))
+
+    const { useVersionCheck } = await import('./useVersionCheck')
+    const vc = useVersionCheck()
+    const availabilityChanges: boolean[] = []
+    const stopAvailabilityWatch = watch(vc.appUpdateAvailable, (available) => {
+      availabilityChanges.push(available)
+    })
+    try {
+      vc.startAppUpdater()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vc.appUpdateVersion.value).toBe('1.2.0')
+      expect(vc.isAndroidForcedUpdate()).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect((globalThis as any).fetch).toHaveBeenCalledTimes(2)
+      expect(vc.appUpdateVersion.value).toBe('1.3.0')
+      expect(vc.isAndroidForcedUpdate()).toBe(true)
+      expect(vc.appUpdateAvailable.value).toBe(true)
+      expect(availabilityChanges.slice(-2)).toEqual([false, true])
+    } finally {
+      stopAvailabilityWatch()
+      vc.stopAppUpdater()
+      vi.useRealTimers()
+    }
   })
 })
