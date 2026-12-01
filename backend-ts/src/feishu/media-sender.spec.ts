@@ -146,4 +146,130 @@ describe('reply mode (replyMessageId)', () => {
     expect(client.im.v1.message.create).toHaveBeenCalled();
     expect(messageId).toBe('om_new');
   });
+
+  it('falls back to message.create when reply throws 230011 (message withdrawn)', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 230011, msg: 'The message was withdrawn.' } },
+    });
+    client.im.v1.message.create.mockResolvedValue({ code: 0, data: { message_id: 'om_new' } });
+
+    const target = { ...feishuSendTargetOf('1', 'p2p:union:on_abc'), replyMessageId: 'om_recalled' };
+    const messageId = await sendFeishuImage(client, target, Buffer.from('png'));
+
+    expect(client.im.v1.message.create).toHaveBeenCalledWith({
+      params: { receive_id_type: 'union_id' },
+      data: { receive_id: 'on_abc', msg_type: 'image', content: JSON.stringify({ image_key: 'img_v2' }) },
+    });
+    expect(messageId).toBe('om_new');
+  });
+
+  it('does not fall back when the bot is no longer in the chat', async () => {
+    const client = makeClient();
+    client.im.v1.file.create.mockResolvedValue({ file_key: 'file_v3' });
+    client.im.v1.message.reply.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 230002, msg: 'Bot/User can NOT be out of the chat.' } },
+    });
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_trigger' };
+    await expect(sendFeishuFile(client, target, 'a.pdf', Buffer.from('pdf')))
+      .rejects.toThrow('飞书文件消息回复失败 (code=230002 msg=Bot/User can NOT be out of the chat.)');
+    expect(client.im.v1.message.create).not.toHaveBeenCalled();
+  });
+
+  it('only falls back for anchor errors when reply resolves with a business error', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockResolvedValue({ code: 230011, msg: 'The message was withdrawn.' });
+    client.im.v1.message.create.mockResolvedValue({ code: 0, data: { message_id: 'om_new' } });
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_recalled' };
+    await expect(sendFeishuImage(client, target, Buffer.from('png'))).resolves.toBe('om_new');
+    expect(client.im.v1.message.create).toHaveBeenCalled();
+  });
+
+  it('does not fall back for a resolved bot-not-in-chat business error', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockResolvedValue({ code: 230002, msg: 'Bot/User can NOT be out of the chat.' });
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_trigger' };
+    await expect(sendFeishuImage(client, target, Buffer.from('png')))
+      .rejects.toThrow('飞书图片消息回复失败: code=230002, msg=Bot/User can NOT be out of the chat.');
+    expect(client.im.v1.message.create).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back for a non-anchor reply business error', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockResolvedValue({ code: 230020, msg: 'bot is not available' });
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_trigger' };
+    await expect(sendFeishuImage(client, target, Buffer.from('png')))
+      .rejects.toThrow('飞书图片消息回复失败: code=230020, msg=bot is not available');
+    expect(client.im.v1.message.create).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back for a network or unknown reply error', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockRejectedValue(new Error('timeout'));
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_trigger' };
+    await expect(sendFeishuImage(client, target, Buffer.from('png'))).rejects.toThrow('timeout');
+    expect(client.im.v1.message.create).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back for a non-anchor SDK error and exposes code and msg', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockResolvedValue({ image_key: 'img_v2' });
+    client.im.v1.message.reply.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 230020, msg: 'bot is not available' } },
+    });
+
+    const target = { ...feishuSendTargetOf('1', 'oc_chat'), replyMessageId: 'om_trigger' };
+    await expect(sendFeishuImage(client, target, Buffer.from('png')))
+      .rejects.toThrow('飞书图片消息回复失败 (code=230020 msg=bot is not available)');
+    expect(client.im.v1.message.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('Feishu API error details', () => {
+  it('exposes business code and message for image upload errors', async () => {
+    const client = makeClient();
+    client.im.v1.image.create.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 234006, msg: 'image size exceeds limit' } },
+    });
+
+    await expect(sendFeishuImage(client, feishuSendTargetOf('1', 'oc_chat'), Buffer.from('png')))
+      .rejects.toThrow('飞书图片上传失败 (code=234006 msg=image size exceeds limit)');
+  });
+
+  it('exposes business code and message for file upload errors', async () => {
+    const client = makeClient();
+    client.im.v1.file.create.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 234003, msg: 'File not in msg' } },
+    });
+
+    await expect(sendFeishuFile(client, feishuSendTargetOf('1', 'oc_chat'), 'a.pdf', Buffer.from('pdf')))
+      .rejects.toThrow('飞书文件上传失败 (code=234003 msg=File not in msg)');
+  });
+
+  it('exposes business code and message for ordinary message send errors', async () => {
+    const client = makeClient();
+    client.im.v1.file.create.mockResolvedValue({ file_key: 'file_v3' });
+    client.im.v1.message.create.mockRejectedValue({
+      message: 'Request failed with status code 400',
+      response: { status: 400, data: { code: 99992400, msg: 'user not found' } },
+    });
+
+    await expect(sendFeishuFile(client, feishuSendTargetOf('1', 'p2p:union:on_abc'), 'a.pdf', Buffer.from('pdf')))
+      .rejects.toThrow('飞书文件消息发送失败 (code=99992400 msg=user not found)');
+  });
 });

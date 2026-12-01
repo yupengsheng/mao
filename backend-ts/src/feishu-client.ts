@@ -3,6 +3,7 @@ import { decryptAesGcm } from './crypto/aes-gcm.js';
 import { countCompletedAgentRounds } from './feishu/card-progress-listener.js';
 import type { MysqlFeishuBotRepository } from './feishu/feishu_bot.repository.js';
 import type { FeishuNormalizedMessage } from './feishu/types.js';
+import { describeFeishuApiError, isFeishuAnchorUnavailable, wrapFeishuApiError } from './feishu/feishu-api-error.js';
 import type { SessionService } from './session/session.service.js';
 
 // ========== 飞书客户端 ==========
@@ -61,20 +62,47 @@ export function createFeishuClientHelper(deps: FeishuClientDeps): FeishuClientHe
     const maxReplyLength = Math.max(100, Math.min(10000, replyMaxLength));
     const limited = text.length > maxReplyLength ? `${text.slice(0, maxReplyLength)}…（回复过长已截断）` : text;
     if (event.chatType === 'group' && event.messageId != null) {
-      const response = await client.im.v1.message.reply({
-        path: { message_id: event.messageId },
-        data: { msg_type: 'text', content: JSON.stringify({ text: limited }) },
-      });
-      return (response as { data?: { message_id?: string } }).data?.message_id ?? null;
+      try {
+        const response = await client.im.v1.message.reply({
+          path: { message_id: event.messageId },
+          data: { msg_type: 'text', content: JSON.stringify({ text: limited }) },
+        });
+        if (Number((response as { code?: unknown }).code ?? 0) !== 0) {
+          const responseError = { response: { data: response } };
+          if (!isFeishuAnchorUnavailable(responseError)) {
+            throw wrapFeishuApiError(responseError, '飞书文本回复失败');
+          }
+          console.warn(
+            `飞书文本回复失败（锚点不可回复），降级为普通消息: messageId=${event.messageId}, ${describeFeishuApiError(responseError) ?? 'unknown'}`,
+          );
+        } else {
+          return (response as { data?: { message_id?: string } }).data?.message_id ?? null;
+        }
+      } catch (error) {
+        // 仅消息已撤回等明确锚点错误允许降级；机器人已离开会话、网络错误和未知错误均不重复发送。
+        if (!isFeishuAnchorUnavailable(error)) {
+          throw wrapFeishuApiError(error, '飞书文本回复失败');
+        }
+        console.warn(
+          `飞书文本回复失败（锚点不可回复），降级为普通消息: messageId=${event.messageId}, ${describeFeishuApiError(error) ?? 'unknown'}`,
+        );
+      }
     }
     const receiveId = event.chatType === 'group' ? event.chatId : event.senderId;
     const receiveIdType = event.chatType === 'group' ? 'chat_id' : 'open_id';
     if (receiveId == null) return null;
-    const response = await client.im.v1.message.create({
-      params: { receive_id_type: receiveIdType },
-      data: { receive_id: receiveId, msg_type: 'text', content: JSON.stringify({ text: limited }) },
-    });
-    return (response as { data?: { message_id?: string } }).data?.message_id ?? null;
+    try {
+      const response = await client.im.v1.message.create({
+        params: { receive_id_type: receiveIdType },
+        data: { receive_id: receiveId, msg_type: 'text', content: JSON.stringify({ text: limited }) },
+      });
+      if (Number((response as { code?: unknown }).code ?? 0) !== 0) {
+        throw wrapFeishuApiError({ response: { data: response } }, '飞书文本消息发送失败');
+      }
+      return (response as { data?: { message_id?: string } }).data?.message_id ?? null;
+    } catch (error) {
+      throw wrapFeishuApiError(error, '飞书文本消息发送失败');
+    }
   };
 
   return { getFeishuClient, getFeishuChatTitle, sendFeishuText };
