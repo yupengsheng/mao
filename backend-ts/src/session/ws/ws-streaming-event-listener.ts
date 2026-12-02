@@ -8,6 +8,7 @@ import { FileChangeDiffUtil } from '../../harness/tool/file-change-diff-util.js'
 import { ToolImageResultProcessor } from '../../harness/tool/tool-image-result-processor.js';
 import type { ToolCallResultMeta } from '../../harness/tool/tool-result.js';
 import type { ContextManifest } from '../../harness/core/context-manifest.js';
+import type { ProgressNote } from '../../harness/core/agent-event-listener.js';
 import { contextManifestJson } from '../../harness/core/context-manifest.js';
 import { wsEvent } from './ws-event.js';
 
@@ -29,7 +30,7 @@ export interface AgentEventListener {
   onLlmWaiting?(phase: string, elapsedSeconds: number): void;
   onLlmStreamReset?(): void;
   onLlmRetry?(reason: string, statusCode: number | null, attempt: number, maxRetries: number, delaySeconds: number): void;
-  onToolCallArgsDelta?(toolCallId: string, argumentsDelta: string): void;
+  onProgressNote?(note: ProgressNote): void;
 }
 
 const TASK_TOOLS = new Set(['task_create', 'task_update', 'task_delete', 'task_list']);
@@ -203,6 +204,11 @@ export class WsStreamingEventListener implements AgentEventListener {
     this.send('compaction_marker', {
       id: eventId, triggerMode, prevBoundaryMsgId, boundaryMsgId, compactedMessageCount, summaryTokens, savedTokens, durationMs,
     });
+  }
+  onProgressNote(note: ProgressNote): void {
+    // 执行进展播报（2026-11-30 §3.5.2）：实时通道只下发展示所需字段。
+    // send() 会对每个事件统一盖章 executionId，载荷不复用该键名。
+    this.send('progress_note', { id: note.id, text: note.text, round: note.round, anchorMsgId: note.anchorMsgId });
   }
   onThinkingStart(): void {
     this.dispose();

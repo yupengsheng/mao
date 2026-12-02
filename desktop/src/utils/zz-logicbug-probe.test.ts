@@ -28,6 +28,7 @@ const CONTRACT_SCENES = [
   'feishu_summarize',
   'connectivity_test',
   'memory_extract',
+  'session_progress',
   'unknown',
 ] as const
 

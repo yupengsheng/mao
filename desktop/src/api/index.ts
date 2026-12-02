@@ -1,6 +1,6 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
-import type { InboxItem, InboxKind, InboxListResult, InboxPreference, InboxSource, NotificationChannel, Result, TaskNotificationPreference } from '@mao/contracts'
+import type { InboxItem, InboxKind, InboxListResult, InboxPreference, InboxSource, BrowserReplayListItem, BrowserReplayListResult, ReplaySummary, ReplayTimeline, NotificationChannel, Result, TaskNotificationPreference } from '@mao/contracts'
 import { redirectToLogin } from '../utils/login-redirect'
 import { useAuthStore } from '../stores/auth'
 import { getRefreshToken, getToken, setTokens } from '../utils/auth-storage'
@@ -65,10 +65,12 @@ api.interceptors.response.use(
   (response) => {
     const { data } = response
     if (data.code !== 0) {
-      const skipCodes = (response.config as InternalAxiosRequestConfig & { skipBusinessCodes?: number[] }).skipBusinessCodes
+      const config = response.config as InternalAxiosRequestConfig & { skipBusinessCodes?: number[]; skipErrorToast?: boolean }
+      const skipCodes = config.skipBusinessCodes
       const err = new Error(data.message || '请求失败') as Error & { toastShown?: boolean; code?: number }
       err.code = data.code
-      if (!skipCodes?.includes(data.code)) {
+      // skipErrorToast 同时覆盖 HTTP 错误与 Result 业务错误；会话搜索自行展示繁忙状态。
+      if (!config.skipErrorToast && !skipCodes?.includes(data.code)) {
         ElMessage.error(data.message || '请求失败')
         err.toastShown = true
       }
@@ -330,30 +332,30 @@ export async function testMyMcpServer(id: number): Promise<McpToolItem[]> {
 // ─── 会话消息搜索 ───
 
 export interface SessionSearchParams {
+  /** 起始日期（YYYY-MM-DD），与 dateTo 共同必填。 */
+  dateFrom: string
+  /** 结束日期（YYYY-MM-DD），含首尾最多 7 个自然日。 */
+  dateTo: string
   agentId?: number | null
-  dateFrom?: string | null
-  dateTo?: string | null
   sessionType?: 'NORMAL' | 'SIDE_TASK' | null
-  page?: number
-  size?: number
   signal?: AbortSignal
 }
 
-/** 按用户与助手消息搜索会话，结果按会话分组。 */
-export async function searchSessions(keyword: string, options?: SessionSearchParams): Promise<MessageSearchResult> {
-  const params: Record<string, unknown> = { keyword }
-  if (options?.agentId != null) params.agentId = options.agentId
-  if (options?.dateFrom) params.dateFrom = options.dateFrom
-  if (options?.dateTo) params.dateTo = options.dateTo
-  if (options?.sessionType) params.sessionType = options.sessionType
-  if (options?.page != null) params.page = options.page
-  if (options?.size != null) params.size = options.size
+/** 在用户选择的任意历史区间内搜索用户消息，结果按会话分组返回。 */
+export async function searchSessions(keyword: string, options: SessionSearchParams): Promise<MessageSearchResult> {
+  const params: Record<string, unknown> = {
+    keyword,
+    dateFrom: options.dateFrom,
+    dateTo: options.dateTo,
+  }
+  if (options.agentId != null) params.agentId = options.agentId
+  if (options.sessionType) params.sessionType = options.sessionType
   const { data } = await api.get('/sessions/search', {
     params,
-    signal: options?.signal,
+    signal: options.signal,
     skipErrorToast: true
   } as any)
-  return data ?? { items: [], total: 0, page: 1, size: 20, path: 'LIKE' }
+  return data ?? { items: [], truncated: false }
 }
 
 // ─── 站内收件箱 ───
@@ -984,6 +986,8 @@ export interface MyLlmCallRecord {
   completionTokens: number | null
   cachedTokens: number | null
   totalTokens: number | null
+  /** 请求体估算字节数。null = 未记录（历史行 / 图片生成） */
+  requestBytes: number | null
   firstTokenMs: number | null
   durationMs: number | null
   success: number | null
@@ -1062,10 +1066,12 @@ export interface SignalWatcherView {
   /** 脚本超时秒数（仅 SCRIPT；null=默认 60）。 */
   scriptTimeoutSeconds: number | null
   status: SignalWatcherStatus
-  /** 触发方式：NEW_SESSION=每次新建会话，REUSE_SESSION=复用自己的会话。 */
+  /** 触发方式：NEW_SESSION=每次新建会话，REUSE_SESSION=复用自己的会话，SPECIFIED_SESSION=指定执行会话。 */
   triggerMode: SignalTriggerMode
   /** REUSE_SESSION 模式当前复用的会话 id（只读；指针由系统维护，不接受提交）。 */
   reuseSessionId: number | null
+  /** SPECIFIED_SESSION 模式的执行会话 id（只读；保存时服务端已校验归属）。 */
+  specifiedSessionId: number | null
   lastValueHash: string | null
   /** 上次判定内容片段（失败不覆盖它）。 */
   lastValueSnippet: string | null
@@ -1137,6 +1143,11 @@ export interface SignalWatcherInput {
   scriptTimeoutSeconds?: number | null
   /** 触发方式；缺省 = NEW_SESSION（保持现状语义）。 */
   triggerMode?: SignalTriggerMode
+  /**
+   * 指定执行会话 id（仅 SPECIFIED_SESSION 模式下发）：省略该键 = 服务端保留原值，
+   * `null` = 清空。非指定模式不下发（服务端单侧归空清列）。
+   */
+  specifiedSessionId?: number | null
   /**
    * 复制源哨兵 id（仅新建生效）：敏感请求头与请求体由后端从源行解密继承，
    * 前端不下发明文。reuseSessionId 刻意不在入参里——指针系统维护。
@@ -1256,8 +1267,67 @@ export async function deleteWorkspaceEnvVariable(id: number): Promise<void> {
 }
 
 /** 会话最终生效变量（配置态视图：三层 + 内置 + 继承，值一律不回显）。 */
-export async function getEffectiveEnv(sessionId: number): Promise<EffectiveEnvView> {
-  const { data } = await api.get(`/sessions/${sessionId}/effective-env`)
-  return data
+
+
+// ========== 浏览器直播回放（V202，技术方案 2026-11-22 §4.1）==========
+
+/** 场次列表（含 endedAt=null 的未结算场），按开始时间倒序。 */
+export async function listBrowserReplays(sessionId: number | string): Promise<ReplaySummary[]> {
+  const { data } = await api.get(`/sessions/${sessionId}/browser-live/replays`)
+  return (data ?? []) as ReplaySummary[]
+}
+
+/** 跨会话回放列表查询参数（技术方案 2026-11-27 §4.2）：时间窗三选一，均缺时后端兜底 30D。 */
+export interface BrowserReplayListAllParams {
+  range?: string
+  dateFrom?: string
+  dateTo?: string
+  page?: number
+  size?: number
+  refresh?: boolean
+}
+
+/** 本人跨会话回放列表；服务端只返回 CLOUD 录制，LOCAL 录制走本机 IPC。 */
+export async function listBrowserReplaysAll(params: BrowserReplayListAllParams = {}): Promise<BrowserReplayListResult> {
+  const query: Record<string, string | number> = {}
+  if (params.range) query.range = params.range
+  if (params.dateFrom) query.dateFrom = params.dateFrom
+  if (params.dateTo) query.dateTo = params.dateTo
+  if (params.page != null) query.page = params.page
+  if (params.size != null) query.size = params.size
+  if (params.refresh) query.refresh = 1
+  const { data } = await api.get('/browser-live/replays', { params: query })
+  return (data ?? { records: [] as BrowserReplayListItem[], total: 0, page: 1, size: 20 }) as BrowserReplayListResult
+}
+
+/** 单场 manifest + 全量帧索引；场次不存在（已被清理 / 未录制）返回 null。 */
+export async function fetchBrowserReplayTimeline(sessionId: number | string, liveId: string): Promise<ReplayTimeline | null> {
+  try {
+    const { data } = await api.get(`/sessions/${sessionId}/browser-live/replays/${encodeURIComponent(liveId)}/timeline`, {
+      skipErrorToast: true,
+    } as unknown as InternalAxiosRequestConfig)
+    return (data ?? null) as ReplayTimeline | null
+  } catch (e) {
+    const status = (e as { response?: { status?: number } }).response?.status
+    if (status === 404) return null
+    throw e
+  }
+}
+
+/** 单帧 JPEG 字节；缺失/过期返回 null。 */
+export async function fetchBrowserReplayFrame(sessionId: number | string, liveId: string, seq: number): Promise<Uint8Array | null> {
+  try {
+    const response = await api.get(`/sessions/${sessionId}/browser-live/replays/${encodeURIComponent(liveId)}/frames/${seq}`, {
+      responseType: 'arraybuffer',
+      skipErrorToast: true,
+    } as unknown as InternalAxiosRequestConfig)
+    const buffer = (response as { data?: ArrayBuffer }).data
+    if (!buffer || buffer.byteLength === 0) return null
+    return new Uint8Array(buffer)
+  } catch (e) {
+    const status = (e as { response?: { status?: number } }).response?.status
+    if (status === 404) return null
+    throw e
+  }
 }
 

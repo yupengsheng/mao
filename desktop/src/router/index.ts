@@ -47,6 +47,7 @@ const routes: RouteRecordRaw[] = [
         path: 'feishu/bind/:state',
         name: 'FeishuBindConfirm',
         component: () => import('../views/auth/ChannelBindConfirmView.vue'),
+        // 通道标识：通用确认页按 meta.channel 调对应域的预览/complete 接口
         meta: { channel: 'feishu' }
       },
       {
@@ -54,11 +55,6 @@ const routes: RouteRecordRaw[] = [
         name: 'DingtalkBindPwdConfirm',
         component: () => import('../views/auth/ChannelBindConfirmView.vue'),
         meta: { channel: 'dingtalk' }
-      },
-      {
-        path: 'execution-records',
-        name: 'ExecutionRecords',
-        component: () => import('../views/task/ExecutionRecordsView.vue')
       },
       {
         path: 'tasks/:sessionId',
@@ -142,6 +138,13 @@ const routes: RouteRecordRaw[] = [
             path: 'signal-watchers',
             name: 'SignalWatchers',
             component: () => import('../views/settings/SignalWatchersView.vue')
+          },
+          {
+            // 浏览器回放跨会话入口（技术方案 2026-11-27 §6.1）：命名跟随设置子路由惯例
+            // （路径段 PascalCase、无 Settings 前缀），与既有路由名无冲突
+            path: 'browser-replays',
+            name: 'BrowserReplays',
+            component: () => import('../views/settings/BrowserReplaysView.vue')
           },
           {
             path: 'scheduled-tasks',

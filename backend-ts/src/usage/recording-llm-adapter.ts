@@ -8,8 +8,11 @@ import type {
   StreamCallback,
   StreamChunk,
 } from '../harness/llm/chat-request.js';
+import { RequestSizeEstimator } from '../harness/core/request-size.js';
 import { snapshotCostMicros } from './cost-micros.js';
 import type { LlmCallService } from './llm-call.service.js';
+
+const requestSizeEstimator = new RequestSizeEstimator();
 
 /**
  * 请求构成采集（技术方案 2026-10-25-run-trace-content-and-prompt §5.2）。
@@ -107,6 +110,7 @@ export class RecordingLlmAdapter implements LlmAdapter {
         costMicros: snapshotCostMicros(config, usage),
         systemPrompt: captureSystemPrompt(request),
         toolsJson: captureToolNames(request),
+        requestBytes: requestSizeEstimator.estimate(request, config.modelId),
       });
     }
   }
@@ -168,6 +172,7 @@ export class RecordingLlmAdapter implements LlmAdapter {
         costMicros: snapshotCostMicros(config, usage),
         systemPrompt: captureSystemPrompt(request),
         toolsJson: captureToolNames(request),
+        requestBytes: requestSizeEstimator.estimate(request, config.modelId),
       });
     }
   }

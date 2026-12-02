@@ -83,6 +83,28 @@ describe('dispatchScriptProbe', () => {
     expect(stdout.startsWith(`PATH=${realpathSync(depsBin)}:`)).toBe(true);
   });
 
+  it.skipIf(process.platform === 'win32')('帧里的 MAO_SESSION_ID 仅纯数字注入子进程 env，非法值丢弃', async () => {
+    const { projects } = layout();
+    const script = writeScript(projects, 'session-id.sh', 'printf "SID=%s\\n" "${MAO_SESSION_ID-unset}"\\n');
+    const valid = await dispatchScriptProbe({
+      scriptPath: script,
+      timeoutSeconds: 10,
+      env: { MAO_WATCHER_ID: '1', MAO_WATCHER_NAME: 'n', MAO_SESSION_ID: '42' } as never,
+      deps: null,
+    });
+    expect(valid.ok).toBe(true);
+    expect(Buffer.from(valid.stdoutBase64 ?? '', 'base64').toString('utf8')).toContain('SID=42');
+
+    const invalid = await dispatchScriptProbe({
+      scriptPath: script,
+      timeoutSeconds: 10,
+      env: { MAO_WATCHER_ID: '1', MAO_WATCHER_NAME: 'n', MAO_SESSION_ID: '42; echo injected' } as never,
+      deps: null,
+    });
+    expect(invalid.ok).toBe(true);
+    expect(Buffer.from(invalid.stdoutBase64 ?? '', 'base64').toString('utf8')).toContain('SID=unset');
+  });
+
   it.skipIf(process.platform === 'win32')('按白名单注入凭据，过滤保留环境变量并写入容器 askpass', async () => {
     const { projects } = layout();
     const script = writeScript(projects, 'credentials.sh', [

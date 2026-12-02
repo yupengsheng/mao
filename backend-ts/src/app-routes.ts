@@ -11,6 +11,8 @@ import type { PermissionService } from './permission/permission.service.js';
 import type { GitCredentialService } from './user/git-credential.service.js';
 import type { EnvVariableService } from './env/env-variable.service.js';
 import type { SessionRepository } from './session/session.repository.js';
+import type { BrowserReplayArchiveRepository } from './browser-replay/browser-replay-archive.repository.js';
+import type { ObjectStorageClient, ObjectStorageConfig, ObjectStorageProvider } from './upload/object-storage.client.js';
 import type { HttpToolService } from './http-tool/http-tool.service.js';
 import type { HttpApiExecutor } from './harness/tool/impl/http-api-executor.js';
 import type { FileService } from './file/file.service.js';
@@ -136,6 +138,11 @@ import { registerLlmCallRoutes } from './usage/llm-call.routes.js';
 import { registerLlmUsageAdminRoutes } from './usage/llm-usage-admin.routes.js';
 import { registerUploadRoutes } from './config/upload.routes.js';
 import { registerSessionRoutes } from './session/session.routes.js';
+import { registerBrowserReplayRoutes } from './browser-replay/browser-replay.routes.js';
+import { BrowserReplayService } from './browser-replay/browser-replay.service.js';
+import { BrowserReplayCatalogService } from './browser-replay/browser-replay-catalog.service.js';
+import { registerBrowserReplayAdminRoutes } from './browser-replay/browser-replay-admin.routes.js';
+import { registerUploadTicketRoutes } from './upload/upload-ticket.routes.js';
 import { registerSessionShareRoutes } from './session/session-share.routes.js';
 import { MysqlSessionShareRepository } from './session/session-share.repository.js';
 import { SessionShareService } from './session/session-share.service.js';
@@ -250,6 +257,14 @@ export interface RouteDeps {
 
   // session
   sessionService: SessionService;
+  browserReplayArchiveRepository: BrowserReplayArchiveRepository;
+  browserReplayObjectStorage: ObjectStorageClient;
+  resolveBrowserReplayStorageConfig: (storage: ObjectStorageProvider, bucket: string) => Promise<ObjectStorageConfig | null>;
+  browserReplayInvalidators?: {
+    invalidateSession?: (sessionId: number) => void;
+    invalidateSessionTimelines?: (sessionId: number) => void;
+  };
+  uploadTicketService: import('./upload/upload-ticket.service.js').UploadTicketService;
   sessionShareRepo: MysqlSessionShareRepository;
   activityService: ActivityService;
   messageQueueService: MessageQueueService;
@@ -375,6 +390,8 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     auditService,
     llmCallService,
     sessionService, sessionShareRepo, activityService, messageQueueService,
+    browserReplayArchiveRepository, browserReplayObjectStorage,
+    resolveBrowserReplayStorageConfig, browserReplayInvalidators, uploadTicketService,
     agentRepo, modelRepo, todoRepo, pathSandbox, subagentExecutionRepo,
     sessionCompactionEventService, sessionCompactionService, runTraceService, runTraceRecordService,
     approvalRegistry, askUserQuestionsRegistry, inFlightToolRegistry, treeSignalPublisher,
@@ -550,6 +567,40 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       executionWaitRepository,
     });
     registerTaskRoutes(api, taskService);
+    // 浏览器直播回放读取：本地热数据优先，已归档数据经后端对象存储代理读取，不向前端暴露签名 URL。
+    const browserReplayService = new BrowserReplayService(
+      runtimeResolver,
+      browserReplayArchiveRepository,
+      browserReplayObjectStorage,
+      resolveBrowserReplayStorageConfig,
+    );
+    const browserReplayCatalogService = new BrowserReplayCatalogService({
+      runtimeResolver,
+      replayService: browserReplayService,
+      sessionService: { getSessionsByIds: (ids: number[]) => sessionRepo.selectByIds(ids) },
+      sessionRepository: sessionRepo,
+      archiveRepository: browserReplayArchiveRepository,
+      userLookup: {
+        findByIds: async (ids) => (await userRepo.findByIds(ids)).filter((user) => user.id != null)
+          .map((user) => ({ id: user.id!, username: user.username })),
+      },
+      agentLookup: {
+        findByIds: async (ids) => (await agentRepo.findByIds(ids)).filter((agent) => agent.id != null)
+          .map((agent) => ({ id: agent.id!, name: agent.name })),
+      },
+    });
+    if (browserReplayInvalidators != null) {
+      browserReplayInvalidators.invalidateSession = (sessionId) => browserReplayCatalogService.invalidateSession(sessionId);
+      browserReplayInvalidators.invalidateSessionTimelines = (sessionId) => browserReplayService.invalidateSessionTimelines(sessionId);
+    }
+    registerBrowserReplayRoutes(api, { sessionService, replayService: browserReplayService, catalogService: browserReplayCatalogService });
+    registerBrowserReplayAdminRoutes(api, {
+      sessionService,
+      replayService: browserReplayService,
+      catalogService: browserReplayCatalogService,
+      permissionService,
+    });
+
     const sessionShareService = new SessionShareService(
       sessionShareRepo,
       sessionService,
@@ -621,6 +672,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       runtimeDataResolver: runtimeResolver,
     });
     registerOssRoutes(api, { ossStsService: ossSts });
+    registerUploadTicketRoutes(api, { uploadTicketService });
     registerSkillBundleRoutes(api, { skillBundleService, permissionService });
     registerSkillRoutes(api, {
       userSkillService, skillDocService, skillSyncService: skillSync,

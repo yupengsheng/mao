@@ -1,29 +1,32 @@
 import { mkdirSync, existsSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { BusinessException } from '../common/business-exception.js';
+import type { Db } from '../db/db.js';
 import { ErrorCode } from '../common/error-code.js';
+import { BusinessException } from '../common/business-exception.js';
 import { javaLocalDateTimeString, nowSql, nowSqlMs } from '../common/datetime.js';
 import { addDaysYmd } from '../common/json.js';
-import { loadConfig } from '../config/app-config.js';
 import {
+  ADMIN_KEYWORD_CACHE_MAX,
+  ADMIN_KEYWORD_CACHE_TTL_MS,
+  ADMIN_MATCHED_SESSION_LIMIT,
+  ADMIN_SEARCH_SQL_TIMEOUT_MS,
   SEARCH_KEYWORD_MAX_LENGTH,
-  SEARCH_OFFSET_CAP,
+  USER_SEARCH_RESULT_LIMIT,
   buildSnippet,
   escapeLike,
   indexOfIgnoreCase,
-  isFulltextDegradeError,
-  isSearchFulltextEnabled,
+  isSearchTimeoutError,
+  validateKeywordSearchWindow,
   messageRoleClause,
   normalizeMessageScope,
-  normalizeSearchListParams,
-  prepareMessageSearch,
+  normalizeUserSearchParams,
   resolveActivityWindow,
+  resolveUserSearchWindow,
   type ActivityWindow,
   type MessageSearchScope,
-  type PreparedSearch,
-  type SearchListParams,
 } from './message-search.js';
-import type { MessageSearchHitRow, MessageSearchSqlFilter } from './session.repository.js';
+import type { MessageSearchHitRow, UserMessageSearchFilter } from './session.repository.js';
+import { SearchConcurrencyLimiter } from './search-concurrency-limiter.js';
 
 export { buildSnippet, indexOfIgnoreCase };
 import { collectEntityIds, parseEntityId } from '../common/request.js';
@@ -70,7 +73,7 @@ import { buildUserContentParts } from './util/image-url-annotation.js';
 import { stripCitationMarkers } from './util/citation-markers.js';
 import { WEIXIN_PROJECT_KEY } from '../domain/types.js';
 
-const SEARCH_RESULT_LIMIT = 20;
+const SEARCH_RESULT_LIMIT = USER_SEARCH_RESULT_LIMIT;
 /** dump_user_messages 的扫描批次：非真实用户消息被过滤时按此粒度继续向前翻。 */
 const RECENT_USER_MESSAGE_SCAN_BATCH = 50;
 /** 写入会话工作区的 runtime 临时目录/文件前缀，会话删除时一并清理。 */
@@ -79,6 +82,13 @@ const RUNTIME_WORKSPACE_PREFIX = 'mao-runtime-';
 /** 仅接受 YYYY-MM-DD；日期过滤是下钻辅助条件，非法值忽略而不是报错。 */
 function isValidYmd(value: string | null | undefined): value is string {
   return value != null && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+/** 管理端关键词召回缓存条目：ids 为 LIKE 复核后的命中会话，truncated 表示命中过多、已退回 EXISTS 口径。 */
+interface AdminKeywordCacheEntry {
+  ids: number[];
+  truncated: boolean;
+  at: number;
 }
 
 /** 管理端会话列表的「活跃时间」窗口选项，语义见 resolveActivityWindow。 */
@@ -114,14 +124,21 @@ export class SessionService {
     private readonly onSessionDeleted?: (sessionId: number) => Promise<void> | void,
     /** 会话删除时物理删其会话级审批放行规则（V135 级联）。 */
     private readonly deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
+    /** 会话删除事务内先 fence 归档索引，阻止后台任务在软删后继续写入。 */
+    private readonly beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
     /** 团队经验库挂载（技术方案 2026-10-24 §3.3）：CLOUD 会话创建时同步 团队经验 符号链接。可选注入。 */
     private readonly experienceMount?: ExperienceMountService | null,
     /** 会话提升后清理旧边路会话的 CLOUD MCP 内存快照；失败只记日志。 */
     private readonly clearSessionMcpSnapshot?: (sessionId: number) => void,
+    /** 搜索并发闸门；测试可注入更小上限验证快速失败。 */
+    private readonly searchLimiter: SearchConcurrencyLimiter = new SearchConcurrencyLimiter(),
   ) {}
 
   /** 同一会话的 context token / manifest 写入按调用顺序串行，避免并发 UPDATE 把旧快照写回去。 */
   private readonly contextTokenWrites = new Map<number, Promise<void>>();
+
+  /** 管理端关键词召回缓存（键含搜索范围与时间窗）。 */
+  private readonly adminKeywordCache = new Map<string, AdminKeywordCacheEntry>();
 
   async createSession(
     userId: number,
@@ -547,12 +564,20 @@ export class SessionService {
   ): Promise<{ records: Session[]; total: number; current: number; size: number; matchSnippets: Record<number, string> }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
+    const trimmedKeyword = keyword != null ? keyword.trim() : '';
+    const scope = normalizeMessageScope(messageScope);
+    if (trimmedKeyword.length > 0 && ((options.dateFrom?.trim() ?? '') === '' || (options.dateTo?.trim() ?? '') === '')) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '关键词搜索请选择不超过 7 天的时间范围');
+    }
     const hasExplicitActivity = [options.range, options.dateFrom, options.dateTo]
       .some((value) => value != null && value.trim() !== '');
     const hasCreationDrilldown = isValidYmd(startDate) && isValidYmd(endDate);
-    const activityWindow = !hasExplicitActivity && hasCreationDrilldown
+    const requestedActivityWindow = !hasExplicitActivity && hasCreationDrilldown
       ? null
       : resolveActivityWindow(options);
+    const activityWindow = trimmedKeyword.length > 0
+      ? validateKeywordSearchWindow(requestedActivityWindow)
+      : requestedActivityWindow;
     if (activityWindow?.from != null) {
       clauses.push('last_activity_at >= ?');
       params.push(activityWindow.from);
@@ -589,28 +614,33 @@ export class SessionService {
         params.push(phase);
       }
     }
-    const trimmedKeyword = keyword != null ? keyword.trim() : '';
     // 搜索范围决定消息正文是否含工具输出/系统消息：ALL 保留旧口径，默认只看对话双方。
-    const scope = normalizeMessageScope(messageScope);
-    // 关键词只在「已按活跃时间筛出的会话」里匹配：全局 ngram 全文子查询 / 全表 LIKE
-    // 无法带上会话过滤，消息量一大就会拖到前端超时。逐会话 EXISTS 自身窗口内的消息，
-    // 扫描面随活跃时间窗收敛；代价是该接口不再享受全文索引。
     if (trimmedKeyword.length > 0) {
       const escapedKeyword = escapeLike(trimmedKeyword);
-      let messageSql = `SELECT 1 FROM message m WHERE m.session_id = \`session\`.id AND m.deleted = 0${messageRoleClause(scope)}`;
-      const messageParams: unknown[] = [];
-      if (activityWindow?.from != null) {
-        messageSql += ' AND m.created_at >= ?';
-        messageParams.push(activityWindow.from);
+      const matchedIds = await this.withSearchBudget(
+        `admin:${userId ?? 'all'}`,
+        () => this.resolveAdminKeywordSessions(trimmedKeyword, escapedKeyword, scope, activityWindow),
+      );
+      if (matchedIds != null) {
+        const idClause = matchedIds.length > 0 ? ` OR id IN (${matchedIds.map(() => '?').join(', ')})` : '';
+        clauses.push(`(title LIKE ? ESCAPE '\\\\' OR summary LIKE ? ESCAPE '\\\\'${idClause})`);
+        params.push(`%${escapedKeyword}%`, `%${escapedKeyword}%`, ...matchedIds);
+      } else {
+        let messageSql = `SELECT /*+ MAX_EXECUTION_TIME(${ADMIN_SEARCH_SQL_TIMEOUT_MS}) */ 1 FROM message m WHERE m.session_id = \`session\`.id AND m.deleted = 0${messageRoleClause(scope)}`;
+        const messageParams: unknown[] = [];
+        if (activityWindow?.from != null) {
+          messageSql += ' AND m.created_at >= ?';
+          messageParams.push(activityWindow.from);
+        }
+        if (activityWindow?.toExclusive != null) {
+          messageSql += ' AND m.created_at < ?';
+          messageParams.push(activityWindow.toExclusive);
+        }
+        messageSql += ` AND m.content LIKE ? ESCAPE '\\\\'`;
+        messageParams.push(`%${escapedKeyword}%`);
+        clauses.push(`(title LIKE ? ESCAPE '\\\\' OR summary LIKE ? ESCAPE '\\\\' OR EXISTS (${messageSql}))`);
+        params.push(`%${escapedKeyword}%`, `%${escapedKeyword}%`, ...messageParams);
       }
-      if (activityWindow?.toExclusive != null) {
-        messageSql += ' AND m.created_at < ?';
-        messageParams.push(activityWindow.toExclusive);
-      }
-      messageSql += ` AND m.content LIKE ? ESCAPE '\\\\'`;
-      messageParams.push(`%${escapedKeyword}%`);
-      clauses.push(`(title LIKE ? ESCAPE '\\\\' OR summary LIKE ? ESCAPE '\\\\' OR EXISTS (${messageSql}))`);
-      params.push(`%${escapedKeyword}%`, `%${escapedKeyword}%`, ...messageParams);
     }
     clauses.push('status = ?');
     params.push(status != null && status.length > 0 ? status : 'ACTIVE');
@@ -623,9 +653,46 @@ export class SessionService {
     const whereSql = clauses.length > 0 ? clauses.join(' AND ') : '1=1';
     // 按最后活动倒序（最近有动作的浮到最前；未产生过活动的 NULL 由 MySQL 归底）；
     // last_activity_at 秒级精度：并列行补唯一 tiebreaker，保证深翻页不重复/丢行
-    const result = await this.sessionRepo.selectPage(page, size, whereSql, params, 'ORDER BY last_activity_at DESC, id DESC');
-    const matchSnippets = await this.loadAdminMatchSnippets(result.records, trimmedKeyword, scope, activityWindow);
+    const result = trimmedKeyword.length > 0
+      ? await this.withSearchBudget(
+        `admin:${userId ?? 'all'}`,
+        () => this.sessionRepo.selectPage(page, size, whereSql, params, 'ORDER BY last_activity_at DESC, id DESC'),
+      )
+      : await this.sessionRepo.selectPage(page, size, whereSql, params, 'ORDER BY last_activity_at DESC, id DESC');
+    const matchSnippets = trimmedKeyword.length > 0 && result.records.length > 0
+      ? await this.withSearchBudget(
+        `admin:${userId ?? 'all'}`,
+        () => this.loadAdminMatchSnippets(result.records, trimmedKeyword, scope, activityWindow),
+      )
+      : {};
     return { ...result, current: page, size, matchSnippets };
+  }
+
+  /** 管理端关键词 → 命中会话 id：窗口内一次扫描并缓存，超限时返回 null 走 EXISTS。 */
+  private async resolveAdminKeywordSessions(
+    keyword: string,
+    escapedKeyword: string,
+    scope: MessageSearchScope,
+    activityWindow: ActivityWindow | null,
+  ): Promise<number[] | null> {
+    const from = activityWindow?.from ?? null;
+    const to = activityWindow?.toExclusive ?? null;
+    const cacheKey = [scope, from ?? '', to ?? '', keyword].join('\\u0000');
+    const cached = this.adminKeywordCache.get(cacheKey);
+    if (cached != null && Date.now() - cached.at < ADMIN_KEYWORD_CACHE_TTL_MS) {
+      return cached.truncated ? null : cached.ids;
+    }
+    const ids = await this.messageRepo.selectSessionIdsByContentLike(
+      escapedKeyword, scope, from, to, ADMIN_MATCHED_SESSION_LIMIT,
+    );
+    const entry = { ids, truncated: ids.length >= ADMIN_MATCHED_SESSION_LIMIT, at: Date.now() };
+    this.adminKeywordCache.delete(cacheKey);
+    this.adminKeywordCache.set(cacheKey, entry);
+    if (this.adminKeywordCache.size > ADMIN_KEYWORD_CACHE_MAX) {
+      const oldest = this.adminKeywordCache.keys().next().value;
+      if (oldest != null) this.adminKeywordCache.delete(oldest);
+    }
+    return entry.truncated ? null : entry.ids;
   }
 
   private async loadAdminMatchSnippets(
@@ -689,6 +756,9 @@ export class SessionService {
       if (fresh.phase === 'RUNNING' || fresh.phase === 'WAITING_APPROVAL'
         || fresh.phase === 'RESUMING' || fresh.phase === 'CANCELLING') {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '会话运行中，无法删除');
+      }
+      if (this.beforeSessionDeleted) {
+        await this.beforeSessionDeleted(id, tx);
       }
       await txRepo.logicalDelete(id);
     });
@@ -973,8 +1043,6 @@ export class SessionService {
       dateFrom?: string | null;
       dateTo?: string | null;
       sessionType?: string | null;
-      page?: number | null;
-      size?: number | null;
     } = {},
   ): Promise<MessageSearchResult> {
     if (keyword == null || keyword.trim().length === 0) {
@@ -984,73 +1052,57 @@ export class SessionService {
     if (trimmed.length > SEARCH_KEYWORD_MAX_LENGTH) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, `搜索关键词不能超过 ${SEARCH_KEYWORD_MAX_LENGTH} 个字符`);
     }
-    const list = normalizeSearchListParams(raw);
-    if ((list.page - 1) * list.size > SEARCH_OFFSET_CAP) {
-      const prepared = this.prepareSearch(trimmed);
-      return { items: [], total: 0, page: list.page, size: list.size, path: prepared.path };
-    }
-    const enabled = this.searchFulltextEnabled();
-    let prepared = prepareMessageSearch(trimmed, enabled);
-    if (prepared.path === 'FULLTEXT') {
-      try {
-        return await this.executeMessageSearch(userId, trimmed, prepared, list);
-      } catch (err) {
-        if (!isFulltextDegradeError(err)) throw err;
-        console.warn(`Fulltext search degraded to LIKE: ${(err as Error).message}`);
-        prepared = prepareMessageSearch(trimmed, false);
-      }
-    }
-    return this.executeMessageSearch(userId, trimmed, prepared, list);
+    const params = normalizeUserSearchParams(raw);
+    const window = resolveUserSearchWindow(params.dateFrom, params.dateTo);
+    return this.withSearchBudget(`user:${userId}`, () => this.executeUserSearch(userId, trimmed, params, window));
   }
 
-  private searchFulltextEnabled(): boolean {
-    if (process.env.SEARCH_FULLTEXT_ENABLED != null && process.env.SEARCH_FULLTEXT_ENABLED !== '') {
-      return isSearchFulltextEnabled();
+  private async withSearchBudget<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await this.searchLimiter.run(key, fn);
+    } catch (err) {
+      if (isSearchTimeoutError(err)) throw new BusinessException(ErrorCode.SEARCH_BUSY);
+      throw err;
     }
-    return loadConfig().app.search?.fulltextEnabled !== false;
   }
 
-  private prepareSearch(keyword: string): PreparedSearch {
-    return prepareMessageSearch(keyword, this.searchFulltextEnabled());
-  }
-
-  private async executeMessageSearch(
+  private async executeUserSearch(
     userId: number,
     keyword: string,
-    prepared: PreparedSearch,
-    list: SearchListParams,
+    params: { agentId: number | null; sessionType: 'NORMAL' | 'SIDE_TASK' | null; dateFrom: string; dateTo: string },
+    window: ActivityWindow,
   ): Promise<MessageSearchResult> {
-    const filter: MessageSearchSqlFilter = {
-      mode: prepared.path,
+    const filter: UserMessageSearchFilter = {
       userId,
-      match: prepared.match,
-      agentId: list.agentId,
-      createdFrom: list.createdFrom,
-      createdToExclusive: list.createdToExclusive,
-      sessionType: list.sessionType,
-      limit: list.size,
-      offset: (list.page - 1) * list.size,
+      escapedKeyword: escapeLike(keyword),
+      agentId: params.agentId,
+      sessionType: params.sessionType,
+      activeFrom: window.from!,
+      activeToExclusive: window.toExclusive!,
+      createdFrom: window.from!,
+      createdToExclusive: window.toExclusive!,
     };
-    const [aggs, total] = await Promise.all([
-      this.sessionRepo.selectMatchingSessions(filter),
-      this.sessionRepo.countMatchingSessions(filter),
-    ]);
-    const empty: MessageSearchResult = { items: [], total, page: list.page, size: list.size, path: prepared.path };
-    if (aggs.length === 0) return empty;
-    const ids = aggs.map((row) => row.sessionId);
-    const loaded = await this.sessionRepo.selectByIds(ids);
-    const byId = new Map(loaded.filter((s) => s.id != null).map((s) => [s.id!, s]));
-    const ordered: Session[] = [];
-    for (const id of ids) {
-      const session = byId.get(id);
-      if (session != null) ordered.push(session);
-    }
-    const rawHits = await this.messageRepo.selectHitMessages(
+    const { sessions: rows, candidateLimitReached } = await this.sessionRepo.selectUserSearchSessions(filter);
+    const truncated = candidateLimitReached || rows.length > SEARCH_RESULT_LIMIT;
+    const pageRows = rows.slice(0, SEARCH_RESULT_LIMIT);
+    if (pageRows.length === 0) return { items: [], truncated };
+    const sessions: Session[] = pageRows.map((row) => ({
+      id: row.sessionId,
+      userId,
+      title: row.title,
+      sessionType: row.sessionType,
+      parentSessionId: row.parentSessionId,
+      updatedAt: row.updatedAt,
+      phase: row.phase,
+      status: row.status,
+      agentId: row.agentId,
+    }));
+    const ids = sessions.map((session) => session.id!);
+    const rawHits = await this.messageRepo.selectUserSearchHits(
       ids,
-      prepared.path,
-      prepared.match,
-      list.createdFrom,
-      list.createdToExclusive,
+      filter.escapedKeyword,
+      filter.createdFrom,
+      filter.createdToExclusive,
     );
     const hitsBySession = new Map<number, MessageSearchHitRow[]>();
     for (const hit of rawHits) {
@@ -1058,16 +1110,15 @@ export class SessionService {
       listHits.push(hit);
       hitsBySession.set(hit.sessionId, listHits);
     }
-    const rootIdBySession = await this.resolveSearchRoots(ordered);
-    const agentMap = await this.batchLoadAgents(ordered);
-    const aggById = new Map(aggs.map((row) => [row.sessionId, row]));
+    const rootIdBySession = await this.resolveSearchRoots(sessions);
+    const agentMap = await this.batchLoadAgents(sessions);
     const items: MessageSearchGroup[] = [];
-    for (const session of ordered) {
+    for (const session of sessions) {
       if (session.sessionType === 'SIDE_TASK' && !rootIdBySession.has(session.id!)) continue;
       const raw = hitsBySession.get(session.id!) ?? [];
       const hits: MessageSearchHit[] = [];
       for (const hit of raw) {
-        const snippet = this.searchSnippet(hit.content ?? null, keyword, prepared.snippetTerms);
+        const snippet = this.searchSnippet(hit.content ?? null, keyword, [keyword]);
         if (snippet == null) continue;
         hits.push({
           messageId: hit.messageId,
@@ -1077,8 +1128,6 @@ export class SessionService {
         });
       }
       if (hits.length === 0) continue;
-      const sqlCount = aggById.get(session.id!)?.hitCount ?? hits.length;
-      const hitCount = hits.length < raw.length ? hits.length : Math.max(sqlCount, hits.length);
       const agent = session.agentId != null ? agentMap.get(session.agentId) : undefined;
       items.push({
         sessionId: session.id!,
@@ -1091,11 +1140,11 @@ export class SessionService {
         status: session.status ?? 'ACTIVE',
         agentId: session.agentId ?? null,
         agentName: agent?.name ?? null,
-        hitCount,
+        hitCount: hits.length,
         hits,
       });
     }
-    return { items, total, page: list.page, size: list.size, path: prepared.path };
+    return { items, truncated };
   }
 
   /**
@@ -1787,6 +1836,11 @@ export class SessionService {
 
   getMaxMessageId(sessionId: number): Promise<number> {
     return this.messageRepo.selectMaxMessageId(sessionId);
+  }
+
+  /** 最后一条 assistant 消息 id（进展播报锚点）：没有则 null。 */
+  getLastAssistantMessageId(sessionId: number): Promise<number | null> {
+    return this.messageRepo.selectLastAssistantMessageId(sessionId);
   }
 
   /** 按 id 单调序取最后一条用户消息，不受 created_at 时钟偏移影响。 */

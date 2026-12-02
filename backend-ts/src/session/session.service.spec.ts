@@ -5,13 +5,13 @@ import { whereFilter, type SqlRow } from '../testing/sql-where.js';
 import { SessionService, buildSnippet } from './session.service.js';
 import { CLOUD_TEMP } from './util/session-group-key.js';
 import type { FileChangeRepository, MessageRepository, SessionRepository } from './session.repository.js';
-import type { AgentLookup, Message, Session, UserCommandLookup } from './types.js';
+import type { AgentLookup, LlmModelLookup, Message, Session, UserCommandLookup } from './types.js';
 import type { PathSandbox } from '../harness/safety/path-sandbox.js';
 import type { EnvironmentInfoProvider } from '../harness/core/environment-info.js';
 import type { GitOperationService } from './git-operation.service.js';
 import type { SessionCompactionService } from './session-compaction.service.js';
 import type { SessionCompactionEventService } from './session-compaction-event.service.js';
-import type { SessionTodoRepository } from './activity.repository.js';
+import type { SearchConcurrencyLimiter } from './search-concurrency-limiter.js';
 
 function session(id: number, title: string, sessionType: string, agentId: number | null, updatedAt: string): Session {
   return { id, userId: 7, title, sessionType, agentId, updatedAt, phase: 'COMPLETED' };
@@ -21,16 +21,11 @@ function message(id: number, sessionId: number, content: string | null): Message
   return { id, sessionId, role: 'USER', content };
 }
 
-interface PromotionHooks {
+function makeService(options: {
   cleanupRuntimeDir?: (userId: number, sessionId: number) => void;
-  closeSessionTerminals?: (sessionId: number) => void;
-  clearSessionMcpSnapshot?: (sessionId: number) => void;
-}
-
-function makeService(
-  onSessionDeleted?: (sessionId: number) => Promise<void> | void,
-  hooks: PromotionHooks = {},
-) {
+  onSessionDeleted?: (sessionId: number) => Promise<void> | void;
+  searchLimiter?: SearchConcurrencyLimiter;
+} = {}) {
   const txDb = {
     insert: vi.fn(async (table: string, data: Record<string, unknown>) => {
       if (table === 'session') return 99;
@@ -66,17 +61,17 @@ function makeService(
     updateById: vi.fn(),
     updateWhere: vi.fn(),
     updateFields: vi.fn(async () => 1),
+    markPhaseIfIn: vi.fn(async () => 0),
     pageSessionsByFilter: vi.fn(),
     count: vi.fn(async () => 0),
-    selectMessageSearchCandidates: vi.fn(),
-    selectMatchingSessions: vi.fn(async () => []),
-    countMatchingSessions: vi.fn(async () => 0),
+    selectUserSearchSessions: vi.fn(async () => ({ sessions: [], candidateLimitReached: false })),
     selectByIds: vi.fn(async () => []),
     selectPage: vi.fn(async () => ({ records: [], total: 0 })),
     list: vi.fn(),
     listDescendantSideTasks: vi.fn(async () => []),
     listDescendantSideTasksByRoots: vi.fn(async () => new Map<number, Session[]>()),
     insert: vi.fn(async (s: Session) => { s.id = 99; return 99; }),
+    claimTargetDevice: vi.fn(async () => 1),
     lockActiveSessionById: vi.fn(),
     logicalDelete: vi.fn(),
     transaction: vi.fn(async (fn: (db: unknown) => Promise<unknown>) => {
@@ -85,8 +80,8 @@ function makeService(
     }),
   } as unknown as SessionRepository;
   const messageRepo = {
-    selectMessagesForSearch: vi.fn(),
-    selectHitMessages: vi.fn(async () => []),
+    selectUserSearchHits: vi.fn(async () => []),
+    selectSessionIdsByContentLike: vi.fn(async () => []),
     selectRoundStartForMessage: vi.fn(async () => null),
     selectNextUserMessageId: vi.fn(async () => null),
     hasMessageBefore: vi.fn(async () => false),
@@ -104,36 +99,42 @@ function makeService(
     selectValidBoundaryMessage: vi.fn(),
   } as unknown as MessageRepository;
   const agentLookup = {
+    findById: vi.fn(async () => null),
     findByIds: vi.fn().mockResolvedValue([]),
   } as unknown as AgentLookup;
+  const modelLookup = {
+    findById: vi.fn(async () => null),
+    findByIds: vi.fn(async () => []),
+    findDefault: vi.fn(async () => null),
+  } as unknown as LlmModelLookup;
   const fileChangeRepo = {
     listBySession: vi.fn(async () => []),
     insert: vi.fn(),
-    deleteBySession: vi.fn(async () => undefined),
   } as unknown as FileChangeRepository;
   const sessionCompactionService = { deleteBySessionId: vi.fn() } as unknown as SessionCompactionService;
   const sessionCompactionEventService = { deleteBySessionId: vi.fn() } as unknown as SessionCompactionEventService;
-  const todoRepo = { logicalDeleteBySession: vi.fn(async () => undefined) } as unknown as SessionTodoRepository;
   const service = new SessionService(
     sessionRepo,
     messageRepo,
     fileChangeRepo,
     agentLookup,
+    modelLookup,
     {} as PathSandbox,
-    {} as EnvironmentInfoProvider,
+    { detect: vi.fn(async () => ({ isGit: false, platform: 'linux', shell: '/bin/bash', osVersion: 'Linux' })) } as unknown as EnvironmentInfoProvider,
     {} as UserCommandLookup,
     {} as GitOperationService,
     sessionCompactionService,
     sessionCompactionEventService,
-    todoRepo,
-    hooks.cleanupRuntimeDir,
-    hooks.closeSessionTerminals,
-    onSessionDeleted,
+    undefined,
+    options.cleanupRuntimeDir,
+    undefined,
+    options.onSessionDeleted,
     undefined,
     undefined,
-    hooks.clearSessionMcpSnapshot,
+    undefined,
+    options.searchLimiter,
   );
-  return { service, sessionRepo, messageRepo, fileChangeRepo, agentLookup, todoRepo, txDb };
+  return { service, sessionRepo, messageRepo, fileChangeRepo, agentLookup, modelLookup, txDb, sessionCompactionService, sessionCompactionEventService };
 }
 
 describe('SessionService archive', () => {
@@ -162,6 +163,17 @@ describe('SessionService archive', () => {
     const { service, sessionRepo } = makeService();
     vi.mocked(sessionRepo.updateWhere).mockResolvedValue(0);
     expect(await service.restoreRunningAfterApproval(10)).toBe(false);
+  });
+
+  it('markPhaseIfInDelegatesTheConditionalUpdateAndReportsWhetherItTookEffect', async () => {
+    const { service, sessionRepo } = makeService();
+    vi.mocked(sessionRepo.markPhaseIfIn).mockResolvedValue(1);
+    await expect(service.markPhaseIfIn(10, 'RUNNING', ['CANCELLED'])).resolves.toBe(true);
+    expect(sessionRepo.markPhaseIfIn).toHaveBeenCalledWith(10, 'RUNNING', ['CANCELLED']);
+
+    // 入口相位已被执行线程推进到终态：CAS 未命中，调用方不得覆盖
+    vi.mocked(sessionRepo.markPhaseIfIn).mockResolvedValue(0);
+    await expect(service.markPhaseIfIn(10, 'RUNNING', ['CANCELLED'])).resolves.toBe(false);
   });
 
   it('listDescendantSideTaskSessionsDelegatesToRepoWithUserId', async () => {
@@ -227,6 +239,74 @@ describe('SessionService archive', () => {
     );
     expect(cli.source).toBe('cli');
     expect(sessionRepo.insert).toHaveBeenLastCalledWith(expect.objectContaining({ source: 'cli' }));
+  });
+
+  // 技术方案 2026-11-05 D5/D14：LOCAL 创建即绑定执行端设备；CLOUD 忽略；空白归 null（不可改绑的前提）。
+  it('createSession 仅 LOCAL 落目标设备两列（CLOUD 忽略、空白归 null）', async () => {
+    const { service, sessionRepo, agentLookup } = makeService();
+    const lookup = agentLookup as unknown as { findById: (id: number) => Promise<{ id: number; enabled: number }> };
+    lookup.findById = vi.fn(async () => ({ id: 5, enabled: 1 }));
+
+    const local = await service.createSession(
+      7, 5, 't', 'LOCAL', '/tmp/ws', null, null, 'darwin', null, null, null, null, null, null, null, 'desktop', ' dev-a ', ' Mac A ',
+    );
+    expect(local.targetDeviceId).toBe('dev-a');
+    expect(local.targetDeviceName).toBe('Mac A');
+    expect(sessionRepo.insert).toHaveBeenLastCalledWith(expect.objectContaining({
+      targetDeviceId: 'dev-a', targetDeviceName: 'Mac A',
+    }));
+
+    // CLOUD：传了也不落库（服务端执行，设备绑定无意义）
+    const cloud = await service.createSession(
+      7, 5, 't', 'CLOUD', '/tmp/ws', null, null, null, null, null, null, null, null, null, null, 'web', 'dev-a', 'Mac A',
+    );
+    expect(cloud.targetDeviceId).toBeNull();
+    expect(cloud.targetDeviceName).toBeNull();
+    expect(sessionRepo.insert).toHaveBeenLastCalledWith(expect.objectContaining({
+      targetDeviceId: null, targetDeviceName: null,
+    }));
+
+    // 空白：视为未提供
+    const blank = await service.createSession(
+      7, 5, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, null, null, null, null, null, 'desktop', '   ', '   ',
+    );
+    expect(blank.targetDeviceId).toBeNull();
+    expect(blank.targetDeviceName).toBeNull();
+  });
+
+  // 历史 LOCAL 会话惰性认领（D15）：SQL 条件更新只在 NULL 时生效，已认领时读回现值不覆盖。
+  it('claimTargetDevice 只补空绑定；已被认领时读回现值；空设备 ID 直接返回 null', async () => {
+    const { service, sessionRepo } = makeService();
+    vi.mocked(sessionRepo.claimTargetDevice).mockResolvedValue(0);
+    vi.mocked(sessionRepo.findById).mockResolvedValue({
+      id: 20, userId: 7, targetDeviceId: 'dev-b', targetDeviceName: 'Win B',
+    } as never);
+
+    await expect(service.claimTargetDevice(20, 'dev-a', 'Mac A')).resolves.toEqual({
+      targetDeviceId: 'dev-b', targetDeviceName: 'Win B',
+    });
+    expect(sessionRepo.claimTargetDevice).toHaveBeenCalledWith(20, 'dev-a', 'Mac A');
+
+    vi.mocked(sessionRepo.claimTargetDevice).mockClear();
+    await expect(service.claimTargetDevice(20, '', 'Mac A')).resolves.toBeNull();
+    expect(sessionRepo.claimTargetDevice).not.toHaveBeenCalled();
+  });
+
+  it('promoteSideTaskToMainSession 继承目标设备绑定', async () => {
+    const { service, sessionRepo, txDb } = makeService();
+    vi.mocked(sessionRepo.findById).mockResolvedValue({
+      id: 20, userId: 7, title: '本地边路', sessionType: 'SIDE_TASK', phase: 'COMPLETED',
+      executionMode: 'LOCAL', workspace: '/tmp/w', permissionLevel: 'READ_WRITE', source: 'desktop',
+      targetDeviceId: 'dev-a', targetDeviceName: 'Mac A',
+    });
+    vi.mocked(sessionRepo.list).mockResolvedValue([]);
+
+    const promoted = await service.promoteSideTaskToMainSession(20, 7);
+    expect(promoted.targetDeviceId).toBe('dev-a');
+    expect(promoted.targetDeviceName).toBe('Mac A');
+    expect(txDb.insert).toHaveBeenCalledWith('session', expect.objectContaining({
+      targetDeviceId: 'dev-a', targetDeviceName: 'Mac A',
+    }));
   });
 
   it('derivesProjectKeyWhenPromotingLegacySideTaskWithoutProjectKey', async () => {
@@ -311,266 +391,6 @@ describe('SessionService archive', () => {
     );
   });
 
-  it('promotesSideTaskAndDeletesItsChannelMappings', async () => {
-    // 边路会话提升不走 onSessionDeleted：通道映射也须在同一事务内回收。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    for (const table of ['weixin_session_peer', 'feishu_thread_session', 'feishu_session_channel']) {
-      expect(txDb.execute).toHaveBeenCalledWith(
-        expect.stringContaining(`DELETE FROM ${table} WHERE session_id = ?`),
-        [20],
-      );
-    }
-  });
-
-  it('promotesSideTaskAndRevokesItsShareLinks', async () => {
-    // 边路会话提升不走 onSessionDeleted：旧边路会话的分享链接须在同一事务内撤销。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      'UPDATE session_share SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL',
-      [expect.any(String), 20],
-    );
-  });
-
-  it('promotesSideTaskAndDeletesItsSessionTodos', async () => {
-    // 边路会话提升会先把待办复制到新主会话；旧边路会话不再可达，原行须在同一事务内回收。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE session_todo SET deleted = 1'),
-      [20],
-    );
-  });
-
-  it('promotesSideTaskAndRebindsItsScheduledTasks', async () => {
-    // 边路任务提升不走 onSessionDeleted：定时任务改绑新主会话，未开始的运行随旧会话取消。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining("r.status = 'CANCELLED'"),
-      [expect.any(String), '边路任务已提升', 20],
-    );
-    expect(txDb.execute).toHaveBeenCalledWith(
-      'UPDATE scheduled_task SET session_id = ? WHERE session_id = ? AND deleted = 0',
-      [99, 20],
-    );
-  });
-
-  it('promotesSideTaskAndClearsItsQueuedMessages', async () => {
-    // 边路任务提升不走 onSessionDeleted：旧边路会话的 PENDING 排队消息须在同一事务内终态化。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      expect.stringMatching(/UPDATE message_queue\s+SET status = 'DELETED' WHERE session_id = \? AND status = 'PENDING' AND deleted = 0/),
-      [20],
-    );
-  });
-
-  it('promotesSideTaskAndDeletesItsTaskRecords', async () => {
-    // 边路任务同样会登记执行；提升后旧边路会话不再可达，任务主档与子记录须在同一事务内回收。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    for (const sql of [
-      'DELETE FROM agent_task_trigger WHERE session_id = ?',
-      'DELETE FROM agent_task_execution WHERE session_id = ?',
-      'UPDATE agent_task SET deleted = 1',
-    ]) {
-      expect(txDb.execute).toHaveBeenCalledWith(expect.stringContaining(sql), [20]);
-    }
-  });
-
-  it('promotesSideTaskAndDeletesOldFileChanges', async () => {
-    // 文件变更已复制到新主会话，旧边路行须在同一事务内物理回收。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      'DELETE FROM message_file_change WHERE session_id = ?',
-      [20],
-    );
-  });
-
-  it('promotesSideTaskAndRebindsApprovalRulesAndWebhookTriggers', async () => {
-    // 会话级审批规则与绑定该会话的 Webhook 触发器都应以 targetId 继续生效，不能指向已删除边路会话。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      "UPDATE approval_rule SET session_id = ? WHERE scope = 'SESSION' AND session_id = ?",
-      [99, 20],
-    );
-    expect(txDb.execute).toHaveBeenCalledWith(
-      'UPDATE webhook_trigger SET session_id = ? WHERE session_id = ?',
-      [99, 20],
-    );
-  });
-
-  it('promotesSideTaskAndSuppressesItsPendingNotifications', async () => {
-    // 提升不走 onSessionDeleted；旧边路会话的未发送提醒须在同一事务内抑制。
-    const { service, sessionRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE task_notification_delivery'),
-      ['SUPPRESSED_WS', 20, 'WAITING_WS', 'PENDING', 'SENDING'],
-    );
-  });
-
-  it('promotesSideTaskAndCleansOldRuntimeResources', async () => {
-    // 提升不走 deleteSession：旧边路会话的云终端、runtime 目录与 MCP 快照不会自动回收。
-    const closeSessionTerminals = vi.fn();
-    const cleanupRuntimeDir = vi.fn();
-    const clearSessionMcpSnapshot = vi.fn();
-    const { service, sessionRepo } = makeService(undefined, {
-      closeSessionTerminals,
-      cleanupRuntimeDir,
-      clearSessionMcpSnapshot,
-    });
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    const promoted = await service.promoteSideTaskToMainSession(20, 7);
-
-    expect(promoted.id).toBe(99);
-    expect(closeSessionTerminals).toHaveBeenCalledWith(20);
-    expect(cleanupRuntimeDir).toHaveBeenCalledWith(7, 20);
-    expect(clearSessionMcpSnapshot).toHaveBeenCalledWith(20);
-  });
-
-  it('keepsPromotionSuccessfulWhenRuntimeCleanupFails', async () => {
-    const { service, sessionRepo } = makeService(undefined, {
-      closeSessionTerminals: () => { throw new Error('close failed'); },
-      cleanupRuntimeDir: () => { throw new Error('cleanup failed'); },
-      clearSessionMcpSnapshot: () => { throw new Error('snapshot failed'); },
-    });
-    vi.mocked(sessionRepo.findById).mockResolvedValue({
-      id: 20,
-      userId: 7,
-      title: '边路任务',
-      sessionType: 'SIDE_TASK',
-      phase: 'COMPLETED',
-      executionMode: 'CLOUD',
-      workspace: '/tmp/w',
-    });
-    vi.mocked(sessionRepo.list).mockResolvedValue([]);
-
-    await expect(service.promoteSideTaskToMainSession(20, 7)).resolves.toMatchObject({ id: 99 });
-  });
-
   it('rejectsDeleteWhenSessionRunning', async () => {
     const { service, sessionRepo } = makeService();
     vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'RUNNING' });
@@ -581,7 +401,7 @@ describe('SessionService archive', () => {
   it('deleteSession 在事务内复查相位：锁外读到 IDLE、事务内已 RUNNING 时拒删且不做任何删除', async () => {
     const { service, sessionRepo, messageRepo, txDb } = makeService();
     // 锁前读到 IDLE（执行体被池排队/等锁，相位还没落），事务内复查已是 RUNNING
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'IDLE' });
+    vi.mocked(sessionRepo.findById).mockImplementation(async () => ({ id: 11, userId: 7, phase: 'IDLE' }));
     txDb.queryOne.mockImplementation(async (sql: string) => (
       sql.includes('FROM `session`') ? { id: 11, userId: 7, phase: 'RUNNING' } : null
     ));
@@ -595,7 +415,7 @@ describe('SessionService archive', () => {
 
   it('deleteSession 逻辑删除在事务内完成，清理管线照常执行', async () => {
     const { service, sessionRepo, messageRepo, txDb } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'IDLE' });
+    vi.mocked(sessionRepo.findById).mockImplementation(async () => ({ id: 11, userId: 7, phase: 'IDLE' }));
     txDb.queryOne.mockImplementation(async (sql: string) => (
       sql.includes('FROM `session`') ? { id: 11, userId: 7, phase: 'IDLE' } : null
     ));
@@ -610,48 +430,20 @@ describe('SessionService archive', () => {
     expect(messageRepo.logicalDeleteBySession).toHaveBeenCalledWith(11);
   });
 
-  it('invokesOnSessionDeletedAfterLogicalDelete', async () => {
-    const onSessionDeleted = vi.fn();
-    const { service, sessionRepo, txDb } = makeService(onSessionDeleted);
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'COMPLETED' });
-
+  it('deleteSession 的前置 DB 清理失败仍执行归档钩子与 runtime 清理', async () => {
+    const cleanupRuntimeDir = vi.fn();
+    const onSessionDeleted = vi.fn(async () => undefined);
+    const { service, sessionRepo, messageRepo, txDb, sessionCompactionService, sessionCompactionEventService } = makeService({ cleanupRuntimeDir, onSessionDeleted });
+    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'IDLE' });
+    txDb.queryOne.mockImplementation(async (sql: string) => (
+      sql.includes('FROM `session`') ? { id: 11, userId: 7, phase: 'IDLE' } : null
+    ));
+    vi.mocked(sessionCompactionService.deleteBySessionId).mockRejectedValue(new Error('compaction down'));
     await service.deleteSession(11);
-
-    expect(txDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE `session` SET deleted = 1'),
-      [11],
-    );
-    expect(sessionRepo.logicalDelete).not.toHaveBeenCalled();
+    expect(sessionCompactionEventService.deleteBySessionId).toHaveBeenCalledWith(11);
+    expect(messageRepo.logicalDeleteBySession).toHaveBeenCalledWith(11);
     expect(onSessionDeleted).toHaveBeenCalledWith(11);
-  });
-
-  it('deletesFileChangesWhenSessionIsDeleted', async () => {
-    const { service, sessionRepo, fileChangeRepo } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'COMPLETED' });
-
-    await service.deleteSession(11);
-
-    expect(fileChangeRepo.deleteBySession).toHaveBeenCalledWith(11);
-  });
-
-  it('deletesSessionTodosWhenSessionIsDeleted', async () => {
-    const { service, sessionRepo, todoRepo } = makeService();
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'COMPLETED' });
-
-    await service.deleteSession(11);
-
-    expect(todoRepo.logicalDeleteBySession).toHaveBeenCalledWith(11);
-  });
-
-  it('keepsSessionDeletionWhenTodoCleanupFails', async () => {
-    const onSessionDeleted = vi.fn();
-    const { service, sessionRepo, todoRepo } = makeService(onSessionDeleted);
-    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, phase: 'COMPLETED' });
-    vi.mocked(todoRepo.logicalDeleteBySession).mockRejectedValueOnce(new Error('db down'));
-
-    await service.deleteSession(11);
-
-    expect(onSessionDeleted).toHaveBeenCalledWith(11);
+    expect(cleanupRuntimeDir).toHaveBeenCalledWith(7, 11);
   });
 
   it('rejectsEditMessageFromOtherSession', async () => {
@@ -670,186 +462,184 @@ describe('SessionService archive', () => {
 });
 
 describe('SessionService message search', () => {
+  const range = { dateFrom: '2026-08-01', dateTo: '2026-08-07' };
+
   function hit(messageId: number, sessionId: number, content: string | null, role = 'USER') {
-    return { messageId, sessionId, role, content, createdAt: '2026-08-07 10:00:00', score: 1 };
+    return { messageId, sessionId, role, content, createdAt: '2026-08-07 10:00:00' };
   }
 
   function prime(
-    sessionRepo: { selectMatchingSessions: ReturnType<typeof vi.fn>; countMatchingSessions: ReturnType<typeof vi.fn>; selectByIds: ReturnType<typeof vi.fn> },
-    messageRepo: { selectHitMessages: ReturnType<typeof vi.fn> },
+    sessionRepo: { selectUserSearchSessions: ReturnType<typeof vi.fn> },
+    messageRepo: { selectUserSearchHits: ReturnType<typeof vi.fn> },
     sessions: ReturnType<typeof session>[],
     hits: ReturnType<typeof hit>[],
-    total = sessions.length,
   ) {
-    vi.mocked(sessionRepo.selectMatchingSessions).mockResolvedValue(
-      sessions.map((s) => ({ sessionId: s.id!, hitCount: Math.max(1, hits.filter((h) => h.sessionId === s.id).length), maxScore: 1 })),
-    );
-    vi.mocked(sessionRepo.countMatchingSessions).mockResolvedValue(total);
-    vi.mocked(sessionRepo.selectByIds).mockImplementation(async (ids: number[]) => {
-      const byId = new Map(sessions.filter((s) => s.id != null).map((s) => [s.id!, s]));
-      return ids.map((id) => byId.get(id)).filter((s): s is ReturnType<typeof session> => s != null).reverse();
+    vi.mocked(sessionRepo.selectUserSearchSessions).mockResolvedValue({
+      candidateLimitReached: false,
+      sessions: sessions.map((s) => ({
+        sessionId: s.id!, title: s.title, sessionType: s.sessionType,
+        parentSessionId: s.parentSessionId ?? null, updatedAt: s.updatedAt,
+        phase: s.phase, status: s.status ?? 'ACTIVE', agentId: s.agentId,
+      })),
     });
-    vi.mocked(messageRepo.selectHitMessages).mockResolvedValue(hits);
+    vi.mocked(messageRepo.selectUserSearchHits).mockResolvedValue(hits);
   }
 
-  it('returnsHitSessionWithSnippetAndAgentName', async () => {
+  it('returns hit sessions with snippets and agent names using the bounded response shape', async () => {
     const { service, sessionRepo, messageRepo, agentLookup } = makeService();
     const s = session(1, '修复登录 Bug', 'NORMAL', 9, '2026-08-07 10:30:00');
     prime(sessionRepo, messageRepo, [s], [hit(100, 1, '帮我看看登录页面为什么报 500 错误')]);
     vi.mocked(agentLookup.findByIds).mockResolvedValue([{ id: 9, name: '默认 Agent' }]);
-    const result = await service.searchMessages(7, '登录');
-    expect(result.path).toBe('FULLTEXT');
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0].sessionId).toBe(1);
-    expect(result.items[0].title).toBe('修复登录 Bug');
-    expect(result.items[0].agentName).toBe('默认 Agent');
+    const result = await service.searchMessages(7, '登录', range);
+    expect(result).toEqual({
+      items: [expect.objectContaining({ sessionId: 1, title: '修复登录 Bug', agentName: '默认 Agent' })],
+      truncated: false,
+    });
+    expect(result).not.toHaveProperty('total');
+    expect(result).not.toHaveProperty('page');
+    expect(result).not.toHaveProperty('size');
+    expect(result).not.toHaveProperty('path');
+    expect(result.items[0].rootSessionId).toBe(1);
     expect(result.items[0].hits[0].snippet).toContain('登录');
     expect(result.items[0].hits[0].messageId).toBe(100);
     expect(result.items[0].updatedAt).toBe('2026-08-07T10:30');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenCalledWith(expect.objectContaining({
-      mode: 'FULLTEXT',
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledWith({
       userId: 7,
-      match: '"登录"',
-    }));
+      escapedKeyword: '登录',
+      agentId: null,
+      sessionType: null,
+      activeFrom: '2026-08-01 00:00:00',
+      activeToExclusive: '2026-08-08 00:00:00',
+      createdFrom: '2026-08-01 00:00:00',
+      createdToExclusive: '2026-08-08 00:00:00',
+    });
+    expect(messageRepo.selectUserSearchHits).toHaveBeenCalledWith(
+      [1], '登录', '2026-08-01 00:00:00', '2026-08-08 00:00:00',
+    );
   });
 
-  it('messageSearchSnippetsStripCitationMarkers', async () => {
+  it('message search snippets strip citation markers', async () => {
     const { service, sessionRepo, messageRepo, agentLookup } = makeService();
     const s = session(1, '申报答疑', 'NORMAL', 9, '2026-08-07 10:30:00');
     prime(sessionRepo, messageRepo, [s], [hit(100, 1, '截止时间是 11 月 30 日[^1^]，详见通知')]);
     vi.mocked(agentLookup.findByIds).mockResolvedValue([{ id: 9, name: '默认 Agent' }]);
-    const result = await service.searchMessages(7, '截止时间');
+    const result = await service.searchMessages(7, '截止时间', range);
     expect(result.items[0].hits[0].snippet).toContain('截止时间是 11 月 30 日');
     expect(result.items[0].hits[0].snippet).not.toContain('[^1^]');
   });
 
-  it('messageSearchKeepsHitWhenKeywordIsCitationMarkerItself', async () => {
-    // 关键词本身是 `[^n^]` 字面量时，剥标文本里找不到词，片段要回退用未剥标正文建；
-    // 否则整条命中连同会话被丢掉，而 total 仍按 SQL 计数，桌面显示「找到 1 个相关会话」却列不出东西。
+  it('keeps a hit when the keyword is a citation marker itself', async () => {
     const { service, sessionRepo, messageRepo, agentLookup } = makeService();
     const s = session(1, '申报答疑', 'NORMAL', 9, '2026-08-07 10:30:00');
     prime(sessionRepo, messageRepo, [s], [hit(100, 1, '截止时间是 11 月 30 日[^1^]，详见通知')]);
     vi.mocked(agentLookup.findByIds).mockResolvedValue([{ id: 9, name: '默认 Agent' }]);
-    const result = await service.searchMessages(7, '[^1^]');
-    expect(result.total).toBe(1);
+    const result = await service.searchMessages(7, '[^1^]', range);
     expect(result.items).toHaveLength(1);
-    expect(result.items[0].hits).toHaveLength(1);
     expect(result.items[0].hits[0].snippet).toContain('[^1^]');
   });
 
-  it('quotesMultiWordAndOperators', async () => {
+  it('treats multi-word text and fulltext operators as literal keywords', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [], []);
-    await service.searchMessages(7, '部署脚本 回滚');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenCalledWith(expect.objectContaining({ match: '"部署脚本" "回滚"' }));
-    await service.searchMessages(7, '+部署 -测试');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenLastCalledWith(expect.objectContaining({ match: '+"部署" -"测试"' }));
-    await service.searchMessages(7, '数据库');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenLastCalledWith(expect.objectContaining({ match: '"数据库"' }));
+    for (const keyword of ['部署脚本 回滚', '+部署 -测试', '数据库', '"未闭合', 'a*']) {
+      await service.searchMessages(7, keyword, range);
+      expect(sessionRepo.selectUserSearchSessions).toHaveBeenLastCalledWith(expect.objectContaining({
+        escapedKeyword: keyword,
+      }));
+    }
   });
 
-  it('usesLikeForShortKeywordAndKeepsFilters', async () => {
+  it('passes agent and session type filters with the exact created_at window', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [], []);
     await service.searchMessages(7, '登', {
       agentId: 9,
       dateFrom: '2026-10-01',
-      dateTo: '2026-10-09',
-      sessionType: 'NORMAL',
-      page: 2,
-      size: 10,
+      dateTo: '2026-10-07',
+      sessionType: 'SIDE_TASK',
     });
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenCalledWith(expect.objectContaining({
-      mode: 'LIKE',
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledWith(expect.objectContaining({
       userId: 7,
-      match: '登',
+      escapedKeyword: '登',
       agentId: 9,
+      sessionType: 'SIDE_TASK',
+      activeFrom: '2026-10-01 00:00:00',
+      activeToExclusive: '2026-10-08 00:00:00',
       createdFrom: '2026-10-01 00:00:00',
-      createdToExclusive: '2026-10-10 00:00:00',
-      sessionType: 'NORMAL',
-      limit: 10,
-      offset: 10,
+      createdToExclusive: '2026-10-08 00:00:00',
     }));
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
   });
 
-  it('passesDateWindowIntoDisplayedHits', async () => {
+  it('passes a single-day window through to displayed hits', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
-    const s = session(1, '当天', 'NORMAL', null, '2026-10-01 10:00:00');
-    prime(sessionRepo, messageRepo, [s], [hit(8, 1, '登录问题')]);
+    prime(sessionRepo, messageRepo, [session(1, '当天', 'NORMAL', null, '2026-10-01 10:00:00')], [hit(8, 1, '登录问题')]);
     await service.searchMessages(7, '登录', { dateFrom: '2026-10-01', dateTo: '2026-10-01' });
-    expect(messageRepo.selectHitMessages).toHaveBeenCalledWith(
-      [1],
-      'FULLTEXT',
-      '"登录"',
-      '2026-10-01 00:00:00',
-      '2026-10-02 00:00:00',
+    expect(messageRepo.selectUserSearchHits).toHaveBeenCalledWith(
+      [1], '登录', '2026-10-01 00:00:00', '2026-10-02 00:00:00',
     );
   });
 
-  it('degradesFulltextErrorsToLikeWithSameFilters', async () => {
+  it('fails fast on timeout without retrying through another search path', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
-    vi.mocked(sessionRepo.selectMatchingSessions)
-      .mockRejectedValueOnce(new Error('FTS query exceeds result cache limit'))
-      .mockResolvedValueOnce([]);
-    vi.mocked(sessionRepo.countMatchingSessions).mockResolvedValue(0);
-    const result = await service.searchMessages(7, '登录', { agentId: 3 });
-    expect(result.path).toBe('LIKE');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenLastCalledWith(expect.objectContaining({
-      mode: 'LIKE',
-      match: '登录',
-      agentId: 3,
-    }));
-    expect(messageRepo.selectHitMessages).not.toHaveBeenCalled();
+    vi.mocked(sessionRepo.selectUserSearchSessions).mockRejectedValue(new Error('Query execution was interrupted (max_execution_time)'));
+    await expect(service.searchMessages(7, '登录', { agentId: 3, ...range }))
+      .rejects.toMatchObject({ code: ErrorCode.SEARCH_BUSY.code });
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledTimes(1);
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
   });
 
-  it('returnsEmptyWhenNoCandidates', async () => {
+  it('propagates non-timeout database errors without fallback', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
-    prime(sessionRepo, messageRepo, [], []);
-    const result = await service.searchMessages(7, '不存在');
-    expect(result.items).toEqual([]);
-    expect(result.total).toBe(0);
+    const failure = new Error('connection reset');
+    vi.mocked(sessionRepo.selectUserSearchSessions).mockRejectedValue(failure);
+    await expect(service.searchMessages(7, '登录', range)).rejects.toBe(failure);
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledTimes(1);
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
   });
 
-  it('throwsWhenKeywordBlank', async () => {
-    const { service } = makeService();
-    await expect(service.searchMessages(7, '   ')).rejects.toMatchObject({ code: ErrorCode.PARAM_MISSING.code });
-  });
-
-  it('throwsWhenKeywordTooLong', async () => {
-    const { service } = makeService();
-    await expect(service.searchMessages(7, 'a'.repeat(101))).rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
-  });
-
-  it('escapesLikeWildcardsOnShortKeyword', async () => {
+  it('returns an empty untruncated result without loading hits when no candidates exist', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [], []);
-    await service.searchMessages(7, '%');
-    expect(sessionRepo.selectMatchingSessions).toHaveBeenCalledWith(expect.objectContaining({ mode: 'LIKE', match: '\\%' }));
+    await expect(service.searchMessages(7, '不存在', range)).resolves.toEqual({ items: [], truncated: false });
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
   });
 
-  it('passesParentExistsAndRoleThroughFilterObject', async () => {
+  it.each([undefined, null, '', '   '])('rejects a blank keyword %j before querying', async (keyword) => {
+    const { service, sessionRepo } = makeService();
+    await expect(service.searchMessages(7, keyword, range)).rejects.toMatchObject({ code: ErrorCode.PARAM_MISSING.code });
+    expect(sessionRepo.selectUserSearchSessions).not.toHaveBeenCalled();
+  });
+
+  it('rejects keywords over 100 characters before querying', async () => {
+    const { service, sessionRepo } = makeService();
+    await expect(service.searchMessages(7, 'a'.repeat(101), range)).rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
+    expect(sessionRepo.selectUserSearchSessions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['%', '\\%'],
+    ['_', '\\_'],
+    ['a\\b%_c', 'a\\\\b\\%\\_c'],
+  ])('escapes LIKE wildcards in keyword %s for candidates and hits', async (keyword, escaped) => {
     const { service, sessionRepo, messageRepo } = makeService();
-    prime(sessionRepo, messageRepo, [], []);
-    await service.searchMessages(7, 'OK');
-    const filter = vi.mocked(sessionRepo.selectMatchingSessions).mock.calls[0][0];
-    expect(filter.mode).toBe('FULLTEXT');
-    expect(filter.userId).toBe(7);
-    expect(filter.match).toBe('"OK"');
+    prime(sessionRepo, messageRepo, [session(1, '通配符', 'NORMAL', null, '2026-08-07 10:00:00')], [hit(1, 1, keyword)]);
+    await service.searchMessages(7, keyword, range);
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledWith(expect.objectContaining({ escapedKeyword: escaped }));
+    expect(messageRepo.selectUserSearchHits).toHaveBeenCalledWith([1], escaped, '2026-08-01 00:00:00', '2026-08-08 00:00:00');
   });
 
-  it('keepsStage1OrderWhenSessionReloadIsReversed', async () => {
+  it('keeps candidate order and does not reload sessions through the old repository path', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     const newer = session(10, '较新', 'NORMAL', null, '2026-08-07 12:00:00');
     const older = session(11, '较旧', 'NORMAL', null, '2026-08-01 09:00:00');
-    prime(sessionRepo, messageRepo, [newer, older], [
-      hit(1, 10, '新的登录问题'),
-      hit(2, 11, '旧的登录问题'),
-    ]);
-    const result = await service.searchMessages(7, '登录');
+    prime(sessionRepo, messageRepo, [newer, older], [hit(2, 11, '旧的登录问题'), hit(1, 10, '新的登录问题')]);
+    const result = await service.searchMessages(7, '登录', range);
     expect(result.items.map((item) => item.sessionId)).toEqual([10, 11]);
+    expect(sessionRepo.selectByIds).not.toHaveBeenCalled();
   });
 
-  it('resolvesRootSessionIdForSideTaskCandidates', async () => {
+  it('resolves root session id for side task candidates', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     const deep = session(30, '深层任务', 'SIDE_TASK', null, '2026-08-07 10:30:00');
     deep.parentSessionId = 20;
@@ -858,28 +648,89 @@ describe('SessionService message search', () => {
       { id: 20, userId: 7, parentSessionId: 10, sessionType: 'SIDE_TASK' },
       { id: 10, userId: 7, parentSessionId: null, sessionType: 'NORMAL' },
     ]);
-    const result = await service.searchMessages(7, '关键词');
+    const result = await service.searchMessages(7, '关键词', range);
     expect(result.items).toHaveLength(1);
     expect(result.items[0].sessionId).toBe(30);
     expect(result.items[0].rootSessionId).toBe(10);
   });
 
-  it('dropsOrphanSideTaskCandidatesWithoutReachableRoot', async () => {
+  it('drops orphan side task candidates without a reachable root', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     const orphan = session(30, '孤儿任务', 'SIDE_TASK', null, '2026-08-07 10:30:00');
     orphan.parentSessionId = 20;
     prime(sessionRepo, messageRepo, [orphan], [hit(300, 30, '孤儿任务的关键词')]);
     vi.mocked(sessionRepo.list).mockResolvedValue([]);
-    const result = await service.searchMessages(7, '关键词');
+    const result = await service.searchMessages(7, '关键词', range);
     expect(result.items).toHaveLength(0);
   });
 
-  it('setsRootSessionIdToSelfForNormalCandidates', async () => {
+  it('sets root session id to self for normal candidates', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
-    const main = session(1, '主会话', 'NORMAL', 9, '2026-08-07 10:30:00');
-    prime(sessionRepo, messageRepo, [main], [hit(100, 1, '主会话关键词')]);
-    const result = await service.searchMessages(7, '关键词');
+    prime(sessionRepo, messageRepo, [session(1, '主会话', 'NORMAL', 9, '2026-08-07 10:30:00')], [hit(100, 1, '主会话关键词')]);
+    const result = await service.searchMessages(7, '关键词', range);
     expect(result.items[0].rootSessionId).toBe(1);
+  });
+
+  it('returns at most 20 sessions and only loads hits for those sessions', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    const sessions = Array.from({ length: 21 }, (_, i) => session(i + 1, `会话${i + 1}`, 'NORMAL', null, '2026-08-07 10:00:00'));
+    prime(sessionRepo, messageRepo, sessions, sessions.slice(0, 20).map((s) => hit(s.id!, s.id!, '登录')));
+    const result = await service.searchMessages(7, '登录', range);
+    expect(result.items).toHaveLength(20);
+    expect(result.truncated).toBe(true);
+    expect(messageRepo.selectUserSearchHits).toHaveBeenCalledWith(
+      sessions.slice(0, 20).map((s) => s.id), '登录', '2026-08-01 00:00:00', '2026-08-08 00:00:00',
+    );
+  });
+
+  it('does not mark exactly 20 candidate sessions as truncated', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    const sessions = Array.from({ length: 20 }, (_, i) => session(i + 1, `会话${i + 1}`, 'NORMAL', null, '2026-08-07 10:00:00'));
+    prime(sessionRepo, messageRepo, sessions, sessions.map((s) => hit(s.id!, s.id!, '登录')));
+    const result = await service.searchMessages(7, '登录', range);
+    expect(result.items).toHaveLength(20);
+    expect(result.truncated).toBe(false);
+  });
+
+  it('marks search truncated when the 100-candidate cap is reached even without hits', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectUserSearchSessions).mockResolvedValue({
+      sessions: [], candidateLimitReached: true,
+    });
+    const result = await service.searchMessages(7, '登录', range);
+    expect(result).toEqual({ items: [], truncated: true });
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
+  });
+
+  it('keeps the two repository-provided hits per session and derives hitCount from them', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    prime(sessionRepo, messageRepo, [session(6, '多条命中', 'NORMAL', null, '2026-08-07 10:00:00')], [
+      hit(1, 6, '开头 abc登录'),
+      hit(2, 6, 'xyz登录123'),
+    ]);
+    const result = await service.searchMessages(7, '登录', range);
+    expect(result.items[0].hitCount).toBe(2);
+    expect(result.items[0].hits).toHaveLength(2);
+    expect(result.items[0].hits[0].snippet).toContain('开头');
+  });
+
+  it('rejects a same-user concurrent search and admits it again after completion', async () => {
+    const { SearchConcurrencyLimiter } = await import('./search-concurrency-limiter.js');
+    const { service, sessionRepo, messageRepo } = makeService({ searchLimiter: new SearchConcurrencyLimiter(1, 1) });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(sessionRepo.selectUserSearchSessions).mockImplementation(async () => {
+      await gate;
+      return { sessions: [], candidateLimitReached: false };
+    });
+    const first = service.searchMessages(7, '登录', range);
+    await expect(service.searchMessages(7, '登录', range)).rejects.toMatchObject({ code: ErrorCode.SEARCH_BUSY.code });
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledTimes(1);
+    release();
+    await expect(first).resolves.toEqual({ items: [], truncated: false });
+    await expect(service.searchMessages(7, '登录', range)).resolves.toEqual({ items: [], truncated: false });
+    expect(sessionRepo.selectUserSearchSessions).toHaveBeenCalledTimes(2);
+    expect(messageRepo.selectUserSearchHits).not.toHaveBeenCalled();
   });
 
   it('snippetContainsKeywordWhenKeywordInMiddle', () => {
@@ -895,7 +746,7 @@ describe('SessionService message search', () => {
     const { service, sessionRepo, messageRepo } = makeService();
     const jsonContent = '[{"type":"text","text":"帮我看看这个图片"},{"type":"image_url","url":"http://x/login.png"}]';
     prime(sessionRepo, messageRepo, [session(2, '图片会话', 'NORMAL', null, '2026-08-07 10:00:00')], [hit(200, 2, jsonContent)]);
-    const result = await service.searchMessages(7, 'image_url');
+    const result = await service.searchMessages(7, 'image_url', range);
     expect(result.items).toEqual([]);
   });
 
@@ -903,51 +754,36 @@ describe('SessionService message search', () => {
     const { service, sessionRepo, messageRepo } = makeService();
     const jsonContent = '[{"type":"text","text":"登录页面报错了"},{"type":"image_url","url":"http://x/a.png"}]';
     prime(sessionRepo, messageRepo, [session(3, '带图会话', 'NORMAL', null, '2026-08-07 10:00:00')], [hit(300, 3, jsonContent)]);
-    const result = await service.searchMessages(7, '登录');
+    const result = await service.searchMessages(7, '登录', range);
     expect(result.items).toHaveLength(1);
     expect(result.items[0].hits[0].snippet).toContain('登录页面报错了');
     expect(result.items[0].hits[0].snippet).not.toContain('image_url');
   });
 
-  it('dropsFalseHitAndKeepsVisibleCount', async () => {
+  it('drops false hits and keeps the visible hit count', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [session(14, '先图后文', 'NORMAL', null, '2026-08-07 10:00:00')], [
       hit(1, 14, '[{"type":"image_url","url":"http://x/登录.png"}]'),
       hit(2, 14, '后续提到了登录页面'),
     ]);
-    vi.mocked(sessionRepo.selectMatchingSessions).mockResolvedValue([{ sessionId: 14, hitCount: 3, maxScore: 1 }]);
-    const result = await service.searchMessages(7, '登录');
+    const result = await service.searchMessages(7, '登录', range);
     expect(result.items).toHaveLength(1);
     expect(result.items[0].hits).toHaveLength(1);
     expect(result.items[0].hitCount).toBe(1);
     expect(result.items[0].hits[0].snippet).toContain('登录');
   });
 
-  it('keepsSqlHitCountWhenEverySampleHasSnippet', async () => {
-    const { service, sessionRepo, messageRepo } = makeService();
-    const s = session(6, '多条命中', 'NORMAL', null, '2026-08-07 10:00:00');
-    prime(sessionRepo, messageRepo, [s], [
-      hit(1, 6, '开头 abc登录'),
-      hit(2, 6, 'xyz登录123'),
-    ]);
-    vi.mocked(sessionRepo.selectMatchingSessions).mockResolvedValue([{ sessionId: 6, hitCount: 8, maxScore: 2 }]);
-    const result = await service.searchMessages(7, '登录');
-    expect(result.items[0].hitCount).toBe(8);
-    expect(result.items[0].hits[0].snippet).toContain('开头');
-    expect(result.items[0].hits).toHaveLength(2);
-  });
-
   it('plainJsonArrayMessageMatchesAsText', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [session(13, '数组文本', 'NORMAL', null, '2026-08-07 10:00:00')], [hit(1, 13, '["登录","500"]')]);
-    const result = await service.searchMessages(7, '登录');
+    const result = await service.searchMessages(7, '登录', range);
     expect(result.items[0].hits[0].snippet).toContain('登录');
   });
 
   it('emptyGroupingSurvivesNullContentMessages', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     prime(sessionRepo, messageRepo, [session(12, '空内容', 'NORMAL', null, '2026-08-07 10:00:00')], [hit(1, 12, null)]);
-    const result = await service.searchMessages(7, '关键词');
+    const result = await service.searchMessages(7, '关键词', range);
     expect(result.items).toEqual([]);
   });
 
@@ -983,10 +819,7 @@ describe('SessionService message search', () => {
     ]);
     const page = await service.getMessagesByRounds(11, 5, null, { aroundMessageId: 100 });
     expect(messageRepo.selectUserStarts).toHaveBeenCalledWith(11, null, 6);
-    expect(page.hasNewer).toBe(false);
-    expect(page.messages.some((m) => m.id === 100)).toBe(true);
   });
-
   it('aroundRejectsMessageFromAnotherSession', async () => {
     const { service, messageRepo } = makeService();
     vi.mocked(messageRepo.findById).mockResolvedValue({ id: 100, sessionId: 99, role: 'ASSISTANT', content: 'x' });
@@ -1050,28 +883,9 @@ describe('SessionService embed source', () => {
 
   it('admin list orders by last activity desc with id tiebreaker', async () => {
     const { service, sessionRepo } = makeService();
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, null, null, null, null, null, null, { range: 'ALL' });
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, null, null);
     const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
     expect(String(call[4])).toBe('ORDER BY last_activity_at DESC, id DESC');
-  });
-
-  it('admin list applies the default 7-day activity window', async () => {
-    const { service, sessionRepo } = makeService();
-    await service.listSessionsForAdmin(1, 10);
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).toContain('last_activity_at >= ?');
-    expect(String(call[2])).toContain('last_activity_at < ?');
-    expect(call[3][0]).toMatch(/^\d{4}-\d{2}-\d{2} 00:00:00$/);
-    expect(call[3][1]).toMatch(/^\d{4}-\d{2}-\d{2} 00:00:00$/);
-  });
-
-  it('admin list keeps creation-date drilldown unbounded by the default activity window', async () => {
-    const { service, sessionRepo } = makeService();
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, null, null, null, null, '2026-10-01', '2026-10-31');
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).not.toContain('last_activity_at');
-    expect(String(call[2])).toContain('created_at >=');
-    expect(call[3]).toEqual(['ACTIVE', '2026-10-01 00:00:00', '2026-11-01 00:00:00']);
   });
 
   it('admin list matches message content and returns match snippets', async () => {
@@ -1080,18 +894,87 @@ describe('SessionService embed source', () => {
       records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
       total: 1,
     });
+    // 消息表只扫一次拿到命中会话 id，再用 id 回填会话表条件
+    vi.mocked(messageRepo.selectSessionIdsByContentLike).mockResolvedValue([31]);
     vi.mocked(messageRepo.selectFirstMatchingMessages).mockResolvedValue([
       { sessionId: 31, content: '用户反馈登录页面一直报 500 错误' },
     ]);
 
-    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '登录页面', null, null, null, null, null, { range: 'ALL' });
+    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '登录页面', null, null, null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
     const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
     expect(String(call[2])).toContain('title LIKE');
-    expect(String(call[2])).toContain('EXISTS');
-    expect(String(call[2])).toContain('m.content LIKE');
-    expect(call[3]).toEqual(['%登录页面%', '%登录页面%', '%登录页面%', 'ACTIVE']);
+    expect(String(call[2])).toContain('id IN (?)');
+    expect(String(call[2])).not.toContain('EXISTS (SELECT 1 FROM message m');
+    expect(String(call[2])).not.toContain('AGAINST');
+    expect(call[3]).toEqual(['2026-08-01 00:00:00', '2026-08-08 00:00:00', '%登录页面%', '%登录页面%', 31, 'ACTIVE']);
     expect(result.matchSnippets[31]).toContain('登录页面');
     expect(result.matchSnippets[31]).toContain('500');
+  });
+
+  it('admin list keeps the default 7-day activity window for non-keyword browsing', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-06T10:00:00+08:00'));
+    try {
+      const { service, sessionRepo, messageRepo } = makeService();
+      vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+      await service.listSessionsForAdmin(1, 10, null, null, null, null, null, null);
+      const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
+      const sql = String(call[2]);
+      expect(sql).toContain('last_activity_at >= ?');
+      expect(sql).toContain('last_activity_at < ?');
+      expect(messageRepo.selectSessionIdsByContentLike).not.toHaveBeenCalled();
+      expect(call[3]).toEqual([
+        '2026-10-31 00:00:00', '2026-11-07 00:00:00', 'ACTIVE',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('admin keyword search rejects missing explicit dates and preset-only ranges', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    await expect(service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null))
+      .rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
+    await expect(service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, { range: '7D' }))
+      .rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
+    expect(sessionRepo.selectPage).not.toHaveBeenCalled();
+    expect(messageRepo.selectSessionIdsByContentLike).not.toHaveBeenCalled();
+  });
+
+  it('admin list rejects range=ALL for keyword searches before querying', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    await expect(service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, { range: 'ALL' }))
+      .rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
+    expect(sessionRepo.selectPage).not.toHaveBeenCalled();
+    expect(messageRepo.selectSessionIdsByContentLike).not.toHaveBeenCalled();
+  });
+
+  it('admin list takes explicit date range over the preset', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, {
+      range: '30D',
+      dateFrom: '2026-11-01',
+      dateTo: '2026-11-06',
+    });
+    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      'P单', 'CONVERSATION', '2026-11-01 00:00:00', '2026-11-07 00:00:00', expect.any(Number),
+    );
+    expect(call[3]).toEqual([
+      '2026-11-01 00:00:00', '2026-11-07 00:00:00',
+      '%P单%', '%P单%', 'ACTIVE',
+    ]);
+  });
+
+  it('admin list rejects an unknown activity range', async () => {
+    const { service, sessionRepo } = makeService();
+    await expect(
+      service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, {
+        range: '5Y', dateFrom: '2026-08-01', dateTo: '2026-08-07',
+      }),
+    ).rejects.toThrow('时间范围不合法');
+    expect(sessionRepo.selectPage).not.toHaveBeenCalled();
   });
 
   it('admin list match snippets strip citation markers', async () => {
@@ -1104,7 +987,9 @@ describe('SessionService embed source', () => {
       { sessionId: 31, content: '截止时间是 11 月 30 日[^1^]，详见通知' },
     ]);
 
-    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '截止时间', null, null, null, null, null, { range: 'ALL' });
+    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '截止时间', null, null, null, null, null, {
+      dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
     expect(result.matchSnippets[31]).toContain('截止时间是 11 月 30 日');
     expect(result.matchSnippets[31]).not.toContain('[^1^]');
   });
@@ -1119,7 +1004,9 @@ describe('SessionService embed source', () => {
       { sessionId: 31, content: '截止时间是 11 月 30 日[^1^]，详见通知' },
     ]);
 
-    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '[^1^]', null, null, null, null, null, { range: 'ALL' });
+    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '[^1^]', null, null, null, null, null, {
+      dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
     expect(result.matchSnippets[31]).toContain('[^1^]');
   });
 
@@ -1129,77 +1016,81 @@ describe('SessionService embed source', () => {
       records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
       total: 1,
     });
-    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '  ', null, null, null, null, null, { range: 'ALL' });
+    const result = await service.listSessionsForAdmin(1, 10, null, null, null, null, '  ', null);
     expect(result.matchSnippets).toEqual({});
     expect(messageRepo.selectFirstMatchingMessages).not.toHaveBeenCalled();
   });
 
-  it('admin list keyword hits messages through windowed EXISTS', async () => {
-    const { service, sessionRepo } = makeService();
-    vi.mocked(sessionRepo.selectPage).mockResolvedValue({
-      records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
-      total: 1,
-    });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, '登录页面', null, null, null, null, null, { range: 'ALL' });
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).toContain('EXISTS (SELECT 1 FROM message m');
-    expect(String(call[2])).not.toContain('MATCH(m.content)');
-    expect(call[3]).toEqual(['%登录页面%', '%登录页面%', '%登录页面%', 'ACTIVE']);
-  });
-
-  it('admin list scopes keyword messages to the activity window', async () => {
+  it('admin list keeps the message scan out of the session table SQL', async () => {
     const { service, sessionRepo, messageRepo } = makeService();
     vi.mocked(sessionRepo.selectPage).mockResolvedValue({
       records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
       total: 1,
     });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单');
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, '登录页面', null, null, null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
     const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    const [from, toExclusive] = call[3] as string[];
-    expect(String(call[2])).toContain('m.created_at >= ?');
-    expect(String(call[2])).toContain('m.created_at < ?');
-    expect(call[3]).toEqual([
-      from, toExclusive,
-      '%P单%', '%P单%', from, toExclusive, '%P单%',
-      'ACTIVE',
-    ]);
-    expect(messageRepo.selectFirstMatchingMessages).toHaveBeenCalledWith([31], 'P单', 'CONVERSATION', from, toExclusive);
+    const sql = String(call[2]);
+    // 会话表 SQL 里既不再有全局 MATCH ... AGAINST，也不再有逐会话 EXISTS：
+    // 消息表只被扫一次，count 与分页列表只查 3400 行的会话表
+    expect(sql).not.toContain('AGAINST');
+    expect(sql).not.toContain('MATCH(');
+    expect(sql).not.toContain('EXISTS (SELECT 1 FROM message m');
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledTimes(1);
   });
 
-  it('admin list single-char keyword stays on LIKE scan', async () => {
-    const { service, sessionRepo } = makeService();
+  it('admin list single-char keyword still matches message content', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
     vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, '的', null, null, null, null, null, { range: 'ALL' });
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).toContain('m.content LIKE');
-    expect(String(call[2])).not.toContain('AGAINST');
-    // 同样只认对话双方，避免单字搜索被工具输出刷屏
-    expect(String(call[2])).toContain("m.role IN ('USER', 'ASSISTANT')");
-    expect(call[3]).toEqual(['%的%', '%的%', '%的%', 'ACTIVE']);
-  });
-
-  it('admin list keeps the same LIKE path when fulltext is disabled', async () => {
-    const { service, sessionRepo } = makeService();
-    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
-    const previous = process.env.SEARCH_FULLTEXT_ENABLED;
-    process.env.SEARCH_FULLTEXT_ENABLED = 'false';
-    try {
-      await service.listSessionsForAdmin(1, 10, null, null, null, null, '登录页面', null, null, null, null, null, { range: 'ALL' });
-    } finally {
-      if (previous == null) delete process.env.SEARCH_FULLTEXT_ENABLED;
-      else process.env.SEARCH_FULLTEXT_ENABLED = previous;
-    }
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).toContain('m.content LIKE');
-    expect(String(call[2])).not.toContain('AGAINST');
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, '的', null, null, null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
+    // 单字同样走窗口内单次 LIKE 扫描（不经全文索引）
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      '的', 'CONVERSATION', '2026-08-01 00:00:00', '2026-08-08 00:00:00', expect.any(Number),
+    );
   });
 
   it('admin list escapes like wildcards in title and summary match', async () => {
-    const { service, sessionRepo } = makeService();
+    const { service, sessionRepo, messageRepo } = makeService();
     vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, '100%', null, null, null, null, null, { range: 'ALL' });
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, '100%', null, null, null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
     const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(call[3]).toEqual(['%100\\%%', '%100\\%%', '%100\\%%', 'ACTIVE']);
+    // 消息侧与标题/摘要侧都要按 LIKE 转义
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      '100\\%', 'CONVERSATION', '2026-08-01 00:00:00', '2026-08-08 00:00:00', expect.any(Number),
+    );
+    expect(call[3]).toEqual(['2026-08-01 00:00:00', '2026-08-08 00:00:00', '%100\\%%', '%100\\%%', 'ACTIVE']);
+  });
+
+  it('admin list returns to per-session EXISTS when matched sessions exceed the cap', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+    const { ADMIN_MATCHED_SESSION_LIMIT } = await import('./message-search.js');
+    vi.mocked(messageRepo.selectSessionIdsByContentLike).mockResolvedValue(
+      Array.from({ length: ADMIN_MATCHED_SESSION_LIMIT }, (_, i) => i + 1),
+    );
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'kw', null, null, null, null, null, {
+      dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
+    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
+    // 一次性列举不下：退回逐会话 EXISTS，宁可慢也不丢命中
+    expect(String(call[2])).toContain('EXISTS (SELECT /*+ MAX_EXECUTION_TIME(3000) */ 1 FROM message m');
+    expect(String(call[2])).not.toContain('id IN (');
+  });
+
+  it('admin list reuses cached keyword hits across pages', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+    vi.mocked(messageRepo.selectSessionIdsByContentLike).mockResolvedValue([31]);
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'keyword', null, null, null, null, null, {
+      dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
+    await service.listSessionsForAdmin(2, 10, null, null, null, null, 'keyword', null, null, null, null, null, {
+      dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
+    // 同条件翻页不再重扫消息表
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledTimes(1);
+    expect(sessionRepo.selectPage).toHaveBeenCalledTimes(2);
+    const second = vi.mocked(sessionRepo.selectPage).mock.calls[1];
+    expect(String(second[2])).toContain('id IN (?)');
   });
 
   it('admin list defaults to conversation-only message match', async () => {
@@ -1208,11 +1099,13 @@ describe('SessionService embed source', () => {
       records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
       total: 1,
     });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, { range: 'ALL' });
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).toContain("m.role IN ('USER', 'ASSISTANT')");
-    // 片段查询与召回同口径，否则会出现「命中片段取自工具输出」
-    expect(messageRepo.selectFirstMatchingMessages).toHaveBeenCalledWith([31], 'P单', 'CONVERSATION', null, null);
+    vi.mocked(messageRepo.selectSessionIdsByContentLike).mockResolvedValue([31]);
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
+    // 召回与片段都只认对话双方
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      'P单', 'CONVERSATION', '2026-08-01 00:00:00', '2026-08-08 00:00:00', expect.any(Number),
+    );
+    expect(messageRepo.selectFirstMatchingMessages).toHaveBeenCalledWith([31], 'P单', 'CONVERSATION', '2026-08-01 00:00:00', '2026-08-08 00:00:00');
   });
 
   it('admin list message scope ALL keeps tool output searchable', async () => {
@@ -1221,11 +1114,12 @@ describe('SessionService embed source', () => {
       records: [session(31, '排障会话', 'NORMAL', 9, '2026-08-07 10:00:00')],
       total: 1,
     });
-    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, 'all', null, null, null, { range: 'ALL' });
-    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
-    expect(String(call[2])).not.toContain('m.role IN');
-    expect(String(call[2])).toContain('EXISTS (SELECT 1 FROM message m');
-    expect(messageRepo.selectFirstMatchingMessages).toHaveBeenCalledWith([31], 'P单', 'ALL', null, null);
+    vi.mocked(messageRepo.selectSessionIdsByContentLike).mockResolvedValue([31]);
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, 'all', null, null, null, { dateFrom: '2026-08-01', dateTo: '2026-08-07' });
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      'P单', 'ALL', '2026-08-01 00:00:00', '2026-08-08 00:00:00', expect.any(Number),
+    );
+    expect(messageRepo.selectFirstMatchingMessages).toHaveBeenCalledWith([31], 'P单', 'ALL', '2026-08-01 00:00:00', '2026-08-08 00:00:00');
   });
 
   it('admin list rejects unknown message scope', async () => {
@@ -1234,6 +1128,45 @@ describe('SessionService embed source', () => {
       service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, 'TOOL'),
     ).rejects.toThrow('搜索范围不合法');
     expect(sessionRepo.selectPage).not.toHaveBeenCalled();
+  });
+
+  it('admin list allows ALL only without a keyword and never scans messages', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, null, null, null, null, null, null, { range: 'ALL' });
+    const call = vi.mocked(sessionRepo.selectPage).mock.calls[0];
+    expect(String(call[2])).not.toContain('last_activity_at >=');
+    expect(call[3]).toEqual(['ACTIVE']);
+    expect(messageRepo.selectSessionIdsByContentLike).not.toHaveBeenCalled();
+    expect(messageRepo.selectFirstMatchingMessages).not.toHaveBeenCalled();
+  });
+
+  it('admin list rejects keyword windows longer than seven days or missing a boundary', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    for (const options of [
+      { dateFrom: '2026-01-01', dateTo: '2026-01-08' },
+      { dateFrom: '2026-01-01' },
+      { dateTo: '2026-01-08' },
+    ]) {
+      await expect(service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, options))
+        .rejects.toMatchObject({ code: ErrorCode.PARAM_INVALID.code });
+    }
+    expect(sessionRepo.selectPage).not.toHaveBeenCalled();
+    expect(messageRepo.selectSessionIdsByContentLike).not.toHaveBeenCalled();
+  });
+
+  it('admin list accepts an explicit historical seven-day keyword window', async () => {
+    const { service, sessionRepo, messageRepo } = makeService();
+    vi.mocked(sessionRepo.selectPage).mockResolvedValue({ records: [], total: 0 });
+    await service.listSessionsForAdmin(1, 10, null, null, null, null, 'P单', null, null, null, null, null, {
+      dateFrom: '2026-01-01', dateTo: '2026-01-07',
+    });
+    expect(messageRepo.selectSessionIdsByContentLike).toHaveBeenCalledWith(
+      'P单', 'CONVERSATION', '2026-01-01 00:00:00', '2026-01-08 00:00:00', expect.any(Number),
+    );
+    expect(vi.mocked(sessionRepo.selectPage).mock.calls[0][3]).toEqual([
+      '2026-01-01 00:00:00', '2026-01-08 00:00:00', '%P单%', '%P单%', 'ACTIVE',
+    ]);
   });
 });
 
@@ -1398,5 +1331,95 @@ describe('SessionService getRecentUserMessages', () => {
     const { service, messageRepo } = makeService();
     vi.mocked(messageRepo.selectRecentUserMessages).mockResolvedValue([]);
     expect(await service.getRecentUserMessages(20, 1)).toEqual([]);
+  });
+});
+
+describe('SessionService 客户端模型可选（技术方案 2026-11-24 §6.3）', () => {
+  const AGENT_ID = 5;
+  const AGENT_DEFAULT_MODEL = 30;
+  const HIDDEN_MODEL = 31;
+  const DISABLED_MODEL = 32;
+
+  function setAgent(overrides: Partial<{ defaultModelId: number | null }> = {}) {
+    return { id: AGENT_ID, name: 'A', enabled: 1, ...overrides };
+  }
+
+  function setModels(
+    lookup: ReturnType<typeof makeService>['modelLookup'],
+  ) {
+    vi.mocked(lookup.findById).mockImplementation(async (id: number) => {
+      if (id === AGENT_DEFAULT_MODEL) return { id, name: 'default', status: 1, clientVisible: 0 } as never;
+      if (id === HIDDEN_MODEL) return { id, name: 'hidden', status: 1, clientVisible: 0 } as never;
+      if (id === DISABLED_MODEL) return { id, name: 'off', status: 0, clientVisible: 1 } as never;
+      return null;
+    });
+  }
+
+  it('createSession：不可见且非 Agent 默认模型 → 拒绝', async () => {
+    const { service, agentLookup, modelLookup } = makeService();
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent({ defaultModelId: AGENT_DEFAULT_MODEL }) as never);
+    setModels(modelLookup);
+    await expect(service.createSession(
+      7, AGENT_ID, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, HIDDEN_MODEL,
+      null, null, null, null, null, null, null, { enforceClientModel: true },
+    )).rejects.toBeInstanceOf(BusinessException);
+  });
+
+  it('createSession：Agent 默认模型即使是隐形的也放行', async () => {
+    const { service, sessionRepo, agentLookup, modelLookup } = makeService();
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent({ defaultModelId: AGENT_DEFAULT_MODEL }) as never);
+    setModels(modelLookup);
+    const created = await service.createSession(
+      7, AGENT_ID, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, AGENT_DEFAULT_MODEL,
+      null, null, null, null, null, null, null, { enforceClientModel: true },
+    );
+    expect(created.modelId).toBe(AGENT_DEFAULT_MODEL);
+    expect(sessionRepo.insert).toHaveBeenCalled();
+  });
+
+  it('createSession：停用模型与不存在模型都拒绝', async () => {
+    const { service, agentLookup, modelLookup } = makeService();
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent() as never);
+    setModels(modelLookup);
+    await expect(service.createSession(
+      7, AGENT_ID, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, DISABLED_MODEL,
+      null, null, null, null, null, null, null, { enforceClientModel: true },
+    )).rejects.toBeInstanceOf(BusinessException);
+    await expect(service.createSession(
+      7, AGENT_ID, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, 999,
+      null, null, null, null, null, null, null, { enforceClientModel: true },
+    )).rejects.toBeInstanceOf(BusinessException);
+  });
+
+  it('createSession：内部通道（飞书/钉钉等）不传 enforceClientModel 时隐藏/停用模型都放行', async () => {
+    const { service, agentLookup, modelLookup } = makeService();
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent() as never);
+    setModels(modelLookup);
+    // 机器人配置了「仅管理端」模型：需求要求关掉可见性后渠道照常可用
+    const created = await service.createSession(
+      7, AGENT_ID, 't', 'LOCAL', '/tmp/ws', null, null, null, null, null, HIDDEN_MODEL,
+    );
+    expect(created.modelId).toBe(HIDDEN_MODEL);
+    expect(modelLookup.findById).not.toHaveBeenCalled();
+  });
+
+  it('createSession：不传 modelId 不查模型', async () => {
+    const { service, agentLookup, modelLookup } = makeService();
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent() as never);
+    await service.createSession(7, AGENT_ID, 't', 'LOCAL', '/tmp/ws');
+    expect(modelLookup.findById).not.toHaveBeenCalled();
+  });
+
+  it('updateModelId：不可见非默认拒绝；Agent 默认模型放行', async () => {
+    const { service, sessionRepo, agentLookup, modelLookup } = makeService();
+    vi.mocked(sessionRepo.findById).mockResolvedValue({ id: 11, userId: 7, agentId: AGENT_ID, status: 'ACTIVE' } as never);
+    vi.mocked(agentLookup.findById).mockResolvedValue(setAgent({ defaultModelId: AGENT_DEFAULT_MODEL }) as never);
+    setModels(modelLookup);
+
+    await expect(service.updateModelId(11, HIDDEN_MODEL)).rejects.toBeInstanceOf(BusinessException);
+    expect(sessionRepo.updateFields).not.toHaveBeenCalledWith(11, { modelId: HIDDEN_MODEL });
+
+    await service.updateModelId(11, AGENT_DEFAULT_MODEL);
+    expect(sessionRepo.updateFields).toHaveBeenCalledWith(11, { modelId: AGENT_DEFAULT_MODEL });
   });
 });

@@ -7,8 +7,12 @@ import { wsEvent } from './ws-event.js';
 export interface WsSocket {
   id: string;
   readyState: number;
-  send(data: string): void;
+  /** Buffer 形态供直播二进制帧直发（方案 2026-11-28 §6.2），ws 库原生支持 */
+  send(data: string | Buffer): void;
   close(code?: number, reason?: string): void;
+  /** 协议层 ping（ws 库原生）：/ws/stream 空闲看护周期保活（ws-idle-watch.ts）。
+   *  可选——测试桩/非 ws 载体没有该能力，看护侧 ping?.() 容错。 */
+  ping?: () => void;
 }
 
 /**
@@ -32,6 +36,18 @@ export interface WsDeliveryResult {
   failureCount: number;
 }
 
+/**
+ * 文件代理请求投递结果（技术方案 2026-11-17 D11 / 2026-11-18 分层改造）：四态。
+ * delivered 携带实际接收连接（断线清理按「请求 → 下发连接」精确失败）；
+ * cliOnly = 仅剩旧版 CLI（未声明能力，升级提示）；noCapable = 连接都在且均显式声明
+ * 但无 file_op（版本过旧提示）；offline = 设备无任何可写连接。
+ */
+export type FileCapableDelivery =
+  | { status: 'delivered'; socket: WsSocket }
+  | { status: 'offline' }
+  | { status: 'cliOnly' }
+  | { status: 'noCapable' };
+
 export function delivered(result: WsDeliveryResult): boolean {
   return result.successCount > 0;
 }
@@ -52,6 +68,8 @@ export interface WsConnectionSnapshot {
   /** 认证到期时间，epoch ms；company_sso 有值，本地登录为 null。 */
   authExpiresAt: number | null;
   authSource: string | null;
+  /** 连接自报的客户端版本；缺省或非法为 null（旧客户端不带该字段）。 */
+  clientVersion: string | null;
   /** 连接自报设备信息，仅 electron / cli 携带；android / browser / embed 为 null。 */
   device: WsDeviceInfo | null;
 }
@@ -62,13 +80,21 @@ interface ConnectionAuth {
   refreshes: Map<string, number>;
 }
 
-type SendTarget = 'ALL' | 'LOCAL_ONLY';
+type SendTarget = 'ALL' | 'LOCAL_ONLY' | 'CLIENT_TYPES';
 
 interface OutboundItem {
   userId: number;
   event: WsEvent | null;
   rawJson: string | null;
+  /** 直播二进制帧直发载荷（方案 2026-11-28 §6.2）：非空时跳过 stringify 原样 send */
+  rawBinary?: Buffer | null;
   target: SendTarget;
+  /** target=CLIENT_TYPES 时生效：只投这些 clientType 的连接（如浏览器直播帧排除安卓省带宽）。 */
+  clientTypes?: ReadonlySet<string>;
+  /**
+   * 直播帧投递（方案 2026-11-28 §6.2）：同一逻辑帧的 2 个 item（meta 事件 + 二进制帧）
+   * 在 handler 内相邻入队，flush FIFO 保序 → 客户端 meta→binary 相邻。
+   */
   resultFuture: { resolve: (r: WsDeliveryResult) => void } | null;
 }
 
@@ -86,24 +112,30 @@ const CRITICAL_EVENT_TYPES = new Set([
   'tool_call_result',
   'ask_user_questions',
   'ask_user_questions_cancelled',
-  // 多端审批：请求广播 / 认领结果必须可靠送达，丢失会让所有端停在无法操作的审批卡上
-  'tool_approval_request',
-  'tool_approval_resolved',
   'queue_updated',
+  // 飞书入站排队队列变化（web 面板可见性）：与 queue_updated 同量级，丢失会让面板停在旧状态。
+  'inbound_queue_updated',
   'queue_message_consumed',
   'session_already_running',
-  // 崩溃恢复后重建的等待通知：丢失会让客户端只看到 BLOCKED，却看不到具体的
-  // 审批 / 提问摘要与“只读、不可操作”的提示，直到重新打开会话详情。
-  'execution_wait_recovered',
+  // 多端审批（技术方案 2026-11-06）：卡片入场 / 撤卡与执行端放行信号。丢帧会让各端卡片
+  // 或执行端 IPC / TUI 等待悬挂到超时，与 ask_user_questions 同级走关键队列。
+  'tool_approval_request',
+  'tool_approval_resolved',
   // 收件箱未读数：普通帧队列满时是直接丢弃，弱网/高频会话下未读数会静默停在旧值
   // 且无主动重拉入口；事件日均为个位数到数十条，不会挤占关键通道。
   'inbox_updated',
   // 后台子代理完成通知：丢失后客户端只能等下次 REST 重拉（刷新/切会话）才补上卡片，
   // 用户盯屏期间完全看不到通知。事件量与 inbox_updated 同量级。
   'assistant_message_saved',
-  // LOCAL 执行端上下线：丢失后其他端的「在 xxx 上执行」横幅 / 发送前拦截会停在陈旧在线态，
-  // 直到下次刷新才纠正。设备连接变更低频，不挤占关键通道。
+  // LOCAL 执行端上下线（技术方案 2026-11-05 §4.1-7 的实时化）：丢失后其他端的
+  // 「在 xxx 上执行」横幅 / 发送前拦截会停在陈旧在线态，直到下次刷新才纠正。
+  // 设备连接变更低频，不挤占关键通道。
   'device_status',
+  // 浏览器直播窗态（方案 2026-11-20 v2）：started/stopped 丢失会让画中画窗卡在
+  // 弹出/收起态直到下一帧或刷新；事件低频（每会话至多一次），走关键队列。
+  // browser_frame 有意不在列：帧可丢，普通队列满时优先保会话流。
+  'browser_live_started',
+  'browser_live_stopped',
 ]);
 
 function isCriticalItem(item: OutboundItem): boolean {
@@ -134,6 +166,8 @@ export class StreamingWsRegistry {
   private readonly connectionDevice = new Map<string, WsDeviceInfo>();
   /** socket.id → 连接建立时间（register 时刷新）：在线设备页展示连接时长用。 */
   private readonly connectionConnectedAt = new Map<string, number>();
+  /** socket.id → 客户端自报版本（auth 帧 clientVersion，在线设备页展示）。 */
+  private readonly connectionClientVersion = new Map<string, string>();
   /** userId → deviceId → 当前执行连接（同设备覆盖为最新一条，避免多窗口/多实例重复执行）。 */
   private readonly deviceExecutors = new Map<number, Map<string, WsSocket>>();
   /** agent sessionId → 绑定的 embed 连接（页面执行端）。每个会话只绑定一个页面连接。 */
@@ -142,6 +176,11 @@ export class StreamingWsRegistry {
   private readonly embedConnectionSessions = new Map<string, Set<number>>();
   /** 连接级页面操作能力声明：socket.id → pageEnabled（auth 首帧定格，缺省 true）。 */
   private readonly sessionPageEnabled = new Map<string, boolean>();
+  /** 连接级客户端能力声明（auth 帧 capabilities，技术方案 2026-11-18）：socket.id → 能力名集合（缺省空集 = 旧客户端未声明）。 */
+  private readonly connectionCapabilities = new Map<string, Set<string>>();
+  /** 连接级直播观看意图能力（auth 帧 watchIntent，按需推流方案 §4.1）：缺省 false = 旧客户端 =
+   * 恒视为观看（legacy 在场恒推恒不挂起，混连保守正确）。 */
+  private readonly connectionWatchIntent = new Map<string, boolean>();
 
   constructor(outboundQueueCapacity = 10000) {
     this.capacity = outboundQueueCapacity;
@@ -180,6 +219,9 @@ export class StreamingWsRegistry {
     metadata?: WsAuthMetadata,
     pageEnabled = true,
     device?: WsDeviceInfo | null,
+    capabilities?: ReadonlySet<string>,
+    clientVersion?: string | null,
+    watchIntent = false,
   ): void {
     if (this.closedConnections.has(session)) return;
     // 同一 socket 重复 auth / 重连注册：先释放旧设备映射，避免旧 deviceId 指向已失效连接
@@ -196,7 +238,11 @@ export class StreamingWsRegistry {
     const normalizedClientType = this.normalizeClientType(clientType);
     this.sessionToClientType.set(session.id, normalizedClientType);
     this.sessionPageEnabled.set(session.id, pageEnabled);
+    this.connectionCapabilities.set(session.id, capabilities ? new Set(capabilities) : new Set());
+    this.connectionWatchIntent.set(session.id, watchIntent);
     this.connectionConnectedAt.set(session.id, Date.now());
+    if (clientVersion) this.connectionClientVersion.set(session.id, clientVersion);
+    else this.connectionClientVersion.delete(session.id);
     let set = this.userSessions.get(userId);
     if (!set) {
       set = new Set();
@@ -214,7 +260,7 @@ export class StreamingWsRegistry {
       // 同 deviceId 覆盖为最新连接：同机多窗口 / 快速重连时只保留一个执行连接
       executors.set(device.id, session);
     }
-    console.info(`WS stream registered: userId=${userId}, wsSessionId=${session.id}, clientType=${normalizedClientType}, pageEnabled=${pageEnabled}, deviceId=${device?.id ?? '-'}`);
+    console.info(`WS stream registered: userId=${userId}, wsSessionId=${session.id}, clientType=${normalizedClientType}, clientVersion=${clientVersion || '-'}, pageEnabled=${pageEnabled}, deviceId=${device?.id ?? '-'}`);
   }
 
   unregister(session: WsSocket): void {
@@ -223,7 +269,10 @@ export class StreamingWsRegistry {
     if (auth?.timer) clearTimeout(auth.timer);
     this.connectionAuth.delete(session.id);
     this.sessionPageEnabled.delete(session.id);
+    this.connectionCapabilities.delete(session.id);
+    this.connectionWatchIntent.delete(session.id);
     this.connectionConnectedAt.delete(session.id);
+    this.connectionClientVersion.delete(session.id);
     this.releaseEmbedConnection(session);
     this.releaseDevice(session);
     const userId = this.sessionToUser.get(session.id);
@@ -244,7 +293,8 @@ export class StreamingWsRegistry {
   /**
    * 释放连接上的设备映射：仅当该设备当前执行连接正是本 socket 时才处理，
    * 避免同一设备的旧连接（被新连接覆盖后）断开时误删新连接。
-   * 执行连接断开时回落同设备的其它存活连接（同机多窗口 / 多个 CLI 进程）。
+   * 执行连接断开时回落同设备的其它存活连接（同机多窗口 / 多个 CLI 进程）——
+   * 否则仍存活的那条不再收到定向投递，设备被整体误判离线。
    */
   private releaseDevice(session: WsSocket): void {
     const device = this.connectionDevice.get(session.id);
@@ -426,6 +476,53 @@ export class StreamingWsRegistry {
   }
 
   /**
+   * 定向投递到声明了指定 clientType 的连接（普通队列，可丢）。
+   * 浏览器直播帧用：只发给 electron / browser，安卓（带宽敏感、无观看 UI）不收。
+   */
+  sendToClientTypes(userId: number, event: WsEvent, clientTypes: ReadonlySet<string>): void {
+    this.enqueue(userId, event, 'CLIENT_TYPES', clientTypes);
+  }
+
+  /**
+   * 同一台机器上的所有本地执行连接（同步直发，不走增量队列）。
+   *
+   * 用途：技能 / MCP 同步这类「必须有人响应」的帧。设备身份统一后（桌面端与 mao-agent
+   * 共用 `~/.mao/agent-cli/device.json`），同机两端是同一个 deviceId，但它们是两条独立
+   * WS 连接——mao-agent 退出后它的连接可能仍在（半死状态：活着但 `LocalExecutor` 没有
+   * 该会话上下文，收到请求也不回报）。只按 `deviceExecutors` 里那一条投递就会空等到超时，
+   * 因此这里把同 deviceId 的存活连接全部纳入，桌面端可直接接手。
+   *
+   * 只覆盖同一个 deviceId：另一台机器（Mac + Windows 各开一个桌面端）不会收到，
+   * 也就不会在本地落一份用不了的技能副本、或抢先回报让服务端误判同步完成。
+   */
+  sendToDeviceFamily(userId: number, deviceId: string, event: WsEvent): WsDeliveryResult {
+    const result: WsDeliveryResult = { targetCount: 0, successCount: 0, failureCount: 0 };
+    if (userId == null || !deviceId || event == null) return result;
+    let json: string;
+    try {
+      json = JSON.stringify(event);
+    } catch {
+      return result;
+    }
+    const delivered = new Set<WsSocket>();
+    for (const session of this.userSessions.get(userId) ?? []) {
+      if (session.readyState !== WS_OPEN) continue;
+      if (!this.isConnectionAuthorized(session)) continue;
+      if (this.connectionDevice.get(session.id)?.id !== deviceId) continue;
+      if (delivered.has(session)) continue;
+      delivered.add(session);
+      result.targetCount++;
+      try {
+        session.send(json);
+        result.successCount++;
+      } catch {
+        result.failureCount++;
+      }
+    }
+    return result;
+  }
+
+  /**
    * 定向投递到指定设备的执行连接（同步直发，不走增量队列）。
    * 工具指令 / 技能同步这类帧丢失会让服务端等待方悬挂，不能随普通增量帧一起被丢弃。
    */
@@ -470,46 +567,98 @@ export class StreamingWsRegistry {
   }
 
   /**
-   * 同一台机器上的所有本地执行连接（同步直发，不走增量队列）。
+   * 定向投递到指定连接（按 `socket.id` 精确匹配，同步直发）。
    *
-   * 桌面端与 mao-agent 共用 `~/.mao/agent-cli/device.json`，同机两端是同一个 deviceId，
-   * 但它们是两条独立 WS 连接——mao-agent 退出后它的连接可能仍在（半死状态：活着但
-   * 没有该会话上下文，收到请求也不回报）。只按 deviceExecutors 里那一条投递会空等到
-   * 超时，因此同 deviceId 的存活连接全部纳入，桌面端可直接接手。
-   *
-   * 只覆盖同一个 deviceId：另一台机器不会收到，避免在本地落一份用不了的技能副本，
-   * 或抢先回报让服务端误判同步完成。
+   * 用途：未绑定设备的会话（`target_device_id` 为空）走用户级广播，`open` 帧由首个
+   * 成功的执行端认领之后，`read` / `digest` / `close` 必须只发给这一条连接——
+   * 否则另一台在线设备（没有该 streamId）回的「读取流已关闭或不存在」会抢先结算，
+   * 把一次正常的发送打断（2026-11-25 send_file 1GB R2）。
    */
-  sendToDeviceFamily(userId: number, deviceId: string, event: WsEvent): WsDeliveryResult {
-    const result: WsDeliveryResult = { targetCount: 0, successCount: 0, failureCount: 0 };
-    if (userId == null || !deviceId || event == null) return result;
-    let json: string;
+  sendToLocalSocket(userId: number, socketId: string, event: WsEvent): boolean {
+    if (userId == null || socketId === '') return false;
+    const socket = [...(this.userSessions.get(userId) ?? [])].find((candidate) => candidate.id === socketId);
+    if (socket == null || socket.readyState !== WS_OPEN || !this.isConnectionAuthorized(socket)) return false;
     try {
-      json = JSON.stringify(event);
+      socket.send(JSON.stringify(event));
+      return true;
     } catch {
-      return result;
+      return false;
     }
-    const delivered = new Set<WsSocket>();
-    for (const session of this.userSessions.get(userId) ?? []) {
-      if (session.readyState !== WS_OPEN) continue;
-      if (!this.isConnectionAuthorized(session)) continue;
-      if (this.connectionDevice.get(session.id)?.id !== deviceId) continue;
-      if (delivered.has(session)) continue;
-      delivered.add(session);
-      result.targetCount++;
-      try {
-        session.send(json);
-        result.successCount++;
-      } catch {
-        result.failureCount++;
-      }
-    }
-    return result;
   }
 
   /** 连接自报的设备 id（浏览器 / 旧客户端返回 null）。 */
   getDeviceId(session: WsSocket): string | null {
     return this.connectionDevice.get(session.id)?.id ?? null;
+  }
+
+  /** 连接 auth 帧声明的能力（技术方案 2026-11-18 D2）：未声明 / 旧客户端为空集。 */
+  hasCapability(session: WsSocket, name: string): boolean {
+    return this.connectionCapabilities.get(session.id)?.has(name) ?? false;
+  }
+
+  /** 连接是否声明直播观看意图能力（auth 帧 watchIntent，按需推流方案 §4.1）：未声明 = false（旧客户端恒视为观看）。 */
+  hasWatchIntent(session: WsSocket): boolean {
+    return this.connectionWatchIntent.get(session.id) ?? false;
+  }
+
+  /**
+   * 用户当前是否存在未声明观看意图的直播端连接（按需推流方案 §4.3 零观看判定的保守项）：
+   * 旧客户端按 userId 全量接收其名下所有会话的帧（无法按会话收窄），在场即恒视为观看——
+   * 任何会话都不丢帧、不挂起。这是「旧客户端在场被掐死」风险（方案 §7 首行）的唯一防线。
+   */
+  hasLegacyLiveClient(userId: number, clientTypes: ReadonlySet<string>): boolean {
+    for (const session of this.userSessions.get(userId) ?? []) {
+      if (session.readyState !== WS_OPEN || !this.isConnectionAuthorized(session)) continue;
+      if (!clientTypes.has(this.sessionToClientType.get(session.id) ?? '')) continue;
+      if (!this.connectionWatchIntent.get(session.id)) return true;
+    }
+    return false;
+  }
+
+  /** 直播二进制帧直发（零 parse / 零 stringify）。 */
+  sendBrowserFrameBinary(userId: number, raw: Buffer, clientTypes: ReadonlySet<string>): void {
+    this.enqueueItem({ userId, event: null, rawJson: null, rawBinary: raw, target: 'CLIENT_TYPES', clientTypes, resultFuture: null });
+  }
+
+  /**
+   * 文件代理请求投递（技术方案 2026-11-17 D11 / 2026-11-18 分层改造）：只投给执行端设备上
+   * 声明了 file_op 能力的连接；electron 未声明任何能力时按 legacy 回退视为可投递
+   * （11-17~now 桌面端有 handler 但 auth 帧不带 capabilities）。档序见 FileCapableDelivery。
+   * deviceExecutors 每设备只存一条执行连接（同 deviceId 最新覆盖），Electron 与 CLI 并存时
+   * 该槽可能被 CLI 占住——直接 sendToDevice 会把 file_op_request 发给 CLI 被静默忽略、
+   * 白等超时。因此这里扫描该设备的全部存活连接按档取首条命中；无连接返回 offline。
+   */
+  sendToFileCapableDevice(userId: number, deviceId: string, event: WsEvent): FileCapableDelivery {
+    const connections = [...(this.userSessions.get(userId) ?? [])].filter((s) =>
+      s.readyState === WS_OPEN
+      && this.isConnectionAuthorized(s)
+      && this.connectionDevice.get(s.id)?.id === deviceId,
+    );
+    if (connections.length === 0) return { status: 'offline' };
+    let json: string;
+    try {
+      json = JSON.stringify(event);
+    } catch {
+      return { status: 'offline' };
+    }
+    // 档序（技术方案 2026-11-18 §4.1-3）：显式声明优先于 legacy 推断，声明端内部 electron 优先。
+    // 若 legacy electron 先于声明的 cli 命中，同机「旧桌面（无 handler）+ 新 CLI」会白等超时。
+    const typeOf = (s: WsSocket) => this.sessionToClientType.get(s.id);
+    const declared = (s: WsSocket) => (this.connectionCapabilities.get(s.id)?.size ?? 0) > 0;
+    const target = connections.find((s) => typeOf(s) === 'electron' && this.hasCapability(s, 'file_op'))
+      ?? connections.find((s) => typeOf(s) === 'cli' && this.hasCapability(s, 'file_op'))
+      ?? connections.find((s) => typeOf(s) === 'electron' && !declared(s));
+    if (target != null) {
+      try {
+        target.send(json);
+        return { status: 'delivered', socket: target };
+      } catch {
+        return { status: 'offline' };
+      }
+    }
+    // 档 4：仅剩旧版 CLI（未声明）→ 升级提示；档 5：连接都在且都显式声明但均无 file_op → 版本过旧
+    if (connections.some((s) => typeOf(s) === 'cli' && !declared(s))) return { status: 'cliOnly' };
+    return { status: 'noCapable' };
   }
 
   /** 连接自报的设备信息（浏览器 / 旧客户端返回 null）。 */
@@ -524,6 +673,13 @@ export class StreamingWsRegistry {
     return this.connectionDevice.get(socket.id) ?? null;
   }
 
+  /** 指定设备当前是否有可用的执行连接。 */
+  hasDeviceConnection(userId: number, deviceId: string | null | undefined): boolean {
+    if (deviceId == null || deviceId === '') return false;
+    const socket = this.deviceExecutors.get(userId)?.get(deviceId);
+    return socket != null && socket.readyState === WS_OPEN && this.isConnectionAuthorized(socket);
+  }
+
   /**
    * 指定设备当前可用的执行连接（工具请求下发时记录归属）：断线清理按「请求 → 下发连接」
    * 精确失败，执行连接交接后旧连接上的在途请求不会被误杀。
@@ -533,13 +689,6 @@ export class StreamingWsRegistry {
     const socket = this.deviceExecutors.get(userId)?.get(deviceId);
     if (socket == null || socket.readyState !== WS_OPEN || !this.isConnectionAuthorized(socket)) return null;
     return socket;
-  }
-
-  /** 指定设备当前是否有可用的执行连接。 */
-  hasDeviceConnection(userId: number, deviceId: string | null | undefined): boolean {
-    if (deviceId == null || deviceId === '') return false;
-    const socket = this.deviceExecutors.get(userId)?.get(deviceId);
-    return socket != null && socket.readyState === WS_OPEN && this.isConnectionAuthorized(socket);
   }
 
   /** 当前用户在线执行设备的 deviceId 集合（Map key 天然去重；仅统计带设备身份的 local 连接）。 */
@@ -555,6 +704,25 @@ export class StreamingWsRegistry {
 
   getClientType(session: WsSocket): string | null {
     return this.sessionToClientType.get(session.id) ?? null;
+  }
+
+  /**
+   * 指定设备上存活流连接的 clientType 去重集合（终端主机可用性状态机，技术方案
+   * 2026-11-18 §4.5）：该设备有没有 Electron / CLI 的 `/ws/stream` 连接，决定
+   * 「unsupported / upgrade-cli / upgrade-either」文案。只读现成的连接表与 clientType，
+   * 不读文件代理的 connectionCapabilities。
+   */
+  listDeviceClientTypes(userId: number, deviceId: string | null | undefined): Array<'electron' | 'cli'> {
+    if (deviceId == null || deviceId === '') return [];
+    const types = new Set<'electron' | 'cli'>();
+    for (const session of this.userSessions.get(userId) ?? []) {
+      if (session.readyState !== WS_OPEN) continue;
+      if (!this.isConnectionAuthorized(session)) continue;
+      if (this.connectionDevice.get(session.id)?.id !== deviceId) continue;
+      const type = this.sessionToClientType.get(session.id);
+      if (type === 'electron' || type === 'cli') types.add(type);
+    }
+    return [...types];
   }
 
   /**
@@ -575,6 +743,7 @@ export class StreamingWsRegistry {
           connectedAt: this.connectionConnectedAt.get(session.id) ?? 0,
           authExpiresAt: auth?.metadata.expiresAt ?? null,
           authSource: auth?.metadata.authSource ?? null,
+          clientVersion: this.connectionClientVersion.get(session.id) ?? null,
           device: this.connectionDevice.get(session.id) ?? null,
         });
       }
@@ -700,7 +869,7 @@ export class StreamingWsRegistry {
    */
   private enqueueItem(item: OutboundItem): void {
     if (item.userId == null) return;
-    if (item.event == null && item.rawJson == null) return;
+    if (item.event == null && item.rawJson == null && item.rawBinary == null) return;
     if (isCriticalItem(item) || item.resultFuture != null) {
       this.criticalQueue.push(item);
     } else if (this.outboundQueue.length >= this.capacity) {
@@ -712,8 +881,8 @@ export class StreamingWsRegistry {
     this.flushNow();
   }
 
-  private enqueue(userId: number, event: WsEvent, target: SendTarget): void {
-    this.enqueueItem({ userId, event, rawJson: null, target, resultFuture: null });
+  private enqueue(userId: number, event: WsEvent, target: SendTarget, clientTypes?: ReadonlySet<string>): void {
+    this.enqueueItem({ userId, event, rawJson: null, target, clientTypes, resultFuture: null });
   }
 
   private scheduleDrain(): void {
@@ -743,20 +912,28 @@ export class StreamingWsRegistry {
     }
     const targets = item.target === 'ALL'
       ? [...sessions]
-      : [...sessions].filter((s) => LOCAL_CAPABLE_CLIENTS.has(this.sessionToClientType.get(s.id) ?? ''));
+      : [...sessions].filter((s) => {
+        if (item.target === 'LOCAL_ONLY') return LOCAL_CAPABLE_CLIENTS.has(this.sessionToClientType.get(s.id) ?? '');
+        if (!(item.clientTypes?.has(this.sessionToClientType.get(s.id) ?? '') ?? false)) return false;
+        return true;
+      });
     if (targets.length === 0) {
       this.completeResult(item, 0, 0, 0);
       return;
     }
-    let json: string;
-    if (item.rawJson != null) {
-      json = item.rawJson;
-    } else {
-      try {
-        json = JSON.stringify(item.event);
-      } catch {
-        this.completeResult(item, targets.length, 0, targets.length);
-        return;
+    // rawBinary 直发字节（零 stringify）；JSON 路径每 item 至多 stringify 一次
+    const binary = item.rawBinary ?? null;
+    let json: string | null = null;
+    if (binary == null) {
+      if (item.rawJson != null) {
+        json = item.rawJson;
+      } else {
+        try {
+          json = JSON.stringify(item.event);
+        } catch {
+          this.completeResult(item, targets.length, 0, targets.length);
+          return;
+        }
       }
     }
     let targetCount = 0;
@@ -766,7 +943,7 @@ export class StreamingWsRegistry {
       if (session.readyState === WS_OPEN && this.isConnectionAuthorized(session)) {
         targetCount++;
         try {
-          session.send(json);
+          session.send(binary ?? json!);
           successCount++;
         } catch {
           failureCount++;

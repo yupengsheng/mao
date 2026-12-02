@@ -25,6 +25,7 @@ export type LlmCallScene =
   | 'feishu_summarize'
   | 'connectivity_test'
   | 'memory_extract'
+  | 'session_progress'
   | 'unknown';
 
 // ─── 单用户用量（"我的用量" / 管理后台用户用量视图共用） ───

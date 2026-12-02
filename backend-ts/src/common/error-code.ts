@@ -88,6 +88,11 @@ export const ErrorCode = {
   /** 用量预算 BLOCK 超线：message 动态携带 scope/当期消耗/上限（技术方案 §5.7）。 */
   BUDGET_EXCEEDED: { code: 3041, message: '用量预算已超限' },
 
+  /** 会话搜索超过时间/并发预算；快速失败，不触发全表降级查询。 */
+  SEARCH_BUSY: { code: 3062, message: '搜索繁忙，请稍后重试' },
+  /** 浏览器回放归档对象不可用或配置不完整。 */
+  BROWSER_REPLAY_ARCHIVE_UNAVAILABLE: { code: 3061, message: '浏览器回放归档暂不可用，请稍后重试' },
+
   INTERNAL_ERROR: { code: 5001, message: '服务内部错误' },
   DATABASE_ERROR: { code: 5002, message: '数据库错误' },
   FILE_UPLOAD_ERROR: { code: 5004, message: '文件上传失败' },
@@ -95,3 +100,13 @@ export const ErrorCode = {
 } as const;
 
 export type ErrorCodeDef = { readonly code: number; readonly message: string };
+
+export class BrowserReplayArchiveUnavailableError extends Error {
+  readonly code = ErrorCode.BROWSER_REPLAY_ARCHIVE_UNAVAILABLE.code;
+  override readonly message = ErrorCode.BROWSER_REPLAY_ARCHIVE_UNAVAILABLE.message;
+
+  constructor(cause?: unknown) {
+    super(ErrorCode.BROWSER_REPLAY_ARCHIVE_UNAVAILABLE.message, cause == null ? undefined : { cause });
+    this.name = 'BrowserReplayArchiveUnavailableError';
+  }
+}

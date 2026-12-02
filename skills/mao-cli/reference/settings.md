@@ -6,6 +6,20 @@
 
 集成配置类 key（`auth.ldap.*`、`auth.feishu.*`、`upload.*`、`tools.*`、`oss.*`、`agent.*`、`notify.*`、`harness.*` 等）已支持后台可视化编辑（`agent.*`/`ws.*`/`harness.*` 为启动时构建，保存后需重启后端生效，其余即时生效）；secret 类项（`is_secret`）写入后仅返回掩码，不可读回明文。
 
+
+### 执行进展播报
+
+`harness.progressNote.*` 控制 Agent 连续静默工具轮时的进展播报：
+
+| key | 默认值 | 说明 |
+|-----|--------|------|
+| `harness.progressNote.enabled` | `true` | 是否启用；微信与子代理执行会自动关闭 |
+| `harness.progressNote.silentRounds` | `15` | 连续没有 assistant 正文的工具轮数，范围 3–100 |
+| `harness.progressNote.cooldownRounds` | `5` | 两次播报的最小间隔轮数，范围 1–50 |
+| `harness.progressNote.maxPerExecution` | `20` | 单次执行最多触发的播报调用数 |
+
+播报使用 `session_progress` LLM 调用场景，旁路调用复用主请求参数，不写入会话消息；桌面/Web、终端 TUI 与飞书/钉钉进度卡展示，历史播报随会话首屏返回。设置保存后下一次执行生效。
+
 Shell 环境变量的注入总开关是 `shell.envVars.enabled`（`true` / `false`，缺省视为开启）。三层变量本身不在本模块，用 `mao env`，见 [env.md](env.md)。
 
 ```bash

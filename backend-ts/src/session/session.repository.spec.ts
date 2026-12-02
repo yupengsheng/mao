@@ -52,8 +52,86 @@ describe('SessionRepository', () => {
     expect(await repo.count('user_id=?', [1])).toBe(0);
     const page = await repo.selectPage(1, 20, 'user_id=?', [1], 'ORDER BY id');
     expect(page.records).toEqual([{ id: 7 }]);
-    await repo.selectMessageSearchCandidates(1, 'kw');
+    db.query.mockResolvedValueOnce([{ id: 7 }]).mockResolvedValueOnce([]);
+    await repo.selectUserSearchSessions({
+      userId: 1, escapedKeyword: 'kw', agentId: null, sessionType: null,
+      activeFrom: '2026-10-01 00:00:00', activeToExclusive: '2026-10-08 00:00:00',
+      createdFrom: '2026-10-01 00:00:00', createdToExclusive: '2026-10-08 00:00:00',
+    });
     expect(db.query).toHaveBeenCalled();
+  });
+
+  it('selectUserSearchSessions bounds USER-only candidates with indexed activity and safe SQL', async () => {
+    const db = mockDb();
+    db.query.mockResolvedValueOnce([{ id: '31' }]).mockResolvedValueOnce([{
+      sessionId: '31', title: '命中', sessionType: 'NORMAL', parentSessionId: null,
+      updatedAt: '2026-10-07 10:00:00', phase: 'IDLE', status: 'ACTIVE', agentId: '9',
+    }]);
+    const repo = new SessionRepository(db as never);
+    const filter = {
+      userId: 7, escapedKeyword: '100\\%', agentId: 9, sessionType: 'NORMAL' as const,
+      activeFrom: '2026-10-01 00:00:00', activeToExclusive: '2026-10-08 00:00:00',
+      createdFrom: '2026-10-01 00:00:00', createdToExclusive: '2026-10-08 00:00:00',
+    };
+    await expect(repo.selectUserSearchSessions(filter)).resolves.toEqual({
+      candidateLimitReached: false,
+      sessions: [{
+        sessionId: 31, title: '命中', sessionType: 'NORMAL', parentSessionId: null,
+        updatedAt: '2026-10-07 10:00:00', phase: 'IDLE', status: 'ACTIVE', agentId: 9,
+      }],
+    });
+    const [candidateSql, candidateParams] = db.query.mock.calls[0] as [string, unknown[]];
+    expect(candidateSql).toContain('MAX_EXECUTION_TIME(1500)');
+    expect(candidateSql).toContain('LIMIT 101');
+    expect(candidateSql).toContain("session_type IN ('NORMAL', 'SIDE_TASK')");
+    expect(candidateSql).toContain('last_activity_at >= ? AND last_activity_at < ?');
+    expect(candidateSql).toContain('p.user_id = session.user_id');
+    expect(candidateSql).toContain('ORDER BY last_activity_at DESC, id DESC');
+    expect(candidateParams).toEqual([7, filter.activeFrom, filter.activeToExclusive, 9, 'NORMAL']);
+    const [sql, params] = db.query.mock.calls[1] as [string, unknown[]];
+    expect(sql).toContain('MAX_EXECUTION_TIME(1500)');
+    expect(sql).toContain('s.id IN (?)');
+    expect(sql).toContain('LIMIT ?');
+    expect(sql).toContain("m.role = 'USER'");
+    expect(sql).toContain('m.created_at >= ? AND m.created_at < ?');
+    expect(sql).toContain("m.content LIKE CONCAT('%', ?, '%') ESCAPE");
+    expect(sql).toContain('ORDER BY s.last_activity_at DESC, s.id DESC');
+    for (const forbidden of ['MATCH', 'AGAINST', 'COUNT', 'GROUP BY', 'OFFSET', 'ROW_NUMBER']) {
+      expect(sql.toUpperCase()).not.toContain(forbidden);
+    }
+    expect(params).toEqual([
+      7, 31, filter.createdFrom, filter.createdToExclusive, '100\\%', 21,
+    ]);
+  });
+
+  it('selectUserSearchSessions reports candidate overflow without scanning the 101st session', async () => {
+    const db = mockDb();
+    db.query.mockResolvedValueOnce(Array.from({ length: 101 }, (_, index) => ({ id: index + 1 })))
+      .mockResolvedValueOnce([]);
+    const repo = new SessionRepository(db as never);
+    const result = await repo.selectUserSearchSessions({
+      userId: 7, escapedKeyword: 'kw', agentId: null, sessionType: null,
+      activeFrom: '2026-10-01 00:00:00', activeToExclusive: '2026-10-02 00:00:00',
+      createdFrom: '2026-10-01 00:00:00', createdToExclusive: '2026-10-02 00:00:00',
+    });
+    expect(result).toEqual({ sessions: [], candidateLimitReached: true });
+    const params = db.query.mock.calls[1][1] as unknown[];
+    expect(params.slice(1, 101)).toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
+    expect(params.slice(1, 101)).not.toContain(101);
+  });
+
+  it('selectUserSearchSessions omits optional agent and type predicates when absent', async () => {
+    const db = mockDb();
+    const repo = new SessionRepository(db as never);
+    await repo.selectUserSearchSessions({
+      userId: 7, escapedKeyword: 'kw', agentId: null, sessionType: null,
+      activeFrom: '2026-10-01 00:00:00', activeToExclusive: '2026-10-02 00:00:00',
+      createdFrom: '2026-10-01 00:00:00', createdToExclusive: '2026-10-02 00:00:00',
+    });
+    const [sql, params] = db.query.mock.calls[0] as [string, unknown[]];
+    expect(sql).not.toContain('agent_id = ?');
+    expect(sql).not.toContain('session_type = ?');
+    expect(params).toEqual([7, '2026-10-01 00:00:00', '2026-10-02 00:00:00']);
   });
 
   it('insert 落列：未声明来源落 web，客户端自报值原样落库', async () => {
@@ -65,7 +143,6 @@ describe('SessionRepository', () => {
     expect(db.insert).toHaveBeenLastCalledWith('session', expect.objectContaining({ source: 'cli' }));
   });
 });
-
 
 describe('MessageRepository', () => {
   it('covers insert update list delete and search', async () => {
@@ -115,15 +192,54 @@ describe('MessageRepository', () => {
     await repo.logicalDeleteAfter(1, 2);
     await repo.selectLast(1);
     await repo.deleteFromId(1, 2);
-    expect(await repo.selectMessagesForSearch([], 'k')).toEqual([]);
-    await repo.selectMessagesForSearch([1, 2], 'k');
+    expect(await repo.selectUserSearchHits([], 'k', '2026-10-01 00:00:00', '2026-10-02 00:00:00')).toEqual([]);
     expect(await repo.selectFirstMatchingMessages([], 'k')).toEqual([]);
     await repo.selectFirstMatchingMessages([1, 2], 'k');
-    await repo.selectHitMessages([1], 'LIKE', '登录', '2026-10-01 00:00:00', '2026-10-02 00:00:00');
+    await repo.selectUserSearchHits([1, 2], '登录', '2026-10-01 00:00:00', '2026-10-02 00:00:00');
     const hitSql = String(db.query.mock.calls.at(-1)?.[0]);
     expect(hitSql).toContain('created_at >=');
     expect(hitSql).toContain('created_at <');
-    expect(db.query.mock.calls.at(-1)?.[1]).toEqual([1, '登录', '2026-10-01 00:00:00', '2026-10-02 00:00:00']);
+    expect(db.query.mock.calls.at(-1)?.[1]).toEqual([
+      1, '2026-10-01 00:00:00', '2026-10-02 00:00:00', '登录',
+      2, '2026-10-01 00:00:00', '2026-10-02 00:00:00', '登录',
+    ]);
+  });
+
+  it('selectUserSearchHits uses bounded UNION branches with two USER hits and an 8192-char prefix', async () => {
+    const db = mockDb(null, [
+      { sessionId: '31', messageId: '9', role: 'USER', content: '新登录', createdAt: '2026-10-07 10:00:00' },
+      { sessionId: '31', messageId: '8', role: 'USER', content: '旧登录', createdAt: null },
+    ]);
+    const repo = new MessageRepository(db as never);
+    await expect(repo.selectUserSearchHits([31, 32], '登\\%录', '2026-10-01 00:00:00', '2026-10-08 00:00:00'))
+      .resolves.toEqual([
+        { sessionId: 31, messageId: 9, role: 'USER', content: '新登录', createdAt: '2026-10-07 10:00:00' },
+        { sessionId: 31, messageId: 8, role: 'USER', content: '旧登录', createdAt: null },
+      ]);
+    const [sql, params] = db.query.mock.calls.at(-1) as [string, unknown[]];
+    expect(sql.match(/MAX_EXECUTION_TIME\(1500\)/g)).toHaveLength(1);
+    expect(sql.match(/LEFT\(m\.content, 8192\)/g)).toHaveLength(2);
+    expect(sql.match(/LIMIT 2/g)).toHaveLength(2);
+    expect(sql.match(/UNION ALL/g)).toHaveLength(1);
+    expect(sql).toContain(') UNION ALL (SELECT');
+    expect(sql).toContain("m.role = 'USER'");
+    expect(sql).toContain('m.created_at >= ? AND m.created_at < ?');
+    expect(sql).toContain("m.content LIKE CONCAT('%', ?, '%') ESCAPE");
+    expect(sql).toContain('ORDER BY m.id DESC');
+    for (const forbidden of ['MATCH', 'AGAINST', 'COUNT', 'GROUP BY', 'OFFSET', 'ROW_NUMBER']) {
+      expect(sql.toUpperCase()).not.toContain(forbidden);
+    }
+    expect(params).toEqual([
+      31, '2026-10-01 00:00:00', '2026-10-08 00:00:00', '登\\%录',
+      32, '2026-10-01 00:00:00', '2026-10-08 00:00:00', '登\\%录',
+    ]);
+  });
+
+  it('selectUserSearchHits skips the database for an empty candidate list', async () => {
+    const db = mockDb();
+    const repo = new MessageRepository(db as never);
+    await expect(repo.selectUserSearchHits([], 'kw', '2026-10-01 00:00:00', '2026-10-02 00:00:00')).resolves.toEqual([]);
+    expect(db.query).not.toHaveBeenCalled();
   });
 
   it('selectFirstMatchingMessages limits roles unless scope is ALL', async () => {
@@ -152,6 +268,20 @@ describe('MessageRepository', () => {
     const oneSided = db.query.mock.calls.at(-1) as [string, unknown[]];
     expect(String(oneSided[0])).not.toContain('m.created_at >=');
     expect(oneSided[1]).toEqual(['2026-11-07 00:00:00', 3, 'k']);
+  });
+
+  it('selectSessionIdsByContentLike scans the window once and returns distinct session ids', async () => {
+    const db = mockDb(null, [{ sessionId: 31 }, { sessionId: 32 }]);
+    const repo = new MessageRepository(db as never);
+    expect(await repo.selectSessionIdsByContentLike('登录', 'CONVERSATION', '2026-10-31 00:00:00', '2026-11-07 00:00:00', 300))
+      .toEqual([31, 32]);
+    const [sql, params] = db.query.mock.calls.at(-1) as [string, unknown[]];
+    expect(sql).toContain('DISTINCT m.session_id AS sessionId');
+    expect(sql).toContain("m.role IN ('USER', 'ASSISTANT')");
+    expect(sql).toContain('m.created_at >= ?');
+    expect(sql).toContain('m.created_at < ?');
+    expect(sql).toContain('m.content LIKE');
+    expect(params).toEqual(['2026-10-31 00:00:00', '2026-11-07 00:00:00', '登录', 300]);
   });
 
   it('selectFirstUserStamp takes the earliest non-deleted USER stamp', async () => {
@@ -327,5 +457,67 @@ describe('SessionRepository failed-session recovery queries', () => {
     expect(String(sql)).toContain('FROM scheduled_task');
     expect(String(sql)).toContain('deleted = 0');
     expect(params).toEqual([431, 473]);
+  });
+
+  it('listLocalWorkspaceSummaries 聚合口径：LOCAL 主会话 / 软删与 embed+signal 排除 / 代表会话优先绑定再最新', async () => {
+    const row = {
+      workspace: 'D:\\code\\proj-a',
+      sessionCount: 3,
+      activeSessions: 2,
+      archivedSessions: 1,
+      lastActiveAt: '2026-11-17 10:00:00',
+      targetDeviceId: 'dev-a',
+      targetDeviceName: 'DEV-A',
+      platform: 'win32',
+      shellPath: 'powershell.exe',
+      osVersion: '11',
+      isGit: 1,
+    };
+    const db = mockDb(null, [row]);
+    const repo = new SessionRepository(db as never);
+    expect(await repo.listLocalWorkspaceSummaries(7)).toEqual([row]);
+    const [sql, params] = db.query.mock.calls[0];
+    const text = String(sql);
+    // 聚合层与代表层同一 LOCAL 主会话口径（两处占位参数 → [userId, userId]）
+    expect(text.match(/user_id = \?/g)).toHaveLength(2);
+    expect(text.match(/execution_mode = 'LOCAL'/g)).toHaveLength(2);
+    expect(text.match(/session_type = 'NORMAL'/g)).toHaveLength(2);
+    expect(text.match(/deleted = 0/g)).toHaveLength(2);
+    expect(text.match(/source NOT IN \('embed', 'signal'\)/g)).toHaveLength(2);
+    expect(text).toContain('GROUP BY workspace');
+    // 代表会话：窗口函数取 rn=1，优先已绑定（IS NULL ASC）再按 updated_at DESC、id DESC 兜底
+    expect(text).toContain('ROW_NUMBER() OVER');
+    expect(text).toContain('(target_device_id IS NULL) ASC, updated_at DESC, id DESC');
+    expect(text).toContain('WHERE t.rn = 1');
+    expect(text).toContain('ORDER BY agg.lastActiveAt DESC, agg.workspace ASC');
+    expect(params).toEqual([7, 7]);
+  });
+
+  it('listRecentChannelSessionBriefs 口径：source/session_type/未归档/软删过滤 + 群前缀排除 + LIMIT 排序', async () => {
+    const rows = [{ id: 5, title: '任务', phase: 'RUNNING', updatedAt: '2026-11-22 10:00:00' }];
+    const db = mockDb(null, rows);
+    const repo = new SessionRepository(db as never);
+    expect(await repo.listRecentChannelSessionBriefs(7, 'feishu', 5, ['feishu-chat-', 'dingtalk-chat-'])).toEqual(rows);
+    const [sql, params] = db.query.mock.calls[0];
+    const text = String(sql);
+    expect(text).toContain('user_id = ?');
+    expect(text).toContain('source = ?');
+    expect(text).toContain("session_type = 'NORMAL'");
+    expect(text).toContain("(status IS NULL OR status <> 'ARCHIVED')");
+    expect(text).toContain('deleted = 0');
+    expect(text).toContain('project_key NOT LIKE ?');
+    expect(text.match(/project_key NOT LIKE \?/g)).toHaveLength(2);
+    expect(text).toContain('ORDER BY updated_at DESC, id DESC');
+    expect(text).toContain('LIMIT ?');
+    expect(params).toEqual([7, 'feishu', 'feishu-chat-%', 'dingtalk-chat-%', 5]);
+  });
+
+  it('listRecentChannelSessionBriefs：未传前缀时无 NOT LIKE 子句（微信渠道）', async () => {
+    const db = mockDb(null, []);
+    const repo = new SessionRepository(db as never);
+    await repo.listRecentChannelSessionBriefs(7, 'weixin', 5);
+    const [sql, params] = db.query.mock.calls[0];
+    expect(String(sql)).not.toContain('NOT LIKE');
+    expect(params).toEqual([7, 'weixin', 5]);
   });
 });

@@ -281,6 +281,7 @@ export function assembleLifecycle(deps: LifecycleDeps): LifecycleResult {
     cfg.app.harness.skillViewsDir,
   );
   runtimeCleanup.start();
+  ctx.browserReplayLifecycleServiceRef?.start();
   const subagentExecutionRecovery = new SubagentExecutionRecoveryService(
     d.subagentMapper, d.sessionMap, d.sessionSvc, d.compactionSvc, d.definitionRegistry,
     (childSession: any, definition: any) => d.backgroundSubagentManager.buildSubContext(childSession, definition),
@@ -368,6 +369,7 @@ export function assembleLifecycle(deps: LifecycleDeps): LifecycleResult {
     sessionCompactionEventCleanup, subagentExecutionCleanup, messageQueueCleanup, dingtalkProgressCardCleanup, feishuProgressCardCleanup,
     sessionChannelMappingCleanup, inboundEventCleanup,
     authStateCleanup, groupMessageLogCleanup, feishuP2pMessageCleanup, feishuCardSnapshotCleanup,
+    browserReplayLifecycleService: ctx.browserReplayLifecycleServiceRef ?? undefined,
   });
   drainWatcher.start();
 

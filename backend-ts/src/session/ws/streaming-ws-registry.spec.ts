@@ -324,6 +324,7 @@ describe('StreamingWsRegistry listConnections（管理后台在线设备页）',
         connectedAt: 1_760_000_000_000,
         authExpiresAt: 1_760_100_000_000,
         authSource: 'company_sso',
+        clientVersion: null,
         device: { id: 'dev-a', name: 'Mac', platform: 'darwin' },
       }]);
     } finally {

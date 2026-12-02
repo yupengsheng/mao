@@ -51,6 +51,8 @@ function mergeAdjacentToolMessages(messages: ChatMessage[]): ChatMessage[] {
       ),
     ]
     previous.updatedAt = message.updatedAt || message.createdAt
+    // 被折叠掉的 assistant 消息 id 仍需参与进展播报锚点匹配。
+    previous.mergedSourceIds = [...(previous.mergedSourceIds ?? []), String(message.id)]
   }
 
   return result

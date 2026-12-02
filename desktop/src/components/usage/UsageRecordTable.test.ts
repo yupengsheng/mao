@@ -61,7 +61,7 @@ function record(overrides: Partial<MyLlmCallRecord>): MyLlmCallRecord {
     promptTokens: 1000,
     completionTokens: 170,
     cachedTokens: 0,
-    totalTokens: 1170,
+    totalTokens: 1170, requestBytes: null,
     firstTokenMs: null,
     durationMs: 4200,
     success: 1,
@@ -170,5 +170,15 @@ describe('UsageRecordTable 吞吐列', () => {
     const [row] = await mountRows([record({ firstTokenMs: 800, completionTokens: 0, success: 0 })])
     expect(row).toContain('—')
     expect(row).not.toContain('tok/s')
+  })
+
+  it('请求体按体积展示，未记录显示破折号', async () => {
+    const [sized, missing] = await mountRows([
+      record({ requestBytes: 2 * 1024 * 1024, firstTokenMs: 800 }),
+      record({ requestBytes: null, firstTokenMs: 800 }),
+    ])
+    expect(sized).toContain('2.0 MB')
+    expect(missing).not.toContain('MB')
+    expect(missing).toContain('—')
   })
 })

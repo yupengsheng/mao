@@ -53,6 +53,7 @@ export function progressCardParams(input: {
   if (tools.length > 0) sections.push(`**本轮工具**\n${tools.map((tool) => `- ${tool}`).join('\n')}`);
   return {
     title: TITLES[input.status],
+    // 按段落/行边界截断（不切断半行），超限时附「正文过长」提示；与飞书进度卡同口径。
     body: clipCardText(sections.join('\n\n'), CARD_BODY_MAX),
     status: input.status,
     // 按钮可见性用 boolean 变量：钉钉卡片平台只把「boolean 变量 + isTrue/isFalse」

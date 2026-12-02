@@ -54,6 +54,7 @@
 | `MAO_LOG_DIR` | 否 | 日志目录 |
 | `FLYWAY_ENABLED` | 否 | 启动时迁移，默认 true |
 | `MYSQL_URL` / `MYSQL_USERNAME` / `MYSQL_PASSWORD` | **是** | MySQL |
+| `MYSQL_QUERY_TIMEOUT_MS` | 否 | 单条 SQL 与事务控制空闲超时，默认 30000ms；设为 `0` 不限制。连接获取等待复用 `MYSQL_URL` 对应的 Hikari `connection-timeout`（默认 10000ms） |
 | `JWT_SECRET` | 生产**是** | JWT 签名，禁止默认值 |
 | `JWT_SHELL_EXPIRATION` | 否 | CLOUD shell 临时 JWT，默认 2h |
 | `LOGIN_MAX_FAILURES` | 否 | 登录失败锁定阈值：同一 用户名+IP 在滑动窗口内连续失败 N 次后临时锁定，期间正确密码也被拒。默认 5；`0` = 关闭锁定（e2e 默认关闭）。反向代理部署必须配置 `TRUSTED_PROXY_ADDRESSES`，否则所有请求可能共享代理 IP |

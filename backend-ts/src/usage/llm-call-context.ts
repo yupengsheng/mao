@@ -21,6 +21,7 @@ export const LLM_CALL_SCENES = {
   FEISHU_SUMMARIZE: 'feishu_summarize',
   CONNECTIVITY_TEST: 'connectivity_test',
   MEMORY_EXTRACT: 'memory_extract',
+  SESSION_PROGRESS: 'session_progress',
   UNKNOWN: 'unknown',
 } as const satisfies Record<string, LlmCallScene>;
 

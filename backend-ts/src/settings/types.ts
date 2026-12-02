@@ -1,3 +1,7 @@
+import type { StorageMode } from '@mao/contracts';
+
+export type { StorageMode } from '@mao/contracts';
+
 export interface SystemSetting {
   id?: number;
   settingKey: string;
@@ -47,14 +51,24 @@ export interface FeishuOAuthSettings {
   redirectUri: string;
 }
 
+/**
+ * 实例级钉钉 OAuth 登录配置（V191）。绑定用的登录应用与机器人是两套凭证：
+ * 机器人 Client ID / Secret 在「能力 → 钉钉机器人」按机器人各行管理，
+ * 这三项是用户授权绑定走的登录应用，必须与机器人同一企业。
+ */
 export interface DingtalkOauthSettings {
   clientId: string;
   clientSecret: string;
   redirectUri: string;
 }
 
+export interface BundleRegistrySettings {
+  enabled: boolean;
+  accessToken: string | null;
+}
+
 export interface UploadSettings {
-  storageMode: string;
+  storageMode: StorageMode;
   baseUrl: string;
   maxSizeMb: number;
 }
@@ -74,13 +88,6 @@ export interface TinyFishSettings {
   readTimeout: number;
 }
 
-/** Bundle registry 只读端点（资产分发闭环）：开启后本实例可作为 bundle 只读源。 */
-export interface BundleRegistrySettings {
-  enabled: boolean;
-  /** 可选访问 token；非空时拉取须携带 ?token= 或 X-Mao-Registry-Token。 */
-  accessToken: string | null;
-}
-
 export type WebSearchProvider = 'tavily' | 'tinyfish';
 
 /** 全网搜索（web_search 工具）统一配置：由后台系统设置切换 provider。 */
@@ -90,21 +97,40 @@ export interface WebSearchConfig {
   tinyfish: TinyFishSettings;
 }
 
+/** 阿里云 OSS（V4 预签名直传）：长期 AK/SK 即可，STS 子配置（oss.sts.*）已废弃不再读取。 */
 export interface OssSettings {
   region: string;
   accessKeyId: string;
   accessKeySecret: string;
   bucket: string;
-  sts: {
-    regionId: string;
-    endpoint: string;
-    accessKeyId: string;
-    accessKeySecret: string;
-    roleArn: string;
-    roleSessionName: string;
-    expire: number;
-    maxSizeMb: number;
-  };
+}
+
+/** 腾讯云 COS（预签名直传）：bucket 含 APPID 后缀（如 name-1250000000）。 */
+export interface CosSettings {
+  region: string;
+  secretId: string;
+  secretKey: string;
+  bucket: string;
+}
+
+/** 华为云 OBS（预签名直传）：endpoint 形如 obs.cn-north-4.myhuaweicloud.com。 */
+export interface ObsSettings {
+  endpoint: string;
+  accessKeyId: string;
+  accessKeySecret: string;
+  bucket: string;
+}
+
+/** 浏览器回放归档可复用的对象存储 provider（不含附件专用的 local）。 */
+export type BrowserReplayArchiveProvider = Exclude<StorageMode, 'local'>;
+
+/** 浏览器回放归档配置（技术方案 2026-11-30 §3）。 */
+export interface BrowserReplayArchiveConfig {
+  enabled: boolean;
+  provider: BrowserReplayArchiveProvider | null;
+  /** 归档 bucket 覆盖；null/空白表示复用 provider bucket。 */
+  bucket: string | null;
+  extraRetentionDays: number;
 }
 
 /**

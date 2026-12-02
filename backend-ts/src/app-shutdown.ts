@@ -90,11 +90,12 @@ export interface ShutdownDeps {
   sessionChannelMappingCleanup: SessionChannelMappingCleanup;
   dingtalkProgressCardCleanup: DingtalkProgressCardCleanup;
   feishuProgressCardCleanup: FeishuProgressCardCleanup;
+  feishuCardSnapshotCleanup: FeishuCardSnapshotCleanup;
   inboundEventCleanup: InboundEventCleanup;
   authStateCleanup: AuthStateCleanup;
   groupMessageLogCleanup: GroupMessageLogCleanup;
   feishuP2pMessageCleanup: FeishuP2pMessageCleanup;
-  feishuCardSnapshotCleanup: FeishuCardSnapshotCleanup;
+  browserReplayLifecycleService?: { stop(): Promise<void> };
 }
 
 /**
@@ -121,6 +122,7 @@ export function createShutdownHandler(deps: ShutdownDeps): () => Promise<void> {
     groupMessageLogCleanup,
     feishuP2pMessageCleanup,
     feishuCardSnapshotCleanup,
+    browserReplayLifecycleService,
   } = deps;
 
   const isDrainingForDeploy = (): boolean => isDrainingInstance(cfg.app.harness.runtimeDir, cfg.server.port);
@@ -199,6 +201,7 @@ export function createShutdownHandler(deps: ShutdownDeps): () => Promise<void> {
       containerRegistry.stopIdleLoop();
       await containerRegistry.stopAllForShutdown().catch((e) => console.warn(`[container] stopAllForShutdown failed: ${(e as Error).message}`));
       await channelServer.stop();
+      if (browserReplayLifecycleService != null) await browserReplayLifecycleService.stop();
       runtimeCleanup.stop();
       activityHeartbeat.stopAll();
       wsRegistry.shutdown();

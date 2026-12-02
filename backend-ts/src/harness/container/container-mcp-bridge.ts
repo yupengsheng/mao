@@ -159,6 +159,9 @@ export function containerMcpEnv(serverEnv: Record<string, string>, envelope?: Ru
       userCreds.LARKSUITE_CLI_USER_ACCESS_TOKEN = envelope.larkUat.uat;
       userCreds.LARKSUITE_CLI_APP_ID = envelope.larkUat.appId;
     }
+    if (envelope.sessionId != null && Number.isInteger(envelope.sessionId) && envelope.sessionId > 0) {
+      userCreds.MAO_SESSION_ID = String(envelope.sessionId);
+    }
     // §5.13 依赖目录 env：容器内同样以 /deps 为安装位置
     Object.assign(userCreds, envelope.depsEnv ?? {});
   }

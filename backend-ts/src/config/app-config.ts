@@ -70,6 +70,8 @@ export interface AppConfig {
       url: string;
       username: string;
       password: string;
+      /** 单条 SQL / 事务控制的空闲超时（ms，0=不限制）。 */
+      queryTimeout: number;
       hikari: {
         maximumPoolSize: number;
         minimumIdle: number;
@@ -192,6 +194,7 @@ const DEFAULTS: AppConfig = {
       url: 'jdbc:mysql://127.0.0.1:3306/mao?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true',
       username: 'root',
       password: '',
+      queryTimeout: 30000,
       hikari: {
         maximumPoolSize: 20,
         minimumIdle: 5,
@@ -469,6 +472,10 @@ function coerceTypes(cfg: AppConfig): AppConfig {
   cfg.app.harness.cleanup.shellOutputMaxAgeDays = n(process.env.MAO_CLEANUP_SHELL_MAX_AGE_DAYS ?? cfg.app.harness.cleanup.shellOutputMaxAgeDays, 7);
   cfg.app.harness.cleanup.cleanupSkills = b(process.env.MAO_CLEANUP_SKILLS ?? cfg.app.harness.cleanup.cleanupSkills, true);
   cfg.spring.flyway.enabled = b(process.env.FLYWAY_ENABLED ?? cfg.spring.flyway.enabled, true);
+  cfg.spring.datasource.queryTimeout = n(
+    process.env.MYSQL_QUERY_TIMEOUT_MS ?? cfg.spring.datasource.queryTimeout,
+    30000,
+  );
   cfg.app.search = cfg.app.search ?? { fulltextEnabled: true };
   cfg.app.search.fulltextEnabled = b(process.env.SEARCH_FULLTEXT_ENABLED ?? cfg.app.search.fulltextEnabled, true);
   cfg.app.task = cfg.app.task ?? { waitPersistenceEnabled: false, executionLeaseEnabled: false };

@@ -36,7 +36,7 @@ const callRecord: TraceCallRecord = {
   call: {
     llmCallId: 101, provider: 'anthropic', protocol: 'openai', stream: true, effort: 'medium',
     scene: 'agent', modelName: 'step-5', retryCount: 0, firstTokenMs: 800, durationMs: 4200,
-    errorMessage: null, promptTokens: 1000, completionTokens: 200, cachedTokens: 300,
+    errorMessage: null, promptTokens: 1000, requestBytes: 2_097_152, completionTokens: 200, cachedTokens: 300,
     cacheCreationTokens: 40, costMicros: 2_500_000, createdAt: '2026-10-10 09:03:00',
     systemPrompt: '你是运维助手', toolsJson: '["read_file","shell"]',
   },
@@ -51,7 +51,7 @@ const callRecordNoClock: TraceCallRecord = {
   call: {
     llmCallId: 102, provider: null, protocol: null, stream: false, effort: null,
     scene: 'agent', modelName: null, retryCount: 0, firstTokenMs: null, durationMs: 0,
-    errorMessage: null, promptTokens: 0, completionTokens: 0, cachedTokens: 0,
+    errorMessage: null, promptTokens: 0, requestBytes: null, completionTokens: 0, cachedTokens: 0,
     cacheCreationTokens: 0, costMicros: null, createdAt: null,
     systemPrompt: null, toolsJson: null,
   },

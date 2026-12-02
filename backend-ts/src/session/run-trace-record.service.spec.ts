@@ -53,6 +53,7 @@ function call(over: Partial<LlmCallRow> = {}): LlmCallRow {
     firstTokenMs: 800,
     durationMs: 4200,
     retryCount: 1,
+    requestBytes: 4096,
     systemPrompt: null,
     toolsJson: null,
     createdAt: '2026-10-22 10:00:04.200',
@@ -125,7 +126,7 @@ describe('RunTraceRecordService.buildToolRecord', () => {
     expect(record.call).toMatchObject({
       llmCallId: 100, provider: 'anthropic', protocol: 'anthropic_messages', stream: true, effort: 'medium',
       scene: 'agent', modelName: 'step-5', retryCount: 1, firstTokenMs: 800, durationMs: 4200,
-      promptTokens: 1000, completionTokens: 200, cachedTokens: 300, cacheCreationTokens: 40,
+      promptTokens: 1000, requestBytes: 4096, completionTokens: 200, cachedTokens: 300, cacheCreationTokens: 40,
       costMicros: 2_500_000, createdAt: '2026-10-22 10:00:04.200',
     });
   });
@@ -363,6 +364,7 @@ describe('RunTraceRecordService.buildCallRecord 本轮回复（技术方案 2026
     const record = await service.buildCallRecord(1, 100);
     expect(record.call?.systemPrompt).toBe('你是运维助手');
     expect(record.call?.toolsJson).toBe('["shell"]');
+    expect(record.call?.requestBytes).toBe(4096);
   });
 
   it('id 为 null 的窗口行被过滤，不产出 messageId: 0 的假行', async () => {

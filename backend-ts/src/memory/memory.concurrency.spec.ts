@@ -7,6 +7,9 @@ import { MemoryService, computeDedupHash } from './memory.service.js';
 import { MemoryExtractionService } from './memory-extraction.service.js';
 import type { MemoryItemRow } from './types.js';
 
+function sqlText(value: unknown): string {
+  return typeof value === 'string' ? value : String((value as { sql?: unknown })?.sql ?? '');
+}
 function gate() {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => { resolve = r; });
@@ -48,7 +51,7 @@ class MemoryDatabase {
 
   db(): Db {
     return new Db({
-      query: async (sql: string, params: unknown[]) => [await this.read(0, sql, params, this.rows)],
+      query: async (options: { sql?: unknown; values?: unknown[] }) => [await this.read(0, sqlText(options), options.values ?? [], this.rows)],
       getConnection: async () => this.connection(),
     } as never);
   }
@@ -65,7 +68,9 @@ class MemoryDatabase {
     };
     return {
       beginTransaction: async () => undefined,
-      query: async (sql: string, params: unknown[]) => {
+      query: async (options: { sql?: unknown; values?: unknown[] }) => {
+        const sql = sqlText(options);
+        const params = options.values ?? [];
         this.events.push({ connection, sql });
         if (sql.includes('FROM `user`')) {
           if (!sql.endsWith('FOR UPDATE')) throw new Error('user lock must be a current read');
@@ -83,7 +88,9 @@ class MemoryDatabase {
         if (!sql.includes('FOR UPDATE') && !snapshot) snapshot = new Map(this.rows);
         return [await this.read(connection, sql, params, view(sql.includes('FOR UPDATE') ? this.rows : snapshot))];
       },
-      execute: async (sql: string, params: unknown[]) => {
+      execute: async (options: { sql?: unknown; values?: unknown[] }) => {
+        const sql = sqlText(options);
+        const params = options.values ?? [];
         this.events.push({ connection, sql });
         if (!release) throw new Error('memory write without stable user lock');
         const failure = this.failWrite?.(sql);
@@ -192,9 +199,12 @@ describe('memory transactional concurrency', () => {
       expect(database.active()).toBe(200);
       expect(database.maxActive).toBe(200);
       const connections = new Set(database.events.filter((e) => e.connection > 0).map((e) => e.connection));
-      expect(connections.size).toBe(2);
-      for (const connection of connections) {
-        expect(database.events.find((e) => e.connection === connection)?.sql).toBe('SELECT id FROM `user` WHERE id = ? FOR UPDATE');
+      const lockEvents = database.events.filter((e) => e.sql.includes('FROM `user`'));
+      expect(connections.size).toBeGreaterThanOrEqual(2);
+      expect(lockEvents).toHaveLength(2);
+      expect(new Set(lockEvents.map((e) => e.connection)).size).toBe(2);
+      for (const event of lockEvents) {
+        expect(event.sql).toBe('SELECT id FROM `user` WHERE id = ? FOR UPDATE');
       }
     }
   });

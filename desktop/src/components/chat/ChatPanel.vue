@@ -118,6 +118,7 @@
           :editing-message-id="editingMessageId"
           :can-edit-message="canEditMessage"
           :compaction-events="sessionStore.activeCompactionEvents"
+          :progress-notes="sessionStore.activeProgressNotes"
           :dislike-enabled="true"
           :fork-enabled="true"
           :share-enabled="!!sessionId"

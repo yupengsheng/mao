@@ -2,10 +2,11 @@ import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useSessionStore, type TaskPhase } from '../stores/session'
 import { useInboxStore } from '../stores/inbox'
+import { useBrowserLiveStore } from '../stores/browserLive'
 import { api } from '../api'
 import { getToken } from '../utils/auth-storage'
 import { nowDateTime } from '../utils/datetime'
-import { mapCompactionEvents } from '../utils/chatMessage'
+import { mapCompactionEvents, mapProgressNotes } from '../utils/chatMessage'
 import { stripImageUrlLines } from '../utils/imageUrlAnnotation'
 import { clientKind, isElectronClient } from '../utils/platform'
 import { getLocalDeviceInfo } from '../utils/device-info'
@@ -14,6 +15,7 @@ import { notifyInboxSystemUpdate, setupDesktopNotifyBridge } from './useInboxSys
 import { ensureDesktopShellBridgeFromWs } from './useDesktopShell'
 import { resolveFileChangeWorkspace } from '../utils/file-change-workspace'
 import { getToolInputPreview } from '../utils/toolDisplay'
+import { decodeBrowserFrameBinary } from '@mao/contracts'
 import {
   clearApprovalVoted,
   clearLocallyReleased,
@@ -171,6 +173,12 @@ const messageSavedCallbacks = new Map<string, MessageSavedCallback>()
 
 // Module-level flags to ensure IPC listeners are registered only once
 let skillSyncListenerRegistered = false
+/** Web 端停止通道（store.stopBrowser → WS 帧）注入只注册一次 */
+let browserLiveWebStopRegistered = false
+/** Electron 观看意图 relay 监听只注册一次 */
+let browserLiveWatchRelayRegistered = false
+/** 观看意图直发通道只注册一次 */
+let browserLiveWebWatchRegistered = false
 
 /** skill_sync_done payloads waiting for WS to become OPEN (reconnect during sync). */
 const pendingSkillSyncDones = new Map<number, {
@@ -239,6 +247,39 @@ export function useStreamWS() {
     })
   }
 
+  // Web 端观看（M2）：无主进程枢纽，注入停止通道让 store.stopBrowser 直接发 WS 帧
+  //（后端 handleBrowserLiveStop 校验会话归属，任意本用户连接均可）。
+  if (!browserLiveWebStopRegistered && !isElectronClient()) {
+    browserLiveWebStopRegistered = true
+    useBrowserLiveStore().setStopRequester((sessionId: number) => {
+      void sendReliable({ type: 'browser_live_stop', sessionId })
+    })
+  }
+
+  // 按需推流（方案 2026-11-28 §6.4.2）：Electron 下主进程把聚合观看态翻转（Tab OR PiP）
+  // 转请本 renderer 发 WS 帧（与 stop/input/quality-relay 同范式），并回填 store 记账供重连重放。
+  // 记账先于发送：发送失败（WS 未就绪）时重连重放兜底。
+  if (!browserLiveWatchRelayRegistered && isElectronClient()) {
+    browserLiveWatchRelayRegistered = true
+    ;(window as any).electronAPI?.browserLive?.onWatchRelay?.((payload: { sessionId: number; watch: boolean }) => {
+      if (payload?.sessionId == null) return
+      const watching = payload.watch === true
+      useBrowserLiveStore().recordWatchIntent(payload.sessionId, watching)
+      void sendReliable({ type: 'browser_live_watch', sessionId: payload.sessionId, data: { watch: watching } })
+    })
+  }
+
+  // 观看意图直发通道（按需推流 §6.4.2 / 评审 P2-4）：Electron 也注册——主窗 renderer 的
+  // R4 快照回填（syncFromSnapshot）需要直发 WS 帧重放 PiP-only 观看声明，不能依赖
+  // 「快照先于 WS 重连落地」的时序。PiP 窗不实例化 useStreamWS，requester 恒 null
+  // 只记账不发送；Tab 激活边沿仍走 hub IPC（setWatchIntent 的 Electron 分支）。
+  if (!browserLiveWebWatchRegistered) {
+    browserLiveWebWatchRegistered = true
+    useBrowserLiveStore().setWatchRequester((sessionId: number, watching: boolean) => {
+      void sendReliable({ type: 'browser_live_watch', sessionId, data: { watch: watching } })
+    })
+  }
+
   function connect(): Promise<void> {
     // 只有「握手 + 服务端鉴权确认」都完成才算已连接：仅 OPEN 但尚未收到 connected 帧时，
     // 业务帧会被服务端按未认证连接关闭，且此时 connectPromise 仍在途，必须继续等它。
@@ -256,6 +297,9 @@ export function useStreamWS() {
     const url = `${wsBase}/ws/stream?client=${client}`
     // 局部引用：disconnect() 将模块级 ws 置空后，迟到回调仍能安全访问自身 socket
     const socket = new WebSocket(url)
+    // 直播二进制帧（方案 2026-11-28 §6.4）：默认 'blob' 会让每帧多一次 Blob 包装，
+    // arraybuffer 直取字节视图；文本 JSON 帧不受 binaryType 影响
+    socket.binaryType = 'arraybuffer'
     ws = socket
     intentionalClose = false
 
@@ -263,13 +307,13 @@ export function useStreamWS() {
     // 浏览器没有设备身份，auth 帧同步发出、不带 device，保持旧广播行为。
     const sendAuth = () => {
       if (!isElectronClient()) {
-        socket.send(JSON.stringify({ type: 'auth', token, client }))
+        socket.send(JSON.stringify({ type: 'auth', token, client, watchIntent: true }))
         return
       }
       void getLocalDeviceInfo().then((device) => {
         // 等待期间连接可能已被更新的连接 / disconnect() 取代，或已断开
         if (socket !== ws || socket.readyState !== WebSocket.OPEN) return
-        socket.send(JSON.stringify({ type: 'auth', token, client, ...(device ? { device } : {}) }))
+        socket.send(JSON.stringify({ type: 'auth', token, client, watchIntent: true, ...(device ? { device } : {}) }))
       })
     }
 
@@ -293,6 +337,12 @@ export function useStreamWS() {
       socket.onmessage = (event) => {
         if (event.target !== ws) return
         lastServerMessageAt = Date.now()
+        // 直播二进制帧（方案 2026-11-28 §6.4）：JSON 路径之外的字节直通，
+        // 不进 JSON.parse（binaryType=arraybuffer 后以 ArrayBuffer 抵达）
+        if (event.data instanceof ArrayBuffer) {
+          routeBrowserFrameBinary(event.data)
+          return
+        }
         let msg: any
         try {
           msg = JSON.parse(event.data)
@@ -427,6 +477,12 @@ export function useStreamWS() {
       send({ type: 'subscribe', sessionId: Number(sid) })
       refreshQueue(sid)
     }
+    // 按需推流（方案 §4.1）：重连重放观看声明——后端断开即自动清账，不重放的话用户
+    // 看着却断流（挂起后帧被 A 层门拦下）。Electron 的记账来自 hub watch-relay / 快照
+    //（R4），Web 来自 setWatchIntent 直发时的记账。
+    useBrowserLiveStore().replayWatchIntents((sessionId: number) => {
+      void sendReliable({ type: 'browser_live_watch', sessionId, data: { watch: true } })
+    })
     // Flush skill_sync_done that completed while WS was down (LOCAL skill sync race)
     flushPendingSkillSyncDones()
     // 聚焦数据已加载过：重连后静默重拉全量 ACTIVE，保证断线期间变化不丢失
@@ -795,7 +851,7 @@ export function useStreamWS() {
       case 'round_start':
         // 只驱动轨迹 tab 的「本次执行第几轮」临时行；持久序号以 REST 的 seq 为准
         if (sessionId && typeof data?.executionId === 'string') {
-          sessionStore.startAssistantRound(sessionId)
+          sessionStore.setLiveRound(sessionId, Number(data.round))
           sessionStore.applyLiveRoundStart(sessionId, data.executionId, Number(data.round))
         }
         break
@@ -985,6 +1041,13 @@ export function useStreamWS() {
 
       case 'compaction_end':
         if (sessionId) sessionStore.setCompacting(sessionId, false)
+        break
+
+      case 'progress_note':
+        if (sessionId && data) {
+          const notes = mapProgressNotes([data as Record<string, unknown>], true)
+          if (notes[0]) sessionStore.upsertProgressNote(sessionId, notes[0])
+        }
         break
 
       case 'compaction_marker':
@@ -1500,6 +1563,23 @@ export function useStreamWS() {
         }
         break
       }
+    }
+  }
+
+  /**
+   * 直播二进制帧（方案 2026-11-28 §6.4）：`[u32 seq BE][u64 sessionId BE][jpeg]`，
+   * contracts 解码器为单一事实源。与文本帧同范式分流——Electron 合成字节载荷回灌
+   * hub（renderer 不自吃，直喂会与 hub 广播双份 ingest）；Web / 安卓直喂 store。
+   * meta（browser_frame_meta 文本帧）先行到达并入 store 的按会话 meta 缓存。
+   */
+  function routeBrowserFrameBinary(buffer: ArrayBuffer) {
+    const frame = decodeBrowserFrameBinary(buffer)
+    if (!frame) return
+    const payload = { sessionId: frame.sessionId, type: 'browser_frame', data: { seq: frame.seq, jpegBytes: frame.jpeg } }
+    if (isElectronClient()) {
+      ;(window as any).electronAPI?.browserLive?.relayEvent(payload)
+    } else {
+      useBrowserLiveStore().ingest(payload)
     }
   }
 

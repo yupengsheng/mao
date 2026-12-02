@@ -1,3 +1,6 @@
+/** 浏览器直播画质档（与 @mao/contracts 同义；本声明文件保持自包含）。 */
+type BrowserQualityLevel = 0 | 1 | 2 | 3
+
 interface TerminalCreateOptions {
   cwd?: string
   cols?: number
@@ -278,6 +281,8 @@ interface ElectronAPI {
   }
 
   getAppVersion(): Promise<string>
+  /** 本机剪贴板纯文本。直播画面粘贴用；菜单快捷键被屏蔽时页面读不到 clipboardData。 */
+  readClipboardText(): Promise<string>
   getPlatform(): Promise<string>
   getEnvironmentInfo(workspace?: string): Promise<{
     isGit: boolean

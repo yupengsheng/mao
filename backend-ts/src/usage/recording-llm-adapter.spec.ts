@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatResponse, ChatUsage, LlmAdapter, StreamCallback } from '../harness/llm/chat-request.js';
+import { RequestSizeEstimator } from '../harness/core/request-size.js';
 import { RecordingLlmAdapter, captureSystemPrompt, captureToolNames, SYSTEM_PROMPT_CAPTURE_MAX_CHARS } from './recording-llm-adapter.js';
 import type { LlmCallService } from './llm-call.service.js';
 import { LLM_CALL_SCENES, LlmCallContext } from './llm-call-context.js';
@@ -117,6 +118,17 @@ describe('请求构成采集（技术方案 2026-10-25-run-trace-content-and-pro
     expect(record.mock.calls[0]![0]).toMatchObject({
       systemPrompt: '你是运维助手\n\n环境：生产',
       toolsJson: '["read_file","shell"]',
+      requestBytes: new RequestSizeEstimator().estimate({
+        messages: [
+          { role: 'system' as const, content: '你是运维助手' },
+          { role: 'system' as const, content: '环境：生产' },
+          { role: 'user' as const, content: 'hi' },
+        ],
+        tools: [
+          { type: 'function' as const, function: { name: 'read_file', parameters: {} } },
+          { type: 'function' as const, function: { name: 'shell', parameters: {} } },
+        ],
+      }, config.modelId),
     });
   });
 
@@ -132,6 +144,10 @@ describe('请求构成采集（技术方案 2026-10-25-run-trace-content-and-pro
       stream: true,
       systemPrompt: '压缩指令',
       toolsJson: '["b_tool","a_tool"]',
+      requestBytes: new RequestSizeEstimator().estimate({
+        messages: [{ role: 'system' as const, content: '压缩指令' }],
+        tools: [{ type: 'function' as const, function: { name: 'b_tool' } }, { type: 'function' as const, function: { name: 'a_tool' } }],
+      }, config.modelId),
     });
   });
 

@@ -47,10 +47,14 @@ export interface FileChange {
   diffUnavailableReason?: string
 }
 
+/**
+ * 消息时间线段。round 仅实时流式展示使用：执行进展播报按它插回触发轮，
+ * 不落库、不进 WS/REST 协议；历史消息没有该字段。
+ */
 export type MessageSegment =
-  | { type: 'text'; content: string }
-  | { type: 'tool'; callId: string }
-  | { type: 'thinking'; content: string }
+  | { type: 'text'; content: string; round?: number }
+  | { type: 'tool'; callId: string; round?: number }
+  | { type: 'thinking'; content: string; round?: number }
 
 export interface FileAttachment {
   id: string
@@ -96,6 +100,13 @@ export interface ChatMessage {
    * 被轮次渲染当成 finalReply，把真正的最终回复挤进折叠步骤。
    */
   superseded?: boolean
+  /**
+   * 展示期合并来源（useMessageRounds.mergeAdjacentToolMessages）：相邻的纯工具助手消息被
+   * 折叠进前一条时，被折叠消息的 id 记录在这里。执行进展播报的锚点可能就是其中某一条
+   * （连续纯工具轮正是播报主场景），历史内联按它把播报挂到这条存活消息之后。
+   * 仅展示期使用：不落库、不进协议。
+   */
+  mergedSourceIds?: string[]
 }
 
 export interface TodoItem {
@@ -143,6 +154,21 @@ export interface CompactionEvent {
   createdAt?: string
 }
 
+/**
+ * 执行进展播报（2026-11-30）：Agent 连续静默轮后由旁路 LLM 生成的一句进展说明。
+ * 只用于展示——不进消息表、不参与上下文。anchorMsgId 为触发轮 assistant 消息 id，
+ * 历史渲染按它在消息流里内联（桌面端把 TOOL 消息合并进 assistant 消息，故锚点必须取
+ * assistant 消息 id 而非工具消息 id）；实时通道按 id 去重，id 为空表示落库失败
+ * （该条仅实时可见，不进历史）。
+ */
+export interface ProgressNote {
+  id: string
+  text: string
+  round: number
+  anchorMsgId: string | null
+  createdAt?: string
+}
+
 export interface QueueMessage {
   id: string
   sessionId: string
@@ -171,6 +197,19 @@ export interface QuestionAnswer {
   selectedLabels: string[]
   customInput: string | null
 }
+
+export interface FeishuInboundQueueItem {
+  id: string
+  senderLabel: string
+  summary: string
+  imageCount: number
+  fileCount: number
+  createdAt?: string | null
+  queuePosition: number
+  cancelable: boolean
+}
+
+export type QueueRunningChannel = 'feishu' | 'local' | null
 
 export interface PendingQuestion {
   requestId: string

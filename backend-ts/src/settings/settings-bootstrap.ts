@@ -36,14 +36,15 @@ export const SETTINGS_BOOTSTRAP_ENTRIES: SettingsBootstrapEntry[] = [
   { settingKey: 'oss.accessKeyId', envName: 'OSS_ACCESS_KEY_ID' },
   { settingKey: 'oss.accessKeySecret', envName: 'OSS_ACCESS_KEY_SECRET', secret: true },
   { settingKey: 'oss.bucket', envName: 'OSS_BUCKET' },
-  { settingKey: 'oss.sts.regionId', envName: 'OSS_STS_REGION_ID' },
-  { settingKey: 'oss.sts.endpoint', envName: 'OSS_STS_ENDPOINT' },
-  { settingKey: 'oss.sts.accessKeyId', envName: 'OSS_STS_ACCESS_KEY_ID' },
-  { settingKey: 'oss.sts.accessKeySecret', envName: 'OSS_STS_ACCESS_KEY_SECRET', secret: true },
-  { settingKey: 'oss.sts.roleArn', envName: 'OSS_STS_ROLE_ARN' },
-  { settingKey: 'oss.sts.roleSessionName', envName: 'OSS_STS_ROLE_SESSION_NAME' },
-  { settingKey: 'oss.sts.expire', envName: 'OSS_STS_EXPIRE' },
-  { settingKey: 'oss.sts.maxSizeMb', envName: 'OSS_STS_MAX_SIZE_MB' },
+  // oss.sts.* 八项（V093）随 STS 直传废弃，不再引导导入（V201）
+  { settingKey: 'cos.region', envName: 'COS_REGION' },
+  { settingKey: 'cos.secretId', envName: 'COS_SECRET_ID' },
+  { settingKey: 'cos.secretKey', envName: 'COS_SECRET_KEY', secret: true },
+  { settingKey: 'cos.bucket', envName: 'COS_BUCKET' },
+  { settingKey: 'obs.endpoint', envName: 'OBS_ENDPOINT' },
+  { settingKey: 'obs.accessKeyId', envName: 'OBS_ACCESS_KEY_ID' },
+  { settingKey: 'obs.accessKeySecret', envName: 'OBS_ACCESS_KEY_SECRET', secret: true },
+  { settingKey: 'obs.bucket', envName: 'OBS_BUCKET' },
   { settingKey: 'agent.threadPoolSize', envName: 'AGENT_THREAD_POOL_SIZE' },
   { settingKey: 'agent.threadPoolMax', envName: 'AGENT_THREAD_POOL_MAX' },
   { settingKey: 'agent.threadPoolQueue', envName: 'AGENT_THREAD_POOL_QUEUE' },
@@ -51,6 +52,9 @@ export const SETTINGS_BOOTSTRAP_ENTRIES: SettingsBootstrapEntry[] = [
   { settingKey: 'notify.workerDelayMs', envName: 'TASK_NOTIFICATION_WORKER_DELAY_MS' },
   { settingKey: 'notify.batchSize', envName: 'TASK_NOTIFICATION_BATCH_SIZE' },
   { settingKey: 'notify.maxAttempts', envName: 'TASK_NOTIFICATION_MAX_ATTEMPTS' },
+  // 清理时效（V202）：TTL 迁移不种值（NULL），存量部署的 env 在此一次性导入 DB，此后后台可调
+  { settingKey: 'harness.cleanup.browserReplayTtlDays', envName: 'MAO_CLEANUP_BROWSER_REPLAY_DAYS' },
+  { settingKey: 'harness.cleanup.shellOutputMaxAgeDays', envName: 'MAO_CLEANUP_SHELL_MAX_AGE_DAYS' },
 ];
 
 /**

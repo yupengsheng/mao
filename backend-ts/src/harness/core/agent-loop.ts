@@ -31,6 +31,8 @@ import type { Tool } from '../tool/tool.js';
 import type { ShellSessionManager } from '../shell/shell-session-manager.js';
 import type { McpClientManager } from '../mcp/mcp-client-manager.js';
 import { NoProgressGuard, NoProgressLoopException } from './no-progress-guard.js';
+import { ProgressNoteTrigger, type ProgressNoteConfig } from './progress-note.js';
+import type { ProgressNoteService } from './progress-note.service.js';
 import { noticeFromTaskToolResult } from './todo-state-notice.js';
 import type { InFlightToolRegistry } from './in-flight-tool-registry.js';
 
@@ -88,6 +90,8 @@ export class AgentLoop {
     private readonly compactionSignalBus?: CompactionSignalBus | null,
     /** 进行中的工具调用登记表：管理后台会话详情需要，见 in-flight-tool-registry.ts */
     private readonly inFlightTools?: InFlightToolRegistry | null,
+    /** 执行进展播报旁路服务；未装配时整体关闭。 */
+    private readonly progressNoteService?: ProgressNoteService | null,
   ) {}
 
   registerCancelFlag(sessionId: number): AtomicBoolean {
@@ -189,6 +193,20 @@ export class AgentLoop {
       // 无进展循环止损（技术方案 2026-10-21 §4.6）：一次执行一个 guard；用历史扫描的尾部
       // 状态 seed，让无新用户消息的崩溃恢复 / 压缩后重载继续计数，而不是从 0 重来。
       const noProgress = new NoProgressGuard(context.noProgressTail);
+      const progressNoteConfig: ProgressNoteConfig | null = context.progressNote?.enabled === true
+        ? {
+            silentRounds: context.progressNote.silentRounds,
+            cooldownRounds: context.progressNote.cooldownRounds,
+            maxPerExecution: context.progressNote.maxPerExecution,
+          }
+        : null;
+      const progressNote = progressNoteConfig != null && this.progressNoteService != null
+        ? new ProgressNoteTrigger()
+        : null;
+      let noteInFlight = false;
+      // 上一次成功展示的播报文本与轮次：下一条只描述这之后的增量。
+      let lastNoteText: string | null = null;
+      let lastNoteRound: number | null = null;
 
       while (true) {
         round++;
@@ -254,6 +272,7 @@ export class AgentLoop {
         listener.onContextWindow?.(estimatedTokens, context.lastPromptTokens > 0 ? context.lastPromptTokens : 0, context.contextManifest);
 
         const currentRound = round;
+        let hadNarration = false;
         let emptyResponseEncountered = false;
         const emptyBackoffMs = { v: 0 };
         const emptyRetryInfo = { attempt: 0, maxRetries: 10 };
@@ -314,6 +333,7 @@ export class AgentLoop {
               }
               context.addUsage(usage);
               const content = contentBuilder.join('');
+              hadNarration = content.trim() !== '';
               const thinkingContent = thinkingBuilder.length > 0 ? thinkingBuilder.join('') : null;
               if (content !== '' || toolCalls.length > 0) {
                 // 收到有效输出即复位计数，保证"连续 10 次空响应"语义
@@ -498,6 +518,7 @@ export class AgentLoop {
 
         context.clearPendingToolCalls();
         closeRound();
+        if (progressNote != null) progressNote.observeRound(hadNarration);
 
         // 无进展止损判定（技术方案 2026-10-21 §4.6）：必须在消息落库与 closeRound 之后、
         // 压缩之前——保证最后一次重复调用可复盘、onRoundStart/End 成对，且提醒能进入下一轮请求。
@@ -605,6 +626,49 @@ export class AgentLoop {
         // 压缩前后都为 null 会漏掉重置，让运行时 streak 与重放结果分叉。
         if (context.noProgressEpoch !== noProgressEpochBeforeCompaction) {
           noProgress.resetFrom(context.noProgressTail);
+        }
+
+        if (progressNote != null && !noteInFlight && progressNote.takeAction(progressNoteConfig!)) {
+          noteInFlight = true;
+          const noteRound = round;
+          let noteAnchorMsgId: number | null = null;
+          if (sessionId != null && this.sessionService.getLastAssistantMessageId != null) {
+            try {
+              noteAnchorMsgId = (await this.sessionService.getLastAssistantMessageId(sessionId)) ?? null;
+            } catch (e) {
+              harnessLog('warn', `Progress note anchor lookup failed for session ${sessionId}: ${(e as Error).message}`);
+            }
+          }
+          const noteSnapshot = context.preparedRequest ?? null;
+          const notePreviousText = lastNoteText;
+          const notePreviousRound = lastNoteRound;
+          const noteRoundFrom = lastNoteRound == null ? null : lastNoteRound + 1;
+          void (async () => {
+            const request = noteSnapshot ?? await this.promptEngine.buildRequest(context);
+            const text = await this.progressNoteService!.generate({
+              sessionId: sessionId ?? null,
+              request,
+              modelConfig: context.modelConfig!,
+              listener,
+              round: noteRound,
+              anchorMsgId: noteAnchorMsgId,
+              cancelFlag: this.getCancelFlag(sessionId) ?? null,
+              userId: context.executionUserId ?? context.userId ?? null,
+              agentId: context.agentId ?? null,
+              previousNote: notePreviousText,
+              previousRound: notePreviousRound,
+              roundFrom: noteRoundFrom,
+              roundTo: noteRound,
+            });
+            if (text != null) {
+              lastNoteText = text;
+              lastNoteRound = noteRound;
+            }
+          })().catch((e) => {
+            harnessLog('warn', `Progress note task failed for session ${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+          }).finally(() => {
+            noteInFlight = false;
+          });
         }
       }
 

@@ -161,6 +161,7 @@ export interface SessionMapper {
 export interface SessionService {
   getSession(sessionId: number): Promise<Session | null>;
   getMaxMessageId(sessionId: number): Promise<number>;
+  getLastAssistantMessageId?(sessionId: number): Promise<number | null>;
   /** 记录最近一次执行的运行身份（技术方案 2026-11-04 §5.2）：恢复/子代理/重试事实源。 */
   touchRuntimeUser?(sessionId: number, userId: number | null): Promise<void>;
   loadContextAnchor(sessionId: number): Promise<ContextAnchor>;

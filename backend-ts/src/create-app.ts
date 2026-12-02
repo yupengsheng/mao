@@ -10,7 +10,7 @@ import { sendJson, sendOk, handleError } from './common/http-error.js';
 import { loadConfig, type AppConfig } from './config/app-config.js';
 import { corsForRequest } from './config/cors-policy.js';
 import { loadTrustedProxyAddresses } from './config/trusted-proxy.js';
-import { createPool, Db } from './db/db.js';
+import { createPool, dbTimeoutsFromConfig, Db } from './db/db.js';
 import { runFlywayIfEnabled } from './db/flyway.js';
 import { JwtService } from './crypto/jwt.service.js';
 import { hashPassword, matchesPassword } from './crypto/password.js';
@@ -102,6 +102,10 @@ import { WorkspaceGitService } from './file/workspace-git.service.js';
 import { GitWriteOperationService } from './file/git-write-operation.service.js';
 import { GitCommitMessageService } from './file/git-commit-message.service.js';
 import { OssStsService, createAliyunAssumeRoleClient } from './oss/oss-sts.service.js';
+import { BrowserReplayArchiveRepository } from './browser-replay/browser-replay-archive.repository.js';
+import { BrowserReplayLifecycleService } from './browser-replay/browser-replay-lifecycle.service.js';
+import { ObjectStorageClient, type ObjectStorageProvider } from './upload/object-storage.client.js';
+import { UploadTicketService } from './upload/upload-ticket.service.js';
 import { SkillBundleService } from './skill/skill-bundle.service.js';
 import { UserSkillService } from './skill/user-skill.service.js';
 import { SkillDocService } from './skill/skill-doc.service.js';
@@ -258,6 +262,8 @@ export interface AppContext {
   mcpSyncRef: McpSyncService | null;
   /** 容器运行时激活标志：幂等激活用。 */
   containerRuntimeActive: boolean;
+  /** 浏览器回放归档后台任务：删除路径 fence 与停机生命周期均延迟解引用。 */
+  browserReplayLifecycleServiceRef: BrowserReplayLifecycleService | null;
   /** 幂等关闭 Promise：drain 监听器与 SIGTERM 可能同时触发。 */
   closing: Promise<void> | null;
 }
@@ -266,7 +272,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   assertGitCredentialSecret(cfg.app.gitCredential.secretKey);
   await runFlywayIfEnabled(cfg);
   const pool = createPool(cfg);
-  const db = new Db(pool);
+  const db = new Db(pool, dbTimeoutsFromConfig(cfg));
   const ctx: AppContext = {
     db,
     pendingBindingProcessor: undefined,
@@ -276,6 +282,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     clearSessionMessageQueue: null,
     clearWebhookTriggerSessionBindings: null,
     mcpSyncRef: null,
+    browserReplayLifecycleServiceRef: null,
     containerRuntimeActive: false,
     closing: null,
   };
@@ -532,6 +539,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   // 链接目标命中允许根才不会被沙箱当作路径逃逸拦截（容器严格模式同款放行见 container-tool-executor）。
   pathSandbox.addAllowedRoot(shareDir);
   const sessionRepo = new SessionRepository(db);
+  const browserReplayArchiveRepository = new BrowserReplayArchiveRepository(db);
+  const browserReplayObjectStorage = new ObjectStorageClient();
   // Git 凭据统一解析器：凭据注入通道的唯一数据源 =
   // 用户 token ∩ Agent 允许域；依赖 gitCredentials / agentRepo / settingService，均已在本行之前构造。
   const gitTokenResolver = new DefaultGitTokenResolver({
@@ -619,6 +628,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     // 会话删除后清理绑定资源：定时任务 + CLOUD MCP 快照（技术方案 §4.5 第 3 点，
     // 快照存活期是会话级，只在会话删除路径回收）。mcpSync 晚于本 service 构造，故延迟解引用。
     async (sessionId) => {
+      await ctx.browserReplayLifecycleServiceRef?.deleteBySession(sessionId);
       await ctx.deleteScheduledTasksForSession?.(sessionId);
       await ctx.clearSessionMessageQueue?.(sessionId);
       ctx.mcpSyncRef?.clearCloudSnapshot(sessionId);
@@ -652,6 +662,9 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       }
     },
     (sessionId) => approvalRuleRepo.deleteBySessionId(sessionId),
+    async (sessionId, tx) => {
+      await new BrowserReplayArchiveRepository(tx).fenceAndMarkDeleting(sessionId);
+    },
     experienceMountService,
     (sessionId) => { ctx.mcpSyncRef?.clearCloudSnapshot(sessionId); },
   );
@@ -684,6 +697,17 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   );
 
   const userSkillsDir = cfg.app.harness.userSkillsDir || resolve(process.env.HOME ?? '/tmp', '.mao/data/userskills');
+  const resolveBrowserReplayStorageConfig = (storage: ObjectStorageProvider, bucket: string) =>
+    settingService.getArchiveStorageConfig(storage, bucket);
+  const uploadTicketService = new UploadTicketService(
+    () => settingService.getUploadConfig(),
+    async () => ({
+      oss: await settingService.getArchiveStorageConfig('oss'),
+      cos: await settingService.getCosConfig(),
+      obs: await settingService.getObsConfig(),
+    }),
+  );
+
   const skillLoader = new SkillLoader(pathSandbox, cfg.app.harness.skillsDir, cfg.app.harness.skillsCacheSeconds);
   const ecpInjector = createEcpCredentialsInjector(
     ecpSessionRepo,
@@ -975,7 +999,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     treeSignalPublisher, deliveryService, feishuAskMount,
     inboxService, skillLoader, skillSync, localSkills, localAgentsMd, agentRepo,
     experienceService, modelRepo, fileChangeRepo, envInfo, db, mcpSync, mcpLoadModeResolver,
-    activityHeartbeat, memoryService, wsRegistry,
+    activityHeartbeat, activityService, memoryService, wsRegistry,
     executionLeaseService,
     executionLeaseEnabled: cfg.app.task.executionLeaseEnabled,
     experienceIndexService,
@@ -1109,6 +1133,29 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     userHomeDir: cfg.app.harness.userHomeDir,
   }));
 
+  const browserReplayInvalidators: {
+    invalidateSession?: (sessionId: number) => void;
+    invalidateSessionTimelines?: (sessionId: number) => void;
+  } = {};
+  const browserReplayLifecycleService = new BrowserReplayLifecycleService({
+    db,
+    repo: browserReplayArchiveRepository,
+    runtimeRoot,
+    objectStorage: browserReplayObjectStorage,
+    sessionRepository: sessionRepo,
+    getArchiveConfig: () => settingService.getBrowserReplayArchiveConfig(),
+    getTtlDays: () => settingService.getBrowserReplayTtlDays(),
+    resolveStorageConfig: resolveBrowserReplayStorageConfig,
+    hasCrossChannelBusy: (_userId, sessionId) => wsHandler.hasCrossChannelBusy(sessionId),
+    isActiveBackend: () => {
+      const active = readActiveBackendPort(runtimeRoot);
+      if (active != null) return active === cfg.server.port;
+      const lock = readDeployLock(runtimeRoot);
+      return lock == null || lock.oldPort !== cfg.server.port;
+    },
+    invalidateSession: (sessionId) => browserReplayInvalidators.invalidateSession?.(sessionId),
+    invalidateSessionTimelines: (sessionId) => browserReplayInvalidators.invalidateSessionTimelines?.(sessionId),
+  });
   await registerAllRoutes({
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
     authService, feishu, ecpAuth, userService, userRepo, permissionService,
@@ -1125,6 +1172,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     auditService,
     llmCallService,
     sessionService, sessionShareRepo, activityService, messageQueueService,
+    browserReplayArchiveRepository, browserReplayObjectStorage, resolveBrowserReplayStorageConfig,
+    browserReplayInvalidators, uploadTicketService,
     agentRepo, modelRepo, todoRepo, pathSandbox, subagentExecutionRepo,
     sessionCompactionEventService, sessionCompactionService, runTraceService, runTraceRecordService,
     approvalRegistry, askUserQuestionsRegistry, inFlightToolRegistry, treeSignalPublisher,

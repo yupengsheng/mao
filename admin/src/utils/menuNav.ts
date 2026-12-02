@@ -1,4 +1,4 @@
-// 管理后台侧边菜单的配置与纯逻辑：分组定义、可见性过滤、搜索过滤、命中高亮、扁平化。
+// 管理后台侧边菜单的配置与纯逻辑：分组定义、搜索过滤、命中高亮、扁平化。
 // SideMenu.vue 只负责渲染与交互；这里保持无 DOM 依赖，便于 vitest 单测。
 import type { Component } from 'vue'
 import {
@@ -23,7 +23,8 @@ import {
   Aim,
   Operation,
   Cellphone,
-  Cpu
+  Cpu,
+  VideoCamera
 } from '@element-plus/icons-vue'
 
 export interface MenuItemDef {
@@ -56,7 +57,7 @@ export const menuGroups: MenuGroupDef[] = [
     label: '能力',
     items: [
       { index: '/agents', label: 'Agent 管理', icon: Monitor, permission: 'agent:read' },
-      { index: '/experience', label: '团队经验库', icon: Collection, permission: 'agent:read' },
+      { index: '/experience', label: '经验库管理', icon: Collection, permission: 'agent:read' },
       { index: '/models', label: '模型管理', icon: Connection, permission: 'model:read' },
       { index: '/feishu-bots', label: '飞书机器人', icon: ChatLineRound, permission: 'feishu-bot:read' },
       { index: '/dingtalk-bots', label: '钉钉机器人', icon: ChatLineRound, permission: 'dingtalk-bot:read' },
@@ -70,6 +71,7 @@ export const menuGroups: MenuGroupDef[] = [
     label: '运行',
     items: [
       { index: '/sessions', label: '会话管理', icon: ChatDotRound, permission: 'session:read' },
+      { index: '/browser-replays', label: '浏览器回放', icon: VideoCamera, permission: 'session:read' },
       { index: '/scheduled-tasks', label: '定时任务', icon: Timer, permission: 'scheduled-task:read' },
       { index: '/budgets', label: '用量预算', icon: Wallet, permission: 'budget:read' },
       { index: '/llm-calls', label: '调用流水', icon: Tickets, permission: 'llm-call:read' },
@@ -77,7 +79,7 @@ export const menuGroups: MenuGroupDef[] = [
       { index: '/signal-watchers', label: '信号哨兵', icon: Aim, permission: 'signal:read' },
       { index: '/http-tools', label: '自定义工具', icon: Operation, permission: 'http_tool:read' },
       { index: '/feedback', label: '点踩反馈', icon: Flag, permission: 'feedback:read' },
-      { index: '/memory', label: '用户记忆', icon: Collection, permission: 'memory:read' }
+      { index: '/memory', label: '记忆管理', icon: Collection, permission: 'memory:read' }
     ]
   },
   {
@@ -104,18 +106,6 @@ export function menuGroupIdByPath(groups: MenuGroupDef[], path: string): string 
   return groups.find(group => group.items.some(item => item.index === path))?.id
 }
 
-/**
- * 按部署级隐藏配置过滤菜单：命中 index 的项移除，变空的组整组剔除。
- * 未知 index 静默忽略（菜单删改后旧配置不报错）；空数组原样返回。
- */
-export function applyMenuVisibility(groups: MenuGroupDef[], hidden: readonly string[]): MenuGroupDef[] {
-  if (hidden.length === 0) return groups
-  const hiddenSet = new Set(hidden)
-  return groups
-    .map(group => ({ ...group, items: group.items.filter(item => !hiddenSet.has(item.index)) }))
-    .filter(group => group.items.length > 0)
-}
-
 /** 按关键词过滤分组：label 或路由路径命中即保留，无命中项的分组整体剔除；空关键词原样返回 */
 export function filterMenuGroups(groups: MenuGroupDef[], query: string): MenuGroupDef[] {
   const keyword = query.trim().toLowerCase()
@@ -129,6 +119,18 @@ export function filterMenuGroups(groups: MenuGroupDef[], query: string): MenuGro
           item.index.toLowerCase().includes(keyword)
       )
     }))
+    .filter(group => group.items.length > 0)
+}
+
+/**
+ * 按部署级隐藏配置过滤菜单：命中 index 的项移除，变空的组整组剔除。
+ * 未知 index 静默忽略（菜单删改后旧配置不报错）；空数组原样返回。
+ */
+export function applyMenuVisibility(groups: MenuGroupDef[], hidden: readonly string[]): MenuGroupDef[] {
+  if (hidden.length === 0) return groups
+  const hiddenSet = new Set(hidden)
+  return groups
+    .map(group => ({ ...group, items: group.items.filter(item => !hiddenSet.has(item.index)) }))
     .filter(group => group.items.length > 0)
 }
 
@@ -157,7 +159,7 @@ export function highlightSegments(label: string, query: string): HighlightSegmen
   return segments
 }
 
-/** 展开的扁平菜单项（附分组 id），供键盘选择与空态判断 */
+/** 展开的扁平菜单项（附分组 id），供键盘 ↑↓ 选择与空态判断 */
 export function flattenMenuItems(groups: MenuGroupDef[]): Array<MenuItemDef & { groupId: string }> {
   return groups.flatMap(group => group.items.map(item => ({ ...item, groupId: group.id })))
 }

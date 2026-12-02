@@ -23,6 +23,7 @@ describe('container MCP environment', () => {
   it('passes the envelope site address to the MCP stdio process', () => {
     const env = containerMcpEnv({ MCP_SETTING: 'server-value' }, envelope('https://mao.example.com'));
     expect(env.MAO_BASE_URL).toBe('https://mao.example.com');
+    expect(env.MAO_SESSION_ID).toBe('11');
     expect(env.MCP_SETTING).toBe('server-value');
   });
 

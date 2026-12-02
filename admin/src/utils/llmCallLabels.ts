@@ -19,6 +19,7 @@ const SCENE_LABELS: Record<LlmCallScene, string> = {
   feishu_summarize: '飞书摘要',
   connectivity_test: '连通性测试',
   memory_extract: '记忆抽取',
+  session_progress: '执行进展播报',
   unknown: '未知',
 }
 

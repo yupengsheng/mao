@@ -290,7 +290,8 @@ const COMPARE_MODE_LABELS: Record<SignalCompareMode, string> = {
 
 const TRIGGER_MODE_LABELS: Record<SignalTriggerMode, string> = {
   NEW_SESSION: '每次新建会话',
-  REUSE_SESSION: '复用会话'
+  REUSE_SESSION: '复用会话',
+  SPECIFIED_SESSION: '指定会话'
 }
 
 const STATUS_TAGS: Record<SignalWatcherStatus, 'success' | 'warning' | 'danger'> = {

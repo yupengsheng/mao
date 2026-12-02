@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import type mysql from 'mysql2/promise';
 import { Db } from '../db/db.js';
+import { fakeDbPool } from '../testing/fake-db-pool.js';
+import { sqlCall, sqlOf } from '../testing/db-call.js';
 import { SessionActivityRepository, SessionTodoRepository, SubagentExecutionRepository } from './activity.repository.js';
 
 function setup(affectedRows = 7) {
   const execute = vi.fn(async () => [{ affectedRows }, []]);
-  const db = new Db({ execute } as unknown as mysql.Pool);
+  const db = new Db(fakeDbPool({ execute }));
   return { repo: new SessionActivityRepository(db), execute };
 }
 
@@ -14,47 +15,46 @@ describe('SessionActivityRepository.deleteBatch', () => {
     const { repo, execute } = setup(7);
 
     await expect(repo.deleteBatch('2026-05-09 12:00:00', 1000)).resolves.toBe(7);
-    expect(execute).toHaveBeenCalledWith(
-      'DELETE FROM session_activity WHERE created_at < ? ORDER BY created_at, id LIMIT 1000',
-      ['2026-05-09 12:00:00'],
-    );
+    const call = execute.mock.calls[0];
+    expect(sqlOf(call)).toBe('DELETE FROM session_activity WHERE created_at < ? ORDER BY created_at, id LIMIT 1000');
+    expect(sqlCall(call).values).toEqual(['2026-05-09 12:00:00']);
   });
 
   it('批量上限钳制在 1~5000', async () => {
     const { repo, execute } = setup();
 
     await repo.deleteBatch('2026-05-09 12:00:00', 999999);
-    expect(execute).toHaveBeenLastCalledWith(
+    expect(sqlOf(execute.mock.calls.at(-1))).toBe(
       'DELETE FROM session_activity WHERE created_at < ? ORDER BY created_at, id LIMIT 5000',
-      ['2026-05-09 12:00:00'],
     );
+    expect(sqlCall(execute.mock.calls.at(-1)).values).toEqual(['2026-05-09 12:00:00']);
 
     await repo.deleteBatch('2026-05-09 12:00:00', 0);
-    expect(execute).toHaveBeenLastCalledWith(
+    expect(sqlOf(execute.mock.calls.at(-1))).toBe(
       'DELETE FROM session_activity WHERE created_at < ? ORDER BY created_at, id LIMIT 1',
-      ['2026-05-09 12:00:00'],
     );
+    expect(sqlCall(execute.mock.calls.at(-1)).values).toEqual(['2026-05-09 12:00:00']);
   });
 });
 
 describe('SessionTodoRepository.logicalDeleteBySession', () => {
   it('按会话逻辑删除整段待办', async () => {
     const execute = vi.fn(async () => [{ affectedRows: 3 }, []]);
-    const repo = new SessionTodoRepository(new Db({ execute } as unknown as mysql.Pool));
+    const db = new Db(fakeDbPool({ execute }));
+    const repo = new SessionTodoRepository(db);
 
     await repo.logicalDeleteBySession(42);
 
-    expect(execute).toHaveBeenCalledWith(
-      'UPDATE session_todo SET deleted = 1 WHERE session_id = ? AND deleted = 0',
-      [42],
-    );
+    const call = execute.mock.calls[0];
+    expect(sqlOf(call)).toBe('UPDATE session_todo SET deleted = 1 WHERE session_id = ? AND deleted = 0');
+    expect(sqlCall(call).values).toEqual([42]);
   });
 });
 
 describe('SubagentExecutionRepository.deleteBatch', () => {
   function setupSubagent(affectedRows = 9) {
     const execute = vi.fn(async () => [{ affectedRows }, []]);
-    const db = new Db({ execute } as unknown as mysql.Pool);
+    const db = new Db(fakeDbPool({ execute }));
     return { repo: new SubagentExecutionRepository(db), execute };
   }
 
@@ -63,7 +63,9 @@ describe('SubagentExecutionRepository.deleteBatch', () => {
 
     await expect(repo.deleteBatch('2026-05-09 12:00:00', 1000)).resolves.toBe(9);
 
-    const [sql, params] = execute.mock.calls[0];
+    const call = execute.mock.calls[0];
+    const sql = sqlOf(call);
+    const params = sqlCall(call).values;
     expect(params).toEqual(['2026-05-09 12:00:00']);
     expect(sql).toContain("e.status IN ('COMPLETED', 'FAILED', 'CANCELLED')");
     expect(sql).toContain("e.delivery_status IN ('DELIVERED', 'SUPPRESSED', 'LEGACY')");
@@ -86,10 +88,10 @@ describe('SubagentExecutionRepository.deleteBatch', () => {
     await repo.deleteBatch('2026-05-09 12:00:00', 99999);
     await repo.deleteBatch('2026-05-09 12:00:00', 12.9);
 
-    expect(execute.mock.calls[0][0]).toContain('LIMIT 1');
-    expect(execute.mock.calls[1][0]).toContain('LIMIT 1');
-    expect(execute.mock.calls[2][0]).toContain('LIMIT 1');
-    expect(execute.mock.calls[3][0]).toContain('LIMIT 5000');
-    expect(execute.mock.calls[4][0]).toContain('LIMIT 12');
+    expect(sqlOf(execute.mock.calls[0])).toContain('LIMIT 1');
+    expect(sqlOf(execute.mock.calls[1])).toContain('LIMIT 1');
+    expect(sqlOf(execute.mock.calls[2])).toContain('LIMIT 1');
+    expect(sqlOf(execute.mock.calls[3])).toContain('LIMIT 5000');
+    expect(sqlOf(execute.mock.calls[4])).toContain('LIMIT 12');
   });
 });

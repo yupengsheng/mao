@@ -210,10 +210,17 @@ describe('LlmCallRepository 列表筛选（成败 + 取消第三态）', () => {
     [sql] = queryOne.mock.calls[1] as [string, unknown[]];
     expect(sql).toContain("error_message IS NULL OR error_message NOT LIKE '%Cancelled by user%'");
   });
+  it('requestBytes 原样写入；缺省落 NULL', async () => {
+    const insert = vi.fn(async () => 1);
+    const repo = new LlmCallRepository({ insert } as never);
+    await repo.insert({ requestBytes: 4096 });
+    await repo.insert({});
+    expect(insert).toHaveBeenNthCalledWith(1, 'llm_call', expect.objectContaining({ requestBytes: 4096 }));
+    expect(insert).toHaveBeenNthCalledWith(2, 'llm_call', expect.objectContaining({ requestBytes: null }));
+  });
 });
 
 // 记录详情下钻（技术方案 2026-10-22-run-trace-deep-dive §5.3）：主键查询，
-// 会话归属由调用方校验（row.sessionId 与路径 sessionId 不一致即视为不存在）。
 describe('LlmCallRepository.selectById', () => {
   function build(one: Record<string, unknown> | null = null) {
     const query = vi.fn(async () => []);

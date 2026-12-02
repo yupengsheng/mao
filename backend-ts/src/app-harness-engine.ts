@@ -69,11 +69,13 @@ import type { McpSyncService } from './harness/mcp/local/mcp-sync-service.js';
 import type { RoutingMcpClientManager } from './harness/container/routing-mcp-client-manager.js';
 import type { Db } from './db/db.js';
 import type { WatcherService } from './signal/watcher.service.js';
+import type { ActivityService } from './session/activity.service.js';
 
 import { createDefaultToolRegistry } from './harness/tool/tool-registry.js';
 import { ToolDispatcher } from './harness/tool/tool-dispatcher.js';
 import { createMcpReadOnlyLookup } from './harness/mcp/workingset/mcp-read-only-lookup.js';
 import { CompactionSignalBus } from './harness/core/compaction-signal-bus.js';
+import { ProgressNoteService } from './harness/core/progress-note.service.js';
 import { AgentLoop } from './harness/core/agent-loop.js';
 import { HarnessService } from './harness/core/harness-service.js';
 import type { ExperienceIndexService } from './harness/experience/experience-index.service.js';
@@ -103,6 +105,7 @@ export interface HarnessEngineDeps {
   ecpInjector: any;
   larkUatInjector: any;
   settingService: SystemSettingService;
+  activityService: ActivityService;
   runtimeResolver: RuntimeDataResolver;
   modelService: ModelService;
   wechatBridges: any;
@@ -316,12 +319,14 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     }),
   );
   const compactionSignalBus = new CompactionSignalBus();
+  const progressNoteService = new ProgressNoteService(d.llmAdapter, d.activityService);
   const agentLoop = new AgentLoop(
     d.llmAdapter, d.promptEngine, d.contextManager, toolDispatcher, d.backgroundTasks,
     d.shellManager, d.activityHeartbeat, d.sessionSvc, d.orchestrator, d.activeContext, d.routingMcpClient,
     () => d.backgroundSubagentManager,
     compactionSignalBus,
     d.inFlightToolRegistry,
+    progressNoteService,
   );
   d.holder.loop = agentLoop;
   d.holder.compactionSignalBus = compactionSignalBus;
@@ -341,6 +346,7 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     d.executionLeaseService ?? null,
     d.executionLeaseEnabled === true,
     cfg.app.harness.runtimeIdentityMode,
+    d.settingService,
   );
   d.holder.harness = harness;
 

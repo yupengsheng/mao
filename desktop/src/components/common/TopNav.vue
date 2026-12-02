@@ -712,6 +712,7 @@ async function handleCommand(command: string) {
   animation: pulse-update 2s ease-in-out infinite;
 }
 
+
 .update-dot {
   position: absolute;
   top: 4px;

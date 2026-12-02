@@ -23,6 +23,8 @@
 | 当前用户自己的调用 | `llm-call me` |
 | 管理员查全站 | `llm-call list` |
 
+`session_progress` 是执行进展播报的旁路调用场景；它不写入会话消息，但会计入 LLM 调用流水，便于查看播报次数、模型与耗时。
+
 ## 命令：llm-call me
 
 `GET /llm-calls/me`
@@ -31,7 +33,7 @@
 |------|------|------|------|------|
 | `--page` | 否 | 整数 | 1 | 页码 |
 | `--size` | 否 | 整数 | 20 | 每页条数（最大 100） |
-| `--scene` | 否 | 字符串 | | 场景：`agent` / `compaction` / `session_title` / `git_commit_message` / `danger_assess` / `voice_synthesis` / `feishu_summarize` / `connectivity_test` |
+| `--scene` | 否 | 字符串 | | 场景：`agent` / `compaction` / `session_title` / `git_commit_message` / `danger_assess` / `voice_synthesis` / `feishu_summarize` / `connectivity_test` / `session_progress` |
 | `--success` | 否 | 布尔 | | 仅成功或失败（`false` 为纯失败，不含取消） |
 | `--cancelled` | 否 | 布尔 | | 取消筛选：`true` 只查用户取消，`false` 排除取消 |
 | `--session-id` | 否 | 整数 | | 会话 ID |
@@ -68,7 +70,10 @@
 | `records[]` | 调用记录 |
 | `total` / `page` / `size` | 分页 |
 
-单条记录主要字段：`createdAt`、`userId`、`sessionId`、`agentId`、`modelName`、`provider`、`scene`、`stream`、`promptTokens`、`completionTokens`、`cachedTokens`、`totalTokens`、`firstTokenMs`、`durationMs`、`success`、`errorMessage`、`cancelled`，以及 `costMicros`（单次调用成本快照，**微单位** = 成本单位×1e6；模型未配价格或只配一个方向时为 `null`，`0` 表示该模型被配成免费）。价格在调用写入时快照，之后改价不影响历史行；管理后台「调用流水」页与 CSV 导出里的「成本」列为成本单位（`costMicros/1e6`）。流被上游截断或用户取消时，若用量已经返回，失败行仍按这些 token 计价。非流式调用（飞书摘要、连通性测试等）同样从上游响应读取真实 token 并按快照价格计价，上游未返回用量时才记空、成本记 0。飞书群聊溢出摘要（`feishu_summarize`）记在会话所用模型上，归属本次触发整理的发言者；无法确定时回退会话归属人。
+单条记录主要字段：`createdAt`、`userId`、`sessionId`、`agentId`、`modelName`、`provider`、`scene`、`stream`、`promptTokens`、`completionTokens`、`cachedTokens`、`totalTokens`、`requestBytes`、`firstTokenMs`、`durationMs`、`success`、`errorMessage`、`cancelled`，以及 `costMicros`（单次调用成本快照，**微单位** = 成本单位×1e6；模型未配价格或只配一个方向时为 `null`，`0` 表示该模型被配成免费）。价格在调用写入时快照，之后改价不影响历史行；管理后台「调用流水」页与 CSV 导出里的「成本」列为成本单位（`costMicros/1e6`）。流被上游截断或用户取消时，若用量已经返回，失败行仍按这些 token 计价。非流式调用（飞书摘要、连通性测试等）同样从上游响应读取真实 token 并按快照价格计价，上游未返回用量时才记空、成本记 0。飞书群聊溢出摘要（`feishu_summarize`）记在会话所用模型上，归属本次触发整理的发言者；无法确定时回退会话归属人。
+
+`requestBytes`：该次 chat/stream 的请求体估算字节数，与会话压缩的体积判断同一口径（不含 HTTP 头）。`null` 表示未记录：升级前的历史行，以及图片生成（不经 chat 适配器）。管理后台调用流水、CSV（列名「请求体(字节)」，空单元格表示未记录）、桌面「我的用量」明细和运行轨迹「计时与元信息」都会展示；界面把字节数格式化成 B/KB/MB，未记录显示为空或破折号。
+
 
 `cancelled`（0/1，读时按 `errorMessage` 是否含 `Cancelled by user` 派生，历史行同样生效）：1 = 用户点「停止」取消，此时 `success` 仍为 0，但展示与统计都按「取消」而非「失败」计。
 

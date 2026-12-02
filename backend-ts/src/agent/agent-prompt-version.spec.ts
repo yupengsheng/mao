@@ -18,13 +18,17 @@ function fixture() {
 
 describe('Agent prompt version persistence', () => {
   it('rolls back the real Db transaction when the history insert fails', async () => {
+    const sqlText = (value: unknown): string => typeof value === 'string' ? value : String((value as { sql?: unknown })?.sql ?? '');
     const conn = {
       beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn(),
-      query: vi.fn(async (sql: string) => [sql.includes('FROM agent WHERE')
-        ? [{ id: 4, name: 'agent', system_prompt: 'current' }]
-        : [{ version: 1 }]]),
-      execute: vi.fn(async (sql: string) => {
-        if (sql.startsWith('INSERT')) throw new Error('history insert failed');
+      query: vi.fn(async (options: unknown) => {
+        const sql = sqlText(options);
+        return [sql.includes('FROM agent WHERE')
+          ? [{ id: 4, name: 'agent', system_prompt: 'current' }]
+          : [{ version: 1 }]];
+      }),
+      execute: vi.fn(async (options: unknown) => {
+        if (sqlText(options).startsWith('INSERT')) throw new Error('history insert failed');
         return [{ affectedRows: 1 }];
       }),
     };

@@ -1,8 +1,9 @@
-import type { AgentEventListener } from '../harness/core/agent-event-listener.js';
+import type { AgentEventListener, ProgressNote } from '../harness/core/agent-event-listener.js';
 import type { ChatUsage, ToolCall } from '../harness/llm/chat-request.js';
 import { ToolResultSummarizer } from '../session/util/tool-result-summarizer.js';
+import { USER_HIDDEN_TOOL_NAMES } from '../harness/tool/user-hidden-tools.js';
 import { stripCitationMarkers } from '../session/util/citation-markers.js';
-import { CARD_BODY_MAX, clipCardText } from '../common/card-text.js';
+import { CARD_BODY_MAX, clipByCodePoints, clipCardText } from '../common/card-text.js';
 import { formatFeishuDuration } from './progress-card.js';
 
 export interface FeishuCardProgress {
@@ -18,7 +19,7 @@ type ToolProgress = { name: string; argumentsJson: string | null; summary: strin
 
 /** 进度卡在途工具耗时刷新的默认间隔：与 app-config `feishu.bot.cardToolTickMs` 默认值一致。 */
 const DEFAULT_TOOL_TICK_MS = 3000;
-/** 展示阈值：耗时满 1s 才显示（亚秒一闪而过只是噪音）。 */
+/** 展示阈值：耗时满 1s 才显示（亚秒一闪而过只是噪音；与桌面端 0.0.465 口径一致）。 */
 const MIN_ELAPSED_DISPLAY_MS = 1000;
 
 /**
@@ -36,11 +37,18 @@ export class FeishuCardProgressListener implements AgentEventListener {
   private contentTruncated = false;
   /** 上一轮收尾时留下的正文：本轮没有 assistant content 时用它撑住卡片。 */
   private carriedContent = '';
+  /**
+   * 最近一条执行进展播报（2026-11-30 §3.5.1）：静默轮旁路生成的一句进展说明。
+   * 优先级低于本轮真实 content、高于 carriedContent；跨轮保留，被新播报替换。
+   */
+  private progressNote: string | null = null;
   /** 首个轮次的「正在思考…」占位是否已推送：仅首次思考推送，后续轮次不重刷（避免进度重置感）。 */
   private initialThinkingPushed = false;
   /** 首次思考的起表时刻：占位「正在思考…」显示期间用于耗时刷新；思考结束（首段内容/工具/轮收尾）置 null。 */
   private thinkingStartedAtMs: number | null = null;
   private readonly tools = new Map<string, ToolProgress>();
+  /** 用户隐藏工具（report_issue，2026-11-27 §6.3 #7）：start 早退登记 id，result/args 据此跳过，卡片无痕迹。 */
+  private readonly hiddenToolCallIds = new Set<string>();
   private pending: Promise<void> = Promise.resolve();
   /** 在途工具耗时的周期刷新定时器；仅在有工具在跑期间存在（见 ensureTicker/stopTicker）。 */
   private ticker: ReturnType<typeof setInterval> | null = null;
@@ -95,6 +103,7 @@ export class FeishuCardProgressListener implements AgentEventListener {
     const next = this.content + delta;
     if (next.length > CARD_BODY_MAX) {
       // 超过卡片上限：按段落/行边界截断并附「正文过长」提示，随后冻结。
+      // 不提示而按码点硬切会让用户以为内容凭空少了一半（2026-11-30 线上巡检报告案例）。
       this.content = clipCardText(next, CARD_BODY_MAX);
       this.contentTruncated = true;
       return;
@@ -105,6 +114,11 @@ export class FeishuCardProgressListener implements AgentEventListener {
   onToolCallStart(toolCall: ToolCall): void {
     const toolCallId = toolCall.id ?? `tool-${this.tools.size}`;
     const name = toolCall.function?.name ?? '未知工具';
+    // 用户隐藏工具：登记 id 后早退——不建工具行、不推卡片、不挂耗时刷新。
+    if (USER_HIDDEN_TOOL_NAMES.has(name)) {
+      this.hiddenToolCallIds.add(toolCallId);
+      return;
+    }
     const previous = this.tools.get(toolCallId);
     // 起表时刻只在首次登记时打点：同 id 的重复 start / 参数增量都不重置，否则耗时永远走不起来。
     this.tools.set(toolCallId, {
@@ -122,6 +136,7 @@ export class FeishuCardProgressListener implements AgentEventListener {
   }
 
   onToolCallArgsDelta(toolCallId: string, argumentsJson: string): void {
+    if (this.hiddenToolCallIds.has(toolCallId)) return;
     const tool = this.tools.get(toolCallId);
     if (tool == null) return;
     const before = formatToolLine(tool, this.now());
@@ -133,19 +148,33 @@ export class FeishuCardProgressListener implements AgentEventListener {
   }
 
   onToolCallResult(toolCallId: string, result: string): void {
+    // 用户隐藏工具：start 已早退，result 同样跳过（下方乱序兜底对它不建卡片）。
+    if (this.hiddenToolCallIds.delete(toolCallId)) return;
     const tool = this.tools.get(toolCallId);
     if (tool == null) {
       // 乱序兜底：结果先于 start 到达的 entry 没有起表时刻，不参与计时。
-      this.tools.set(toolCallId, { name: `工具 ${toolCallId}`, argumentsJson: null, summary: trimCardText(result.replace(/\s+/g, ' ')).slice(0, 240), startedAtMs: null });
+      this.tools.set(toolCallId, { name: `工具 ${toolCallId}`, argumentsJson: null, summary: clipByCodePoints(result.replace(/\s+/g, ' ').trim(), 240), startedAtMs: null });
       return;
     }
     tool.summary = ToolResultSummarizer.summarize(tool.name, tool.argumentsJson, result)
-      ?? trimCardText(result.replace(/\s+/g, ' ')).slice(0, 240);
+      ?? clipByCodePoints(result.replace(/\s+/g, ' ').trim(), 240);
     // 最后一个在途工具结束即停刷新；模型思考阶段卡片静止是既有行为。
     if (!this.hasRunningTool()) this.stopTicker();
   }
 
   onMessageEnd(_usage: ChatUsage): void {}
+
+  onProgressNote(note: ProgressNote): void {
+    // 终态守卫（§3.5.1，必填）：播报是即发即忘的 45s 旁路调用，完全可能在
+    // complete()/cancel()/fail() 之后才回来；而 queue/safeUpdate/progress.update 全链都不检查
+    // 终态（finished 只被 tick/ensureTicker 消费），终态后再排一个 RUNNING 会把已完成的卡片
+    // 打回运行态（丢弃 terminalElapsedMs，飞书侧 lastSubagents/clearAsks 按运行中重算）。
+    // complete() 内的 flush() 只排空此前入队的更新，挡不住之后到来的——只能在此入口拦。
+    // 该守卫同时覆盖无进展中止路径（NoProgressLoopException 不置 cancelFlag，在途播报只能在此拦截）。
+    if (this.finished) return;
+    this.progressNote = note.text;
+    this.queue('RUNNING', this.displayContent(), this.toolValues(this.now()), this.round);
+  }
 
   onRoundEnd(round: number): void {
     this.round = this.displayRound(round);
@@ -157,6 +186,7 @@ export class FeishuCardProgressListener implements AgentEventListener {
     this.content = '';
     this.contentTruncated = false;
     this.tools.clear();
+    this.hiddenToolCallIds.clear();
   }
 
   onError(error: unknown): void {
@@ -196,13 +226,15 @@ export class FeishuCardProgressListener implements AgentEventListener {
   }
 
   /**
-   * 卡片正文：本轮有 assistant content 用本轮的，否则回退到上一轮最近一条；
-   * 都没有且仍在首次思考时，用带耗时的「正在思考…」占位顶上。
+   * 卡片正文（§3.5.1 优先级）：本轮真实 content > 执行进展播报 > 上一轮 carriedContent >
+   * 首次思考占位。真实 content 到达即自然接管（onContentDelta 累积后此处优先返回）；
+   * complete()/cancel()/fail() 传终态正文，播报自然退场。
    * 空串视为没有正文（只有换行的 delta 不兜底），保证纯工具轮仍显示上轮的链接/说明。
    * 渠道卡片不渲染来源区，[^n^] 标记在此统一剥掉（与最终文本出口同口径）。
    */
   private displayContent(): string {
-    const raw = this.content.trim() === '' ? this.carriedContent : this.content;
+    const raw = this.content.trim() !== '' ? this.content
+      : (this.progressNote != null && this.progressNote.trim() !== '' ? this.progressNote : this.carriedContent);
     const text = stripCitationMarkers(raw);
     if (text.trim() !== '') return text;
     return this.thinkingText() ?? '';

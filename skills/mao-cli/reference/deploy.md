@@ -108,6 +108,7 @@ FLYWAY_ENABLED=true
 MYSQL_URL='jdbc:mysql://<DB_HOST>:3306/mao?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&allowMultiQueries=true'
 MYSQL_USERNAME=<DB_USER>
 MYSQL_PASSWORD=<DB_PASSWORD>
+# MYSQL_QUERY_TIMEOUT_MS=30000  # 单条 SQL / 事务控制超时；0=不限制
 JWT_SECRET=${JWT_SECRET}
 APP_GIT_CREDENTIAL_SECRET=${APP_GIT_CREDENTIAL_SECRET}
 APP_NOTIFICATION_WEBHOOK_SECRET=${APP_NOTIFICATION_WEBHOOK_SECRET}
@@ -125,6 +126,8 @@ SKILL_VIEWS_DIR=/opt/mao-data/skill-views
 EOF
 chmod 600 /opt/mao/backend-ts/.env
 ```
+
+- **数据库连接池与超时**：后端启动时执行 Flyway 后创建 MySQL 连接池；`MYSQL_QUERY_TIMEOUT_MS` 控制单条 SQL / 事务控制的空闲超时（默认 30000ms，`0` 表示不限制），连接获取等待默认复用 `connection-timeout` 的 10000ms。超时、断连或状态未知的连接会销毁而不归还连接池；池启用空闲回收与 TCP 保活。
 
 首次启动创建 `admin/admin123`，**立即改密**。LLM Key 在管理后台「模型管理」配置。登录后顶栏「就绪横幅」会逐项提醒改密 / 配模型 / 建 Agent，全绿即就绪。
 
@@ -449,6 +452,8 @@ ss -tlnp | grep 9080
 
 ## 全文检索索引（V146）
 
+> 当前会话搜索已改为「默认最近 7 天、可改选任意历史区间且单次最多 7 个自然日 + 最多 100 个候选会话 + 有界 LIKE」，不再执行 FULLTEXT，也不再因全文失败降级重扫。V146 索引作为历史迁移保留，不在运行时删除；`SEARCH_FULLTEXT_ENABLED` 已不影响会话搜索。
+
 首次包含 V146 的后端发版会在启动迁移里给 `message.content` 建 ngram 全文索引。MySQL 建这个索引时会挡住整表写入（读不受影响），而且新进程要等索引建完才开始监听端口。
 
 发版前在生产库执行：
@@ -461,7 +466,7 @@ FROM message WHERE deleted = 0;
 
 `ngram_token_size` 必须是 2。耗时大约按 30MB 正文一分钟估算，数据目录空闲空间不小于 `message` 表的 `data_length`。把 `MAO_BLUE_GREEN_HEALTH_RETRIES` 设成大于预估秒数（间隔 1 秒），再跑 `bash scripts/restart-backend.sh`。健康检查默认只等 60 秒，超时会杀掉正在建索引的新进程，索引会回滚，重跑会再来一次，不会跳过。
 
-只有日志出现 `Flyway migrated V146__message_content_fulltext.sql` 才算迁移完成。切流后抽查一次两字以上的中文搜索，以及一次点开助手回复后的定位。若全文查询异常，设 `SEARCH_FULLTEXT_ENABLED=false` 后重启，查询退回模糊匹配，不要删索引。
+只有日志出现 `Flyway migrated V146__message_content_fulltext.sql` 才算迁移完成。切流后按当前口径抽查：确认默认最近 7 天可搜索用户消息，改选任意历史 1～7 个自然日后可搜索并点开命中定位，确认 8 天范围被拒绝；无需再通过 `SEARCH_FULLTEXT_ENABLED` 切换搜索路径，也不要删除现有索引。
 
 ## 容器隔离运行时（V0.0.295）
 

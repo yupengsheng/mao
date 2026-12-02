@@ -12,8 +12,8 @@ import {
 } from '../common/container-auto-upgrade.js';
 import { decryptAesGcm, encryptAesGcmNonNull } from '../crypto/aes-gcm.js';
 import type {
-  AgentLookup, AgentRuntimeSettings, BundleRegistrySettings, DingtalkOauthSettings, EmailSmtpSettings, FeishuOAuthSettings, HarnessTuningSettings, LdapSettings, ModelLookup,
-  NotificationTuningSettings, OssSettings, SettingsRuntimeConfig, SystemSetting, SystemSettingRepository,
+  AgentLookup, AgentRuntimeSettings, BrowserReplayArchiveConfig, BrowserReplayArchiveProvider, BundleRegistrySettings, CosSettings, DingtalkOauthSettings, EmailSmtpSettings, FeishuOAuthSettings, HarnessTuningSettings, LdapSettings, ModelLookup,
+  NotificationTuningSettings, ObsSettings, OssSettings, SettingsRuntimeConfig, SystemSetting, SystemSettingRepository,
   TavilySettings, TerminalSettings, TinyFishSettings, UploadSettings, WebSearchConfig, WebSearchProvider,
 } from './types.js';
 
@@ -24,9 +24,19 @@ export const WEIXIN_AGENT_ID_KEY = 'weixin.agentId';
 export const EMBED_AGENT_ID_KEY = 'embed.agentId';
 /** 三级环境变量注入总开关（V158，默认开启；关闭后三层变量全部不注入）。 */
 export const SHELL_ENV_VARS_ENABLED_KEY = 'shell.envVars.enabled';
+/** Agent 问题上报（report_issue）全局开关键（2026-11-27）：缺省/非 false 一律开启。 */
+export const AGENT_REPORT_ENABLED_KEY = 'agentReport.enabled';
+/** 执行进展播报（静默轮旁路摘要）总开关（2026-11-30）：缺省/非 false 一律开启。 */
+export const PROGRESS_NOTE_ENABLED_KEY = 'harness.progressNote.enabled';
+/** 连续静默轮阈值（2026-11-30，默认 15；读取侧 clamp [3,100]）。 */
+export const PROGRESS_NOTE_SILENT_ROUNDS_KEY = 'harness.progressNote.silentRounds';
+/** 两次播报的最小间隔轮数（2026-11-30，默认 5；读取侧 clamp [1,50]）。 */
+export const PROGRESS_NOTE_COOLDOWN_ROUNDS_KEY = 'harness.progressNote.cooldownRounds';
+/** 单次执行播报条数上限（2026-11-30，默认 20；读取侧 clamp [1,100]）。 */
+export const PROGRESS_NOTE_MAX_PER_EXECUTION_KEY = 'harness.progressNote.maxPerExecution';
 /** MCP 工具加载模式全局默认（V159）：working_set=工作集（默认） | full=全量注入。 */
 export const MCP_LOAD_MODE_KEY = 'mcp.loadMode';
-/** Git 凭据域策略：lenient=未配置允许域的 Agent 不限制（默认）；strict=不注入任何 Git 凭据。 */
+/** Git 凭据域策略（V187）：lenient=未配置允许域的 Agent 不限制（默认）；strict=不注入任何 Git 凭据。 */
 export const GIT_SCOPE_POLICY_KEY = 'gitToken.scopePolicy';
 /** 自定义 HTTP 工具内网放行清单（V163，CIDR JSON 数组）：环回与云元数据永拒，默认空数组=一律按私网拒绝。 */
 export const HTTP_TOOL_PRIVATE_ALLOWLIST_KEY = 'tools.http.privateAllowlist';
@@ -37,30 +47,45 @@ export const APPROVAL_MODEL_ID_KEY = 'approval.modelId';
 export const MEMORY_EXTRACTION_MODEL_ID_KEY = 'memory.extractionModelId';
 /** 哨兵轮询记录保留天数（V148，默认 90）。 */
 export const SIGNAL_CHECK_RETENTION_DAYS_KEY = 'signal.checkRetentionDays';
-/** LLM 调用流水保留天数（V182，默认 180，最低 90 以覆盖管理后台 90 天分析窗口）。 */
-export const USAGE_LLM_CALL_RETENTION_DAYS_KEY = 'usage.llmCallRetentionDays';
-export const USAGE_LLM_CALL_MIN_RETENTION_DAYS = 90;
-/** 会话活动（运行轨迹工具明细）保留天数（V183，默认 180，最低 90 以覆盖管理后台 90 天分析窗口）。 */
-export const USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY = 'usage.sessionActivityRetentionDays';
-export const USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS = 90;
+/** 浏览器直播录制开关（V202，默认关）：开=sidecar 采集侧把每场直播帧序列落盘为回放。 */
+export const BROWSER_LIVE_RECORD_ENABLED_KEY = 'browserLive.recordEnabled';
+/** 浏览器直播回放本地保留天数（V202，默认 7；0=不按天清理本地，也不自动归档）。 */
+export const BROWSER_REPLAY_TTL_DAYS_KEY = 'harness.cleanup.browserReplayTtlDays';
+/** 浏览器回放归档开关（默认关；TTL 到期先归档成功再删本地）。 */
+export const BROWSER_REPLAY_ARCHIVE_ENABLED_KEY = 'browserReplay.archive.enabled';
+/** 浏览器回放归档 provider：oss / cos / obs。 */
+export const BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY = 'browserReplay.archive.provider';
+/** 浏览器回放归档 bucket 覆盖；空=复用 provider bucket。 */
+export const BROWSER_REPLAY_ARCHIVE_BUCKET_KEY = 'browserReplay.archive.bucket';
+/** 浏览器回放归档额外保留天数（默认 90，范围 1-365）。 */
+export const BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY = 'browserReplay.archive.extraRetentionDays';
+export const BROWSER_REPLAY_ARCHIVE_KEYS: readonly string[] = [
+  BROWSER_REPLAY_ARCHIVE_ENABLED_KEY,
+  BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY,
+  BROWSER_REPLAY_ARCHIVE_BUCKET_KEY,
+  BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY,
+];
+
+/** shell 输出与网页全文缓存保留天数（V202 后台化存量 env 口径，默认 7；0=不清理）。 */
+export const SHELL_OUTPUT_MAX_AGE_DAYS_KEY = 'harness.cleanup.shellOutputMaxAgeDays';
 export const COMPACTION_MODEL_ID_KEY = 'compaction.modelId';
 export const JEV_ENDPOINT_KEY = 'approval.jev.endpoint';
 export const JEV_MODEL_KEY = 'approval.jev.model';
 export const JEV_API_KEY_KEY = 'approval.jev.apiKey';
 
+  /** 桌面端账号密码登录（含 LDAP）。缺省视为开启。管理后台登录不看这个开关。 */
+export const PASSWORD_LOGIN_ENABLED_KEY = 'auth.password.enabled';
 export const LDAP_ENABLED_KEY = 'auth.ldap.enabled';
 export const LDAP_URL_KEY = 'auth.ldap.url';
 export const LDAP_BASE_DN_KEY = 'auth.ldap.baseDn';
 export const LDAP_USER_DN_KEY = 'auth.ldap.userDn';
 export const LDAP_PASSWORD_KEY = 'auth.ldap.password';
 export const LDAP_USER_SEARCH_BASE_KEY = 'auth.ldap.userSearchBase';
-/** 账号密码登录总开关（V205，默认开启）。关闭后仅影响桌面 / Web / 安卓与 POST /auth/login（含 LDAP）。 */
-export const PASSWORD_LOGIN_ENABLED_KEY = 'auth.password.enabled';
 export const FEISHU_ENABLED_KEY = 'auth.feishu.enabled';
 export const FEISHU_APP_ID_KEY = 'auth.feishu.appId';
 export const FEISHU_APP_SECRET_KEY = 'auth.feishu.appSecret';
 export const FEISHU_REDIRECT_URI_KEY = 'auth.feishu.redirectUri';
-/** 钉钉 OAuth 登录（V214）：绑定用登录应用，须与机器人同一企业。 */
+/** 钉钉 OAuth 登录（V191）：绑定用登录应用，须与机器人同一企业。 */
 export const DINGTALK_OAUTH_CLIENT_ID_KEY = 'dingtalk.oauth.clientId';
 export const DINGTALK_OAUTH_CLIENT_SECRET_KEY = 'dingtalk.oauth.clientSecret';
 export const DINGTALK_OAUTH_REDIRECT_URI_KEY = 'dingtalk.oauth.redirectUri';
@@ -69,8 +94,6 @@ export const UPLOAD_BASE_URL_KEY = 'upload.baseUrl';
 /** 站点根 URL（V170）：IM 卡片「会话详情」等网页深链的 origin 来源。留空回落 upload.baseUrl。 */
 export const SITE_BASE_URL_KEY = 'site.baseUrl';
 export const FILE_MAX_SIZE_MB_KEY = 'file.maxSizeMb';
-export const BUNDLE_REGISTRY_ENABLED_KEY = 'bundle.registry.enabled';
-export const BUNDLE_REGISTRY_ACCESS_TOKEN_KEY = 'bundle.registry.accessToken';
 export const TAVILY_API_KEY_KEY = 'tools.tavilyApiKey';
 export const TINYFISH_API_KEY_KEY = 'tools.tinyfishApiKey';
 export const WEB_SEARCH_PROVIDER_KEY = 'tools.webSearchProvider';
@@ -86,6 +109,41 @@ export const OSS_STS_ROLE_ARN_KEY = 'oss.sts.roleArn';
 export const OSS_STS_ROLE_SESSION_NAME_KEY = 'oss.sts.roleSessionName';
 export const OSS_STS_EXPIRE_KEY = 'oss.sts.expire';
 export const OSS_STS_MAX_SIZE_MB_KEY = 'oss.sts.maxSizeMb';
+export const BUNDLE_REGISTRY_ENABLED_KEY = 'bundle.registry.enabled';
+export const BUNDLE_REGISTRY_ACCESS_TOKEN_KEY = 'bundle.registry.accessToken';
+/** 腾讯云 COS（V201 多云对象存储）：bucket 含 APPID 后缀。 */
+export const COS_REGION_KEY = 'cos.region';
+export const COS_SECRET_ID_KEY = 'cos.secretId';
+export const COS_SECRET_KEY_KEY = 'cos.secretKey';
+export const COS_BUCKET_KEY = 'cos.bucket';
+/** 华为云 OBS：endpoint 形如 obs.cn-north-4.myhuaweicloud.com。 */
+export const OBS_ENDPOINT_KEY = 'obs.endpoint';
+export const OBS_ACCESS_KEY_ID_KEY = 'obs.accessKeyId';
+export const OBS_ACCESS_KEY_SECRET_KEY = 'obs.accessKeySecret';
+export const OBS_BUCKET_KEY = 'obs.bucket';
+
+/** 归档复用的三组 provider 设置键；batch 开启归档时也要合并本次待写的凭证。 */
+const ARCHIVE_PROVIDER_SETTING_KEYS = {
+  oss: {
+    region: OSS_REGION_KEY,
+    accessKeyId: OSS_ACCESS_KEY_ID_KEY,
+    accessKeySecret: OSS_ACCESS_KEY_SECRET_KEY,
+    bucket: OSS_BUCKET_KEY,
+  },
+  cos: {
+    region: COS_REGION_KEY,
+    secretId: COS_SECRET_ID_KEY,
+    secretKey: COS_SECRET_KEY_KEY,
+    bucket: COS_BUCKET_KEY,
+  },
+  obs: {
+    endpoint: OBS_ENDPOINT_KEY,
+    accessKeyId: OBS_ACCESS_KEY_ID_KEY,
+    accessKeySecret: OBS_ACCESS_KEY_SECRET_KEY,
+    bucket: OBS_BUCKET_KEY,
+  },
+} as const;
+
 export const AGENT_THREAD_POOL_SIZE_KEY = 'agent.threadPoolSize';
 export const AGENT_THREAD_POOL_MAX_KEY = 'agent.threadPoolMax';
 export const AGENT_THREAD_POOL_QUEUE_KEY = 'agent.threadPoolQueue';
@@ -107,10 +165,6 @@ export const NOTIFY_EMAIL_KEYS: readonly string[] = [
   NOTIFY_EMAIL_SMTP_SECURE_KEY, NOTIFY_EMAIL_SMTP_USER_KEY, NOTIFY_EMAIL_SMTP_PASSWORD_KEY,
   NOTIFY_EMAIL_FROM_ADDR_KEY,
 ];
-/** 影响交互式登录方式的配置项：批量保存后需按最终值联合校验，避免逐项读到旧值误判。 */
-const INTERACTIVE_LOGIN_KEYS = new Set<string>([
-  PASSWORD_LOGIN_ENABLED_KEY, FEISHU_ENABLED_KEY, FEISHU_APP_ID_KEY, ECP_CONFIG_KEY,
-]);
 
 export const SHARE_TOKEN_LINKS_ENABLED_KEY = 'share.tokenLinksEnabled';
 
@@ -151,6 +205,7 @@ const HARNESS_INT_KEYS = new Set([
   HARNESS_WEB_PAGE_MAX_RAW_BYTES_KEY, HARNESS_WEB_PAGE_MAX_OUTPUT_LENGTH_KEY,
   HARNESS_SHELL_MAX_SESSIONS_KEY, HARNESS_SHELL_IDLE_TIMEOUT_MINUTES_KEY,
   HARNESS_SHELL_MAX_LIFETIME_HOURS_KEY,
+  PROGRESS_NOTE_SILENT_ROUNDS_KEY, PROGRESS_NOTE_COOLDOWN_ROUNDS_KEY, PROGRESS_NOTE_MAX_PER_EXECUTION_KEY,
 ]);
 const HARNESS_BOOL_KEYS = new Set([HARNESS_COMPACTION_ENABLED_KEY, HARNESS_COMPACTION_LOOP_MIDWAY_KEY, HARNESS_LLM_ANTHROPIC_AUTO_CACHE_KEY]);
 
@@ -181,12 +236,29 @@ const DEFAULT_TINYFISH_BASE_URL = 'https://api.search.tinyfish.ai';
 const DEFAULT_TINYFISH_CONNECT_TIMEOUT = 10000;
 const DEFAULT_TINYFISH_READ_TIMEOUT = 30000;
 const DEFAULT_WEB_SEARCH_PROVIDER: WebSearchProvider = 'tavily';
-const DEFAULT_OSS_STS_ROLE_SESSION_NAME = 'mao-sts';
-const DEFAULT_OSS_STS_EXPIRE = 3600;
-const DEFAULT_OSS_STS_MAX_SIZE_MB = 50;
 const DEFAULT_AGENT_THREAD_POOL_SIZE = 20;
 const DEFAULT_AGENT_THREAD_POOL_MAX = 100;
 const DEFAULT_AGENT_THREAD_POOL_QUEUE = 200;
+/** 执行进展播报三项运行时可调参数的默认值（2026-11-30，技术方案 §3.4）。 */
+const DEFAULT_PROGRESS_NOTE_SILENT_ROUNDS = 15;
+const DEFAULT_PROGRESS_NOTE_COOLDOWN_ROUNDS = 5;
+const DEFAULT_PROGRESS_NOTE_MAX_PER_EXECUTION = 20;
+/** 浏览器回放归档额外保留天数默认值（技术方案 2026-11-30 §3.1）。 */
+const DEFAULT_BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS = 90;
+const DEFAULT_OSS_STS_ROLE_SESSION_NAME = 'mao-sts';
+const DEFAULT_OSS_STS_EXPIRE = 3600;
+const DEFAULT_OSS_STS_MAX_SIZE_MB = 50;
+
+/**
+ * 执行进展播报运行时可调参数快照（2026-11-30，技术方案 §3.4）。
+ * 结构与 harness 侧 `ProgressNoteConfig` 一致（structural typing，两端不互相 import）；
+ * enabled 由 `loadProgressNoteConfig` 收敛为「返回 null = 关闭」，不进本结构。
+ */
+export interface ProgressNoteSettings {
+  silentRounds: number;
+  cooldownRounds: number;
+  maxPerExecution: number;
+}
 const DEFAULT_WS_IDLE_TIMEOUT_MS = 90000;
 const DEFAULT_NOTIFY_WORKER_DELAY_MS = 30000;
 const DEFAULT_NOTIFY_BATCH_SIZE = 100;
@@ -204,6 +276,10 @@ export class SystemSettingService {
   static readonly SESSION_TITLE_MODEL_ID_KEY = SESSION_TITLE_MODEL_ID_KEY;
   static readonly GIT_COMMIT_MESSAGE_MODEL_ID_KEY = GIT_COMMIT_MESSAGE_MODEL_ID_KEY;
   static readonly MEMORY_EXTRACTION_MODEL_ID_KEY = MEMORY_EXTRACTION_MODEL_ID_KEY;
+  static readonly BROWSER_REPLAY_ARCHIVE_ENABLED_KEY = BROWSER_REPLAY_ARCHIVE_ENABLED_KEY;
+  static readonly BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY = BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY;
+  static readonly BROWSER_REPLAY_ARCHIVE_BUCKET_KEY = BROWSER_REPLAY_ARCHIVE_BUCKET_KEY;
+  static readonly BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY = BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY;
 
   constructor(
     private readonly settingRepo: SystemSettingRepository,
@@ -229,29 +305,10 @@ export class SystemSettingService {
     return setting != null ? (setting.value ?? null) : null;
   }
 
-  /** 管理后台菜单隐藏列表（部署级全局配置，缺省全部显示；坏数据按全部显示容错）。 */
-  async getAdminMenuHidden(): Promise<string[]> {
-    return parseAdminMenuHidden(await this.getValue(ADMIN_MENU_HIDDEN_KEY));
-  }
-
   /**
    * 环境变量注入总开关（技术方案 §5.1）。行缺失或值非 false/0 一律视为开启：
    * 新能力默认可用；紧急停用必须显式写 false（与 getBool 未设置返回 false 的语义不同）。
    */
-  async shellEnvVarsEnabled(): Promise<boolean> {
-    const raw = (await this.getText(SHELL_ENV_VARS_ENABLED_KEY)).trim().toLowerCase();
-    return raw !== 'false' && raw !== '0';
-  }
-
-  /**
-   * Git 凭据域策略：
-   * strict=未配置允许域的 Agent 不注入任何 Git 凭据（fail-closed）；其余/缺省一律 lenient（兼容存量）。
-   */
-  async getGitScopePolicy(): Promise<'lenient' | 'strict'> {
-    const raw = (await this.getText(GIT_SCOPE_POLICY_KEY, 'lenient')).trim().toLowerCase();
-    return raw === 'strict' ? 'strict' : 'lenient';
-  }
-
   /**
    * 桌面端账号密码登录是否开放。行缺失或空值视为开启。
    * 显式 false / 0 才关闭；关闭后本地密码与 LDAP 不能走 POST /auth/login。管理后台不受影响。
@@ -259,6 +316,77 @@ export class SystemSettingService {
   async passwordLoginEnabled(): Promise<boolean> {
     const raw = (await this.getText(PASSWORD_LOGIN_ENABLED_KEY, 'true')).trim().toLowerCase();
     return raw !== 'false' && raw !== '0';
+  }
+
+  async shellEnvVarsEnabled(): Promise<boolean> {
+    const raw = (await this.getText(SHELL_ENV_VARS_ENABLED_KEY)).trim().toLowerCase();
+    return raw !== 'false' && raw !== '0';
+  }
+
+  /**
+   * Agent 问题上报（report_issue）全局开关（技术方案 2026-11-27 §3.3）。
+   * 行缺失或值非 false/0 一律视为开启：新能力默认可用；应急关停必须显式写 false。
+   * 每次 buildContext 直读库（不缓存）：admin 改完下一轮会话即生效。
+   */
+  async agentReportEnabled(): Promise<boolean> {
+    const raw = (await this.getText(AGENT_REPORT_ENABLED_KEY, 'true')).trim().toLowerCase();
+    return raw !== 'false' && raw !== '0';
+  }
+
+  /**
+   * 执行进展播报总开关（技术方案 2026-11-30 §3.4）。
+   * 行缺失或值非 false/0 一律视为开启：新能力默认可用；应急关停必须显式写 false。
+   * 每次 buildContext 直读库（不缓存）：admin 改完下一轮会话即生效。
+   */
+  async progressNoteEnabled(): Promise<boolean> {
+    const raw = (await this.getText(PROGRESS_NOTE_ENABLED_KEY, 'true')).trim().toLowerCase();
+    return raw !== 'false' && raw !== '0';
+  }
+
+  /** 连续静默轮阈值：非正整数/非法值回落 15，再 clamp [3, 100]（区间防呆在读取侧，settings 校验只管正整数）。 */
+  async progressNoteSilentRounds(): Promise<number> {
+    return clampRoundedInt(await this.getText(PROGRESS_NOTE_SILENT_ROUNDS_KEY, String(DEFAULT_PROGRESS_NOTE_SILENT_ROUNDS)), DEFAULT_PROGRESS_NOTE_SILENT_ROUNDS, 3, 100);
+  }
+
+  /** 两次播报最小间隔轮数：回落 5，clamp [1, 50]。 */
+  async progressNoteCooldownRounds(): Promise<number> {
+    return clampRoundedInt(await this.getText(PROGRESS_NOTE_COOLDOWN_ROUNDS_KEY, String(DEFAULT_PROGRESS_NOTE_COOLDOWN_ROUNDS)), DEFAULT_PROGRESS_NOTE_COOLDOWN_ROUNDS, 1, 50);
+  }
+
+  /** 单次执行播报条数上限：回落 20，clamp [1, 100]。 */
+  async progressNoteMaxPerExecution(): Promise<number> {
+    return clampRoundedInt(await this.getText(PROGRESS_NOTE_MAX_PER_EXECUTION_KEY, String(DEFAULT_PROGRESS_NOTE_MAX_PER_EXECUTION)), DEFAULT_PROGRESS_NOTE_MAX_PER_EXECUTION, 1, 100);
+  }
+
+  /**
+   * 执行进展播报配置一次读齐（技术方案 2026-11-30 §3.4）：供 buildContext 快照进
+   * context.progressNote——admin 改完下一轮会话生效，执行中不改（与 agentReportEnabled 同范式）。
+   * 任一键读库失败 fail-open 回落默认值：播报是纯展示增益，一次读库抖动既不该打断会话，
+   * 也不该让机制被误关停。全局开关关闭时返回 null（agent-loop 见 null 整体短路）。
+   */
+  async loadProgressNoteConfig(): Promise<ProgressNoteSettings | null> {
+    let silentRounds = DEFAULT_PROGRESS_NOTE_SILENT_ROUNDS;
+    let cooldownRounds = DEFAULT_PROGRESS_NOTE_COOLDOWN_ROUNDS;
+    let maxPerExecution = DEFAULT_PROGRESS_NOTE_MAX_PER_EXECUTION;
+    let enabled = true;
+    try {
+      enabled = await this.progressNoteEnabled();
+      silentRounds = await this.progressNoteSilentRounds();
+      cooldownRounds = await this.progressNoteCooldownRounds();
+      maxPerExecution = await this.progressNoteMaxPerExecution();
+    } catch (e) {
+      console.warn(`progress-note settings read failed, fall back to defaults: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return enabled ? { silentRounds, cooldownRounds, maxPerExecution } : null;
+  }
+
+  /**
+   * Git 凭据域策略（V187，技术方案 2026-11-06）：
+   * strict=未配置允许域的 Agent 不注入任何 Git 凭据（fail-closed）；其余/缺省一律 lenient（兼容存量）。
+   */
+  async getGitScopePolicy(): Promise<'lenient' | 'strict'> {
+    const raw = (await this.getText(GIT_SCOPE_POLICY_KEY, 'lenient')).trim().toLowerCase();
+    return raw === 'strict' ? 'strict' : 'lenient';
   }
 
   /**
@@ -276,6 +404,9 @@ export class SystemSettingService {
     const next = await this.resolveNextValue(setting, value);
     if (NOTIFY_EMAIL_KEYS.includes(key)) {
       await this.validateEmailSmtpGroup(new Map([[key, next]]));
+    }
+    if (this.isBrowserReplayArchiveGroupKey(key)) {
+      await this.validateBrowserReplayArchiveGroup(new Map([[key, next]]));
     }
     if (next == null) {
       return this.masked(setting);
@@ -299,13 +430,13 @@ export class SystemSettingService {
       if (setting.editable == null || setting.editable !== 1) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, `该配置仅展示，不支持在后台修改: ${item.key}`);
       }
-      rows.push({ setting, next: await this.resolveNextValue(setting, item.value, { deferInteractiveLoginCheck: true }) });
+      rows.push({ setting, next: await this.resolveNextValue(setting, item.value) });
     }
     if (rows.some(({ setting }) => NOTIFY_EMAIL_KEYS.includes(setting.settingKey))) {
       await this.validateEmailSmtpGroup(new Map(rows.map(({ setting, next }) => [setting.settingKey, next])));
     }
-    if (rows.some(({ setting }) => INTERACTIVE_LOGIN_KEYS.has(setting.settingKey))) {
-      await this.validateInteractiveLoginBatch(rows);
+    if (rows.some(({ setting }) => this.isBrowserReplayArchiveGroupKey(setting.settingKey))) {
+      await this.validateBrowserReplayArchiveGroup(new Map(rows.map(({ setting, next }) => [setting.settingKey, next])));
     }
     return this.settingRepo.transaction(async (tx) => {
       const result: SystemSetting[] = [];
@@ -383,7 +514,7 @@ export class SystemSettingService {
   }
 
   /**
-   * 钉钉 OAuth 登录配置（V214）：每次调用实时读库，保存后即时生效（不入缓存）。
+   * 钉钉 OAuth 登录配置（V191）：每次调用实时读库，保存后即时生效（不入缓存）。
    * 缺行回落空串，由 oauthConfigured 判定「未配置」。
    */
   async getDingtalkOauthConfig(): Promise<DingtalkOauthSettings> {
@@ -402,7 +533,10 @@ export class SystemSettingService {
       this.getText(FILE_MAX_SIZE_MB_KEY),
     ]);
     const maxSizeMb = parsePositiveInt(maxSizeRaw) ?? DEFAULT_FILE_MAX_SIZE_MB;
-    const storageMode = storageModeRaw === 'oss' ? 'oss' : 'local';
+    // 只认对象存储三值，其余（含 local/未设置/乱值）一律回落本地磁盘
+    const storageMode = storageModeRaw === 'oss' || storageModeRaw === 'cos' || storageModeRaw === 'obs'
+      ? storageModeRaw
+      : 'local';
     return { storageMode, baseUrl, maxSizeMb };
   }
 
@@ -417,25 +551,30 @@ export class SystemSettingService {
     return upload === '' ? null : upload;
   }
 
-  /**
-   * mao / mao-agent API 连接地址。仅接受明确配置的站点根或 API 前缀，
-   * 不复用可能指向 OSS/CDN 的 upload.baseUrl，避免把 MAO_TOKEN 发往非 Mao 主机。
-   */
+  /** 兼容当前 agent/container 代码：仅使用明确配置的 Mao 站点根，不回落 upload.baseUrl。 */
   async getMaoBaseUrl(): Promise<string | null> {
     const raw = (await this.getText(SITE_BASE_URL_KEY)).trim();
     if (raw === '') return null;
     try {
       const url = new URL(raw);
       if ((url.protocol !== 'http:' && url.protocol !== 'https:')
-        || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
-        return null;
-      }
+        || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return null;
       const pathname = url.pathname.replace(/\/+$/, '');
       if (pathname !== '' && pathname !== '/api' && pathname !== '/api/v1') return null;
       return url.origin + pathname;
     } catch {
       return null;
     }
+  }
+
+  /** Bundle registry 只读端点配置，默认关闭；secret 解密失败时安全关闭。 */
+  async getBundleRegistryConfig(): Promise<import('./types.js').BundleRegistrySettings> {
+    const enabled = await this.getBool('bundle.registry.enabled');
+    const row = await this.settingRepo.findByKey('bundle.registry.accessToken');
+    const stored = row?.value ?? '';
+    if (!hasText(stored)) return { enabled, accessToken: null };
+    const token = this.decryptSecret(stored);
+    return token.trim() === '' ? { enabled: false, accessToken: null } : { enabled, accessToken: token };
   }
 
   async getTavilyConfig(): Promise<TavilySettings> {
@@ -464,24 +603,9 @@ export class SystemSettingService {
     return this.getBool(SHARE_TOKEN_LINKS_ENABLED_KEY);
   }
 
-  /** Bundle registry 只读端点配置（资产分发闭环）：默认关闭，管理员显式开启。 */
-  async getBundleRegistryConfig(): Promise<BundleRegistrySettings> {
-    const [enabled, row] = await Promise.all([
-      this.getBool(BUNDLE_REGISTRY_ENABLED_KEY),
-      this.settingRepo.findByKey(BUNDLE_REGISTRY_ACCESS_TOKEN_KEY),
-    ]);
-    const stored = row?.value ?? '';
-    if (!hasText(stored)) {
-      // 未配置 token：管理员显式开启即公开只读（无 token 门槛）
-      return { enabled, accessToken: null };
-    }
-    const plain = this.tryDecryptSecret(stored);
-    if (plain == null || !hasText(plain)) {
-      // 密文解不开（SETTINGS_SECRET 轮换 / 跨实例拷贝 DB）：安全门必须失败闭合——
-      // 绝不能回落成"未配置 token"而整体跳过校验，否则资产（含完整 systemPrompt 与技能文件）对任何可访问域名的人全量可读
-      return { enabled: false, accessToken: null };
-    }
-    return { enabled, accessToken: plain };
+  /** 管理后台菜单隐藏列表（部署级全局配置，缺省全部显示；坏数据按全部显示容错）。 */
+  async getAdminMenuHidden(): Promise<string[]> {
+    return parseAdminMenuHidden(await this.getValue(ADMIN_MENU_HIDDEN_KEY));
   }
 
   /** 全网搜索统一配置：provider 由后台「网络工具 → 搜索实现」切换，默认 tavily（向后兼容）。 */
@@ -643,27 +767,23 @@ export class SystemSettingService {
     };
   }
 
-  /** OSS 未配置（region/AK/SK/bucket 任一为空）时返回 null，消费方按"未配置"处理。 */
-  async getOssConfig(): Promise<OssSettings | null> {    const [region, accessKeyId, accessKeySecret, bucket] = await Promise.all([
+  /** 当前附件 OSS STS 配置；归档对象存储使用 getArchiveStorageConfig，不走此兼容接口。 */
+  async getOssConfig(): Promise<(OssSettings & import('../oss/oss-sts.service.js').OssStsConfig) | null> {
+    const [region, accessKeyId, accessKeySecret, bucket] = await Promise.all([
       this.getText(OSS_REGION_KEY),
       this.getText(OSS_ACCESS_KEY_ID_KEY),
       this.getSecret(OSS_ACCESS_KEY_SECRET_KEY),
       this.getText(OSS_BUCKET_KEY),
     ]);
-    if (!hasText(region) || !hasText(accessKeyId) || !hasText(accessKeySecret) || !hasText(bucket)) {
-      return null;
-    }
-    const [regionId, endpoint, stsAccessKeyId, stsAccessKeySecret, roleArn] = await Promise.all([
+    if (!hasText(region) || !hasText(accessKeyId) || !hasText(accessKeySecret) || !hasText(bucket)) return null;
+    const [regionId, endpoint, stsAccessKeyId, stsAccessKeySecret, roleArn, roleSessionNameRaw, expireRaw] = await Promise.all([
       this.getText(OSS_STS_REGION_ID_KEY),
       this.getText(OSS_STS_ENDPOINT_KEY),
       this.getText(OSS_STS_ACCESS_KEY_ID_KEY),
       this.getSecret(OSS_STS_ACCESS_KEY_SECRET_KEY),
       this.getText(OSS_STS_ROLE_ARN_KEY),
-    ]);
-    const [roleSessionNameRaw, expireRaw, maxSizeRaw] = await Promise.all([
       this.getText(OSS_STS_ROLE_SESSION_NAME_KEY),
       this.getText(OSS_STS_EXPIRE_KEY),
-      this.getText(OSS_STS_MAX_SIZE_MB_KEY),
     ]);
     return {
       region,
@@ -678,9 +798,36 @@ export class SystemSettingService {
         roleArn,
         roleSessionName: hasText(roleSessionNameRaw) ? roleSessionNameRaw : DEFAULT_OSS_STS_ROLE_SESSION_NAME,
         expire: parsePositiveInt(expireRaw) ?? DEFAULT_OSS_STS_EXPIRE,
-        maxSizeMb: parsePositiveInt(maxSizeRaw) ?? DEFAULT_OSS_STS_MAX_SIZE_MB,
       },
     };
+  }
+
+  /** 腾讯云 COS 未配置（region/SecretId/SecretKey/bucket 任一为空）时返回 null。 */
+  async getCosConfig(): Promise<CosSettings | null> {
+    const [region, secretId, secretKey, bucket] = await Promise.all([
+      this.getText(COS_REGION_KEY),
+      this.getText(COS_SECRET_ID_KEY),
+      this.getSecret(COS_SECRET_KEY_KEY),
+      this.getText(COS_BUCKET_KEY),
+    ]);
+    if (!hasText(region) || !hasText(secretId) || !hasText(secretKey) || !hasText(bucket)) {
+      return null;
+    }
+    return { region, secretId, secretKey, bucket };
+  }
+
+  /** 华为云 OBS 未配置（endpoint/AK/SK/bucket 任一为空）时返回 null。 */
+  async getObsConfig(): Promise<ObsSettings | null> {
+    const [endpoint, accessKeyId, accessKeySecret, bucket] = await Promise.all([
+      this.getText(OBS_ENDPOINT_KEY),
+      this.getText(OBS_ACCESS_KEY_ID_KEY),
+      this.getSecret(OBS_ACCESS_KEY_SECRET_KEY),
+      this.getText(OBS_BUCKET_KEY),
+    ]);
+    if (!hasText(endpoint) || !hasText(accessKeyId) || !hasText(accessKeySecret) || !hasText(bucket)) {
+      return null;
+    }
+    return { endpoint, accessKeyId, accessKeySecret, bucket };
   }
 
   /**
@@ -713,24 +860,108 @@ export class SystemSettingService {
     }
   }
 
-  private async resolveNextValue(
-    setting: SystemSetting,
-    value: string | null | undefined,
-    options?: { deferInteractiveLoginCheck?: boolean },
-  ): Promise<string | null> {
+  /** archive 四个键或其复用的 provider 凭证键变更时，都按合并后的最终配置校验。 */
+  private isBrowserReplayArchiveGroupKey(key: string): boolean {
+    if (BROWSER_REPLAY_ARCHIVE_KEYS.includes(key)) return true;
+    return Object.values(ARCHIVE_PROVIDER_SETTING_KEYS)
+      .some((keys) => new Set<string>(Object.values(keys)).has(key));
+  }
+
+  /**
+   * 回放归档组保存校验（技术方案 2026-11-30 §3.2）：enabled=true 时 provider、凭证、
+   * 有效 bucket 与额外保留天数必须完整。单 key / batch 共用本次待写值 + 已存值；
+   * provider 凭证与归档键同批保存时，secret 待写值是 resolveNextValue 已加密的形态。
+   */
+  private async validateBrowserReplayArchiveGroup(pending: Map<string, string | null>): Promise<void> {
+    const stored = new Map<string, SystemSetting | null>();
+    for (const key of BROWSER_REPLAY_ARCHIVE_KEYS) {
+      stored.set(key, await this.settingRepo.findByKey(key));
+    }
+    const valueOf = (key: string): string => {
+      if (pending.has(key)) return pending.get(key) ?? '';
+      return stored.get(key)?.value ?? '';
+    };
+    if (!isEnabledFlag(valueOf(BROWSER_REPLAY_ARCHIVE_ENABLED_KEY))) return;
+
+    const provider = parseArchiveProvider(valueOf(BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY));
+    if (provider == null) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '启用回放归档前必须选择归档存储（oss / cos / obs）');
+    }
+    const config = await this.readArchiveProviderConfig(provider, pending);
+    if (!hasArchiveProviderCredentials(config)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '启用回放归档前必须完整配置对应存储的 region / endpoint、AccessKey 与 Secret');
+    }
+    const effectiveBucket = valueOf(BROWSER_REPLAY_ARCHIVE_BUCKET_KEY).trim() || config.bucket.trim();
+    if (effectiveBucket === '') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '启用回放归档前必须填写归档 Bucket 或对应存储的 Bucket');
+    }
+    const extraRetentionDays = Number(valueOf(BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY));
+    if (!Number.isInteger(extraRetentionDays) || extraRetentionDays < 1 || extraRetentionDays > 365) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '归档额外保留天数必须为 1-365 之间的整数');
+    }
+  }
+
+  /** 读取 provider 原始凭证（bucket 可空）；pending 用于 batch 保存时合并本次待写值。 */
+  private async readArchiveProviderConfig(
+    provider: BrowserReplayArchiveProvider,
+    pending?: Map<string, string | null>,
+  ): Promise<OssSettings | CosSettings | ObsSettings> {
+    if (provider === 'oss') {
+      const keys = ARCHIVE_PROVIDER_SETTING_KEYS.oss;
+      const [region, accessKeyId, accessKeySecret, bucket] = await Promise.all([
+        this.readArchiveProviderSettingValue(keys.region, pending),
+        this.readArchiveProviderSettingValue(keys.accessKeyId, pending),
+        this.readArchiveProviderSettingValue(keys.accessKeySecret, pending),
+        this.readArchiveProviderSettingValue(keys.bucket, pending),
+      ]);
+      return { region, accessKeyId, accessKeySecret, bucket };
+    }
+    if (provider === 'cos') {
+      const keys = ARCHIVE_PROVIDER_SETTING_KEYS.cos;
+      const [region, secretId, secretKey, bucket] = await Promise.all([
+        this.readArchiveProviderSettingValue(keys.region, pending),
+        this.readArchiveProviderSettingValue(keys.secretId, pending),
+        this.readArchiveProviderSettingValue(keys.secretKey, pending),
+        this.readArchiveProviderSettingValue(keys.bucket, pending),
+      ]);
+      return { region, secretId, secretKey, bucket };
+    }
+    const keys = ARCHIVE_PROVIDER_SETTING_KEYS.obs;
+    const [endpoint, accessKeyId, accessKeySecret, bucket] = await Promise.all([
+      this.readArchiveProviderSettingValue(keys.endpoint, pending),
+      this.readArchiveProviderSettingValue(keys.accessKeyId, pending),
+      this.readArchiveProviderSettingValue(keys.accessKeySecret, pending),
+      this.readArchiveProviderSettingValue(keys.bucket, pending),
+    ]);
+    return { endpoint, accessKeyId, accessKeySecret, bucket };
+  }
+
+  private async readArchiveProviderSettingValue(key: string, pending?: Map<string, string | null>): Promise<string> {
+    const setting = await this.settingRepo.findByKey(key);
+    const stored = setting?.value ?? '';
+    if (pending?.has(key)) {
+      const next = pending.get(key);
+      if (setting?.isSecret === 1) {
+        if (next == null) return this.decryptSecret(stored);
+        return next === '' ? '' : this.decryptSecret(next);
+      }
+      return next ?? '';
+    }
+    return setting?.isSecret === 1 ? this.decryptSecret(stored) : stored;
+  }
+
+  private async resolveNextValue(setting: SystemSetting, value: string | null | undefined): Promise<string | null> {
     if (setting.settingKey === COMPANY_SSO_CONFIG_KEY) {
       const { requireHttps: _requireHttps, ...config } = this.parseCompanySsoConfig(value);
       return JSON.stringify(config);
     }
     if (setting.settingKey === ECP_CONFIG_KEY) {
       const config = this.parseEcpConfig(value);
-      if (!options?.deferInteractiveLoginCheck) {
-        await this.assertInteractiveLoginRemains({
-          ecpEnabled: config.enabled,
-          ecpAppCode: config.appCode,
-          ecpBaseUrl: config.baseUrl,
-        });
-      }
+      await this.assertInteractiveLoginRemains({
+        ecpEnabled: config.enabled,
+        ecpAppCode: config.appCode,
+        ecpBaseUrl: config.baseUrl,
+      });
       return JSON.stringify(config);
     }
     if (setting.isSecret === 1) {
@@ -740,92 +971,15 @@ export class SystemSettingService {
       if (value === SECRET_MASK) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '不能提交掩码值，请输入新值或留空');
       }
-      await this.validateValue(setting.settingKey, value, options);
+      await this.validateValue(setting.settingKey, value);
       if (value === '') {
         return '';
       }
       return this.encryptSecret(value);
     }
     const normalized = value != null ? value : '';
-    await this.validateValue(setting.settingKey, normalized, options);
+    await this.validateValue(setting.settingKey, normalized);
     return normalized;
-  }
-
-  /**
-   * 密码登录关闭后，登录页必须还剩飞书 OAuth 或 ECP 之一。
-   * 飞书 OAuth 与登录按钮同一口径：开关打开且 App ID 不是占位值。
-   */
-  private async assertInteractiveLoginRemains(overrides: {
-    password?: boolean;
-    feishuEnabled?: boolean;
-    feishuAppId?: string;
-    ecpEnabled?: boolean;
-    ecpAppCode?: string;
-    ecpBaseUrl?: string;
-  } = {}): Promise<void> {
-    const passwordOn = overrides.password ?? await this.passwordLoginEnabled();
-    if (passwordOn) return;
-    const feishu = await this.getFeishuOAuthConfig();
-    const ecp = await this.getEcpConfig();
-    const feishuEnabled = overrides.feishuEnabled ?? feishu.enabled;
-    const feishuAppId = (overrides.feishuAppId ?? feishu.appId).trim();
-    const ecpEnabled = overrides.ecpEnabled ?? ecp.enabled;
-    const ecpAppCode = overrides.ecpAppCode ?? ecp.appCode;
-    const ecpBaseUrl = overrides.ecpBaseUrl ?? ecp.baseUrl;
-    const feishuOn = feishuEnabled && hasText(feishuAppId) && feishuAppId !== '1234567890';
-    const ecpOn = ecpEnabled && hasText(ecpAppCode) && hasText(ecpBaseUrl);
-    if (!feishuOn && !ecpOn) {
-      throw new BusinessException(
-        ErrorCode.PARAM_INVALID,
-        '至少保留一种登录方式。关闭账号密码登录前，请先启用飞书 OAuth（填写真实 App ID）或 ECP 飞书登录',
-      );
-    }
-  }
-
-  /**
-   * 批量保存时登录方式必须按「本批最终值」联合判断：
-   * 逐项校验读到的是数据库存量，密码关闭 + 同批开启飞书会因 enabled 尚未落库而误拒绝。
-   */
-  private async validateInteractiveLoginBatch(
-    rows: Array<{ setting: SystemSetting; next: string | null }>,
-  ): Promise<void> {
-    const pending = new Map(rows.map(({ setting, next }) => [setting.settingKey, next]));
-    const passwordOn = pending.has(PASSWORD_LOGIN_ENABLED_KEY)
-      ? !/^(false|0)$/i.test((pending.get(PASSWORD_LOGIN_ENABLED_KEY) ?? '').trim())
-      : await this.passwordLoginEnabled();
-    if (passwordOn) return;
-
-    const feishu = await this.getFeishuOAuthConfig();
-    const feishuEnabled = pending.has(FEISHU_ENABLED_KEY)
-      ? isEnabledFlag(pending.get(FEISHU_ENABLED_KEY))
-      : feishu.enabled;
-    const feishuAppId = pending.has(FEISHU_APP_ID_KEY)
-      ? (pending.get(FEISHU_APP_ID_KEY) ?? '')
-      : feishu.appId;
-
-    let ecpEnabled: boolean;
-    let ecpAppCode: string;
-    let ecpBaseUrl: string;
-    if (pending.has(ECP_CONFIG_KEY)) {
-      const config = this.parseEcpConfig(pending.get(ECP_CONFIG_KEY));
-      ecpEnabled = config.enabled;
-      ecpAppCode = config.appCode;
-      ecpBaseUrl = config.baseUrl;
-    } else {
-      const ecp = await this.getEcpConfig();
-      ecpEnabled = ecp.enabled;
-      ecpAppCode = ecp.appCode;
-      ecpBaseUrl = ecp.baseUrl;
-    }
-
-    await this.assertInteractiveLoginRemains({
-      password: false,
-      feishuEnabled,
-      feishuAppId,
-      ecpEnabled,
-      ecpAppCode,
-      ecpBaseUrl,
-    });
   }
 
   private encryptSecret(plaintext: string): string {
@@ -844,21 +998,6 @@ export class SystemSettingService {
     } catch {
       console.error('SystemSetting decrypt failed, treat as unset (SETTINGS_SECRET changed?)');
       return '';
-    }
-  }
-
-  /**
-   * 解密失败或未配置密钥时返回 null（区别于 decryptSecret 的空串）：
-   * 供需要区分「未配置」与「密钥轮换导致解不开」的安全门做失败闭合。
-   */
-  private tryDecryptSecret(stored: string): string | null {
-    if (!hasText(this.secretKey)) {
-      return null;
-    }
-    try {
-      return decryptAesGcm(stored, this.secretKey, '配置解密失败');
-    } catch {
-      return null;
     }
   }
 
@@ -923,27 +1062,52 @@ export class SystemSettingService {
     return Number.isInteger(n) && n > 0 ? n : 90;
   }
 
-  /** 审计日志保留天数（audit.retentionDays，V048；默认 180）。 */
-  async getAuditRetentionDays(): Promise<number> {
-    const raw = await this.getOpt('audit.retentionDays');
-    const n = raw == null ? NaN : Number(raw);
-    return Number.isInteger(n) && n > 0 ? n : 180;
+  /** 浏览器直播录制开关（browserLive.recordEnabled，V202；默认关）。 */
+  async getBrowserLiveRecordEnabled(): Promise<boolean> {
+    return this.getBool(BROWSER_LIVE_RECORD_ENABLED_KEY);
   }
 
-  /** LLM 调用流水保留天数（usage.llmCallRetentionDays，V182；默认 180，最低 90）。 */
-  async getLlmCallRetentionDays(): Promise<number> {
-    const raw = await this.getOpt(USAGE_LLM_CALL_RETENTION_DAYS_KEY);
-    const n = raw == null ? NaN : Number(raw);
-    if (!Number.isInteger(n) || n <= 0) return 180;
-    return Math.max(USAGE_LLM_CALL_MIN_RETENTION_DAYS, n);
+  /** 浏览器直播回放本地保留天数（V202；0=不按天清理本地，也不自动归档；非法回落 7，上限 365）。每轮清理现读。 */
+  async getBrowserReplayTtlDays(): Promise<number> {
+    return clampCleanupDays(await this.getOpt(BROWSER_REPLAY_TTL_DAYS_KEY));
   }
 
-  /** 会话活动保留天数（usage.sessionActivityRetentionDays，V183；默认 180，最低 90）。 */
-  async getSessionActivityRetentionDays(): Promise<number> {
-    const raw = await this.getOpt(USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY);
-    const n = raw == null ? NaN : Number(raw);
-    if (!Number.isInteger(n) || n <= 0) return 180;
-    return Math.max(USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS, n);
+  /** 浏览器回放归档配置（技术方案 2026-11-30 §3）：实时读库，保存后下一轮 lifecycle 生效。 */
+  async getBrowserReplayArchiveConfig(): Promise<BrowserReplayArchiveConfig> {
+    const [enabledRaw, providerRaw, bucketRaw, extraRetentionDaysRaw] = await Promise.all([
+      this.getOpt(BROWSER_REPLAY_ARCHIVE_ENABLED_KEY),
+      this.getOpt(BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY),
+      this.getOpt(BROWSER_REPLAY_ARCHIVE_BUCKET_KEY),
+      this.getOpt(BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY),
+    ]);
+    const bucket = bucketRaw?.trim() ?? '';
+    return {
+      enabled: isEnabledFlag(enabledRaw),
+      provider: parseArchiveProvider(providerRaw),
+      bucket: bucket === '' ? null : bucket,
+      extraRetentionDays: clampArchiveRetentionDays(extraRetentionDaysRaw),
+    };
+  }
+
+  /**
+   * 读取归档复用的 provider 凭证，并把有效 bucket 固定为
+   * archiveBucket.trim() || providerBucket.trim()。provider bucket 可空（允许只配归档 bucket）；
+   * 凭证或最终 bucket 不完整时返回 null。
+   */
+  getArchiveStorageConfig(provider: 'oss', bucket?: string | null): Promise<OssSettings | null>;
+  getArchiveStorageConfig(provider: 'cos', bucket?: string | null): Promise<CosSettings | null>;
+  getArchiveStorageConfig(provider: 'obs', bucket?: string | null): Promise<ObsSettings | null>;
+  getArchiveStorageConfig(provider: BrowserReplayArchiveProvider, bucket?: string | null): Promise<OssSettings | CosSettings | ObsSettings | null>;
+  async getArchiveStorageConfig(provider: BrowserReplayArchiveProvider, bucket?: string | null): Promise<OssSettings | CosSettings | ObsSettings | null> {
+    const config = await this.readArchiveProviderConfig(provider);
+    const effectiveBucket = (bucket ?? '').trim() || config.bucket.trim();
+    if (!hasArchiveProviderCredentials(config) || effectiveBucket === '') return null;
+    return { ...config, bucket: effectiveBucket };
+  }
+
+  /** shell 输出 / 网页全文保留天数（V202 后台化存量 env 口径；0=不清理；非法回落 7，上限 365）。每轮清理现读。 */
+  async getShellOutputMaxAgeDays(): Promise<number> {
+    return clampCleanupDays(await this.getOpt(SHELL_OUTPUT_MAX_AGE_DAYS_KEY));
   }
 
   /**
@@ -966,11 +1130,38 @@ export class SystemSettingService {
     return Number.isInteger(n) && n > 0 ? n : 10;
   }
 
-  private async validateValue(
-    key: string,
-    value: string | null | undefined,
-    options?: { deferInteractiveLoginCheck?: boolean },
-  ): Promise<void> {
+  /**
+   * 密码登录关掉之后，登录页必须还剩飞书 OAuth 或 ECP 之一。
+   * 飞书 OAuth 与登录按钮同一口径：开关打开且 App ID 不是占位值。
+   */
+  private async assertInteractiveLoginRemains(overrides: {
+    password?: boolean
+    feishuEnabled?: boolean
+    feishuAppId?: string
+    ecpEnabled?: boolean
+    ecpAppCode?: string
+    ecpBaseUrl?: string
+  } = {}): Promise<void> {
+    const passwordOn = overrides.password ?? await this.passwordLoginEnabled();
+    if (passwordOn) return;
+    const feishu = await this.getFeishuOAuthConfig();
+    const ecp = await this.getEcpConfig();
+    const feishuEnabled = overrides.feishuEnabled ?? feishu.enabled;
+    const feishuAppId = (overrides.feishuAppId ?? feishu.appId).trim();
+    const ecpEnabled = overrides.ecpEnabled ?? ecp.enabled;
+    const ecpAppCode = overrides.ecpAppCode ?? ecp.appCode;
+    const ecpBaseUrl = overrides.ecpBaseUrl ?? ecp.baseUrl;
+    const feishuOn = feishuEnabled && hasText(feishuAppId) && feishuAppId !== '1234567890';
+    const ecpOn = ecpEnabled && hasText(ecpAppCode) && hasText(ecpBaseUrl);
+    if (!feishuOn && !ecpOn) {
+      throw new BusinessException(
+        ErrorCode.PARAM_INVALID,
+        '至少保留一种登录方式。关闭账号密码登录前，请先启用飞书 OAuth（填写真实 App ID）或 ECP 飞书登录',
+      );
+    }
+  }
+
+  private async validateValue(key: string, value: string | null | undefined): Promise<void> {
     if (key === ADMIN_MENU_HIDDEN_KEY) {
       this.validateAdminMenuHidden(value);
       return;
@@ -979,18 +1170,16 @@ export class SystemSettingService {
       if (!/^(true|false)$/i.test((value ?? '').trim())) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '账号密码登录开关必须为 true 或 false');
       }
-      if (!options?.deferInteractiveLoginCheck && /^false$/i.test(value!.trim())) {
+      if (/^false$/i.test(value!.trim())) {
         await this.assertInteractiveLoginRemains({ password: false });
       }
       return;
     }
-    if (!options?.deferInteractiveLoginCheck) {
-      if (key === FEISHU_ENABLED_KEY && /^(false|0)$/i.test((value ?? '').trim())) {
-        await this.assertInteractiveLoginRemains({ feishuEnabled: false });
-      }
-      if (key === FEISHU_APP_ID_KEY) {
-        await this.assertInteractiveLoginRemains({ feishuAppId: value ?? '' });
-      }
+    if (key === FEISHU_ENABLED_KEY && /^(false|0)$/i.test((value ?? '').trim())) {
+      await this.assertInteractiveLoginRemains({ feishuEnabled: false });
+    }
+    if (key === FEISHU_APP_ID_KEY) {
+      await this.assertInteractiveLoginRemains({ feishuAppId: value ?? '' });
     }
     if (key === WEIXIN_AGENT_ID_KEY || key === EMBED_AGENT_ID_KEY) {
       await this.validateAgentIdSetting(key, value, key === WEIXIN_AGENT_ID_KEY ? '微信智能体' : '浮窗助手');
@@ -1015,14 +1204,26 @@ export class SystemSettingService {
     if (!hasText(value)) {
       return;
     }
-    if (key === USAGE_LLM_CALL_RETENTION_DAYS_KEY && Number(value) < USAGE_LLM_CALL_MIN_RETENTION_DAYS) {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, 'LLM 调用流水保留天数不能少于 90 天');
+    // 回放本地 TTL 是唯一允许保存 0 的 *Days 键；不能批量放宽其它 TTL。
+    if (key === BROWSER_REPLAY_TTL_DAYS_KEY) {
+      const days = Number(value);
+      if (!Number.isInteger(days) || days < 0 || days > 365) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, '浏览器回放本地保留天数必须为 0-365 之间的整数');
+      }
+      return;
     }
-    if (key === USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY && Number(value) < USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS) {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, '会话活动保留天数不能少于 90 天');
+    if (key === BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS_KEY) {
+      const days = Number(value);
+      if (!Number.isInteger(days) || days < 1 || days > 365) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, '归档额外保留天数必须为 1-365 之间的整数');
+      }
+      return;
+    }
+    if (key === BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY && !isArchiveProvider(value!)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '归档存储仅支持 oss / cos / obs');
     }
     if (key.endsWith('Days') || key.endsWith('Size') || key.endsWith('SizeMb')
-      || key === OSS_STS_EXPIRE_KEY || key.endsWith('TimeoutMs') || key.endsWith('DelayMs')
+      || key.endsWith('TimeoutMs') || key.endsWith('DelayMs')
       || key === NOTIFY_BATCH_SIZE_KEY || key === NOTIFY_MAX_ATTEMPTS_KEY
       || key === AGENT_THREAD_POOL_SIZE_KEY || key === AGENT_THREAD_POOL_MAX_KEY || key === AGENT_THREAD_POOL_QUEUE_KEY
       || key === 'openapi.tokenAutoDisableThreshold') {
@@ -1055,8 +1256,8 @@ export class SystemSettingService {
     if (key === HARNESS_LLM_ANTHROPIC_CACHE_TTL_KEY && value !== '5m' && value !== '1h') {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '缓存 TTL 仅支持 5m 或 1h');
     }
-    if (key === UPLOAD_STORAGE_MODE_KEY && value !== 'local' && value !== 'oss') {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, '上传存储模式仅支持 local 或 oss');
+    if (key === UPLOAD_STORAGE_MODE_KEY && value !== 'local' && value !== 'oss' && value !== 'cos' && value !== 'obs') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '上传存储模式仅支持 local / oss / cos / obs');
     }
     if (key === HTTP_TOOL_PRIVATE_ALLOWLIST_KEY) {
       let parsed: unknown;
@@ -1195,6 +1396,14 @@ export class SystemSettingService {
   }
 }
 
+function parseLongId(value: string): number | null {
+  if (!/^-?\d+$/.test(value)) {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
 /**
  * 解析菜单隐藏列表：容错（坏 JSON / 非数组 / 非字符串元素 / 空白项全部忽略，重复项去重），永不抛错。
  * 读取侧 fail-open：任何异常都按「全部显示」处理。
@@ -1215,14 +1424,6 @@ export function parseAdminMenuHidden(raw: string | null | undefined): string[] {
   } catch {
     return [];
   }
-}
-
-function parseLongId(value: string): number | null {
-  if (!/^-?\d+$/.test(value)) {
-    return null;
-  }
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function parsePositiveInt(value: string | null | undefined): number | null {
@@ -1248,6 +1449,36 @@ function isEnabledFlag(raw: string | null | undefined): boolean {
   return normalized === 'true' || normalized === '1';
 }
 
+function isArchiveProvider(value: string): value is BrowserReplayArchiveProvider {
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'oss' || normalized === 'cos' || normalized === 'obs';
+}
+
+function parseArchiveProvider(raw: string | null | undefined): BrowserReplayArchiveProvider | null {
+  if (raw == null) return null;
+  return isArchiveProvider(raw) ? raw.trim().toLowerCase() as BrowserReplayArchiveProvider : null;
+}
+
+/** provider 凭证完整性不包含 bucket：归档允许只配 archive bucket。 */
+function hasArchiveProviderCredentials(config: OssSettings | CosSettings | ObsSettings): boolean {
+  if ('secretId' in config) {
+    return hasText(config.region) && hasText(config.secretId) && hasText(config.secretKey);
+  }
+  if ('endpoint' in config) {
+    return hasText(config.endpoint) && hasText(config.accessKeyId) && hasText(config.accessKeySecret);
+  }
+  return hasText(config.region) && hasText(config.accessKeyId) && hasText(config.accessKeySecret);
+}
+
+/** 归档额外保留天数：非法/非正回落 90，上限 365；保存校验负责拒绝越界。 */
+function clampArchiveRetentionDays(raw: string | null | undefined): number {
+  if (!hasText(raw)) return DEFAULT_BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS;
+  const days = Number(raw);
+  return Number.isInteger(days) && days > 0
+    ? Math.min(days, 365)
+    : DEFAULT_BROWSER_REPLAY_ARCHIVE_EXTRA_RETENTION_DAYS;
+}
+
 function optBool(raw: string | null, fallback: boolean): boolean {
   if (raw == null) return fallback;
   // 与 validateValue 的开关校验口径一致（大小写不敏感），避免 'True' 能写入却被回落成默认值
@@ -1266,6 +1497,20 @@ function optNonNegativeInt(raw: string | null, fallback: number): number {
   if (!hasText(raw)) return fallback;
   const parsed = Number(raw);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/** 清理时效类配置（V202）：允许 0=关闭该类清理；非法回落 7；上限 365 天防误设超大留存。 */
+function clampCleanupDays(raw: string | null): number {
+  return Math.min(optNonNegativeInt(raw, 7), 365);
+}
+
+/**
+ * 正整数区间防呆（2026-11-30 播报参数）：非正整数/非法值回落默认，再 clamp 到 [min, max]。
+ * settings 写入侧只校验正整数（HARNESS_INT_KEYS），区间收拢在读取侧——运维写 0/负数/超界值
+ * 不会把执行打到异常区间，而是按最近的合法值运行。
+ */
+function clampRoundedInt(raw: string | null, fallback: number, min: number, max: number): number {
+  return Math.min(Math.max(optPositiveInt(raw, fallback), min), max);
 }
 
 function optRatio(raw: string | null, fallback: number): number {

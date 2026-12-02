@@ -117,6 +117,7 @@ export class HarnessService {
      * owner=跟随会话归属（应急回退）。唯一分叉点，仅影响 buildContext 的 runtimeUserId 计算。
      */
     private readonly runtimeIdentityMode: 'execution' | 'owner' = 'execution',
+    private readonly progressNoteSettings?: { loadProgressNoteConfig(): Promise<{ silentRounds: number; cooldownRounds: number; maxPerExecution: number } | null> } | null,
   ) {}
 
   /** 运行身份（技术方案 2026-11-04 §5.2）：execution 下为本次发言者，owner 下为会话归属。 */
@@ -525,6 +526,14 @@ export class HarnessService {
 
     const effectiveConfig = this.resolveCompactionConfig(agent);
     context.compactionConfig = effectiveConfig;
+    const progressNoteExcluded = session.sessionType === 'SUBAGENT' || session.source === 'weixin';
+    const progressNoteConfig = progressNoteExcluded
+      ? null
+      : (await this.progressNoteSettings?.loadProgressNoteConfig().catch((e) => {
+          harnessLog('warn', `[progress-note] config load failed for session ${sessionId}: ${(e as Error).message}`);
+          return null;
+        })) ?? null;
+    context.progressNote = progressNoteConfig == null ? null : { enabled: true, ...progressNoteConfig };
     const compactionRecord = await this.sessionCompactionService.loadValidated(sessionId);
     const boundary = this.sessionCompactionService.boundaryOf(compactionRecord);
     const summary = compactionRecord?.summaryText ?? null;

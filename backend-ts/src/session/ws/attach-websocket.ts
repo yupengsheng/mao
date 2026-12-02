@@ -5,6 +5,7 @@ import type { WsSocket } from './streaming-ws-registry.js';
 import { WS_OPEN } from './streaming-ws-registry.js';
 import type { TerminalSocket, TerminalWsHandler } from '../../harness/terminal/terminal-ws-handler.js';
 import { resolveIp } from '../../audit/audit.interceptor.js';
+import { startWsIdleWatch } from './ws-idle-watch.js';
 
 export interface AttachWebSocketDeps {
   handler: StreamingWsHandler;
@@ -16,7 +17,9 @@ export interface AttachWebSocketDeps {
 export async function attachWebSocket(app: FastifyInstance, deps: AttachWebSocketDeps): Promise<void> {
   await app.register(websocket, {
     options: {
-      maxPayload: 1024 * 1024,
+      // 浏览器直播超清 JPEG 上限 2 MiB；二进制帧仅加 12 字节头，legacy JSON
+      // 还需 base64 膨胀，故共享 WebSocket 插件统一留 4 MiB。
+      maxPayload: 4 * 1024 * 1024,
     },
   });
   const idleTimeoutMs = deps.idleTimeoutMs ?? 90_000;
@@ -26,7 +29,7 @@ export async function attachWebSocket(app: FastifyInstance, deps: AttachWebSocke
     const wrapped: WsSocket = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       get readyState() { return socket.readyState === socket.OPEN ? WS_OPEN : socket.readyState; },
-      send(data: string) { socket.send(data); },
+      send(data: string | Buffer) { socket.send(data); },
       close(code?: number, reason?: string) { socket.close(code, reason); },
     };
     let lastActivity = Date.now();
@@ -35,21 +38,26 @@ export async function attachWebSocket(app: FastifyInstance, deps: AttachWebSocke
         socket.close(1001, 'idle timeout');
       }
     }, 15_000);
-    socket.on('message', (raw: Buffer | string) => {
+    const idleWatch = startWsIdleWatch(socket, { idleTimeoutMs });
+    socket.on('message', (raw: Buffer | string, isBinary?: boolean) => {
       lastActivity = Date.now();
+      idleWatch.noteActivity();
+      if (isBinary === true) {
+        deps.handler.processBinaryMessage(wrapped, typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw);
+        return;
+      }
       const text = typeof raw === 'string' ? raw : raw.toString('utf8');
       // 处理顺序由 handler 内部按连接串行保证（首帧 auth 含异步查库），这里不 await 以免阻塞收包
       void deps.handler.handleTextMessage(wrapped, text);
     });
     socket.on('close', () => {
-      clearInterval(idleTimer);
+      idleWatch.stop();
       deps.handler.afterConnectionClosed(wrapped);
     });
     socket.on('error', () => {
-      clearInterval(idleTimer);
+      idleWatch.stop();
       deps.handler.handleTransportError(wrapped);
     });
-    socket.on('pong', () => { lastActivity = Date.now(); });
   });
 
   // 云端终端通道：必须与 /ws/stream 同 scope 且在 register(websocket) 之后声明

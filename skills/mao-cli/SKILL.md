@@ -20,6 +20,8 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 三级 Shell 环境变量（系统 / 用户 / 工作区） | [reference/env.md](reference/env.md) |
 | 管理后台怎么用 / Agent 头像与分组编辑 / 提示词版本与回滚 | [reference/admin.md](reference/admin.md) |
 | 桌面 Web 端（任务、工作区、终端、通知、渠道绑定、我的用量抽屉等） | [reference/desktop.md](reference/desktop.md) |
+| 浏览器回放 / browser-live 录制、播放与对象存储归档 | [reference/browser-replay.md](reference/browser-replay.md) |
+| 执行进展播报、LLM `session_progress` 流水与多通道展示 | [reference/desktop.md](reference/desktop.md)、[reference/llm-call.md](reference/llm-call.md)、[reference/feishu-bot.md](reference/feishu-bot.md) |
 | 长期记忆（个人维护、后台跨用户管理、系统淘汰与主动忽略） | [reference/memory.md](reference/memory.md) |
 | 团队经验库独立页面、筛选与 Markdown 阅读 | [reference/agent.md](reference/agent.md)、[reference/admin.md](reference/admin.md) |
 | 个人与系统默认 Git 凭据、Agent 凭据域限制 | [reference/git.md](reference/git.md) |

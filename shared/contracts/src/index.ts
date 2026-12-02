@@ -39,6 +39,8 @@ export type {
 export type { SignalCompareMode, SignalProbeType, SignalWatcherStatus, SignalTriggerMode, SignalWatcherWarning, SignalWhenChangeInput, SignalCheckDetailInput } from './signal';
 export { SIGNAL_SNIPPET_MAX_CHARS, truncateSignalSnippet, formatSignalChangeValue, formatSignalCheckDetail } from './signal';
 export type { PageReadToolName, PageWriteToolName } from './page';
+export type { OnboardingState, ReadinessVO, OnboardingCompleteInput } from './readiness';
+export type { StorageMode, UploadTicketVO } from './storage';
 export type { MemoryScope, MemoryStatus, MemorySource } from './memory';
 export type { ApprovalRuleType, ApprovalRuleScope, ApprovalHint } from './approval-rule';
 export type { FeedbackReason, FeedbackSource, FeedbackStatus } from './feedback';
@@ -48,7 +50,7 @@ export type { UserInfoVO, LoginVO } from './user';
 export type { ModelVO, ModelPageResult, ModelListFilter, ClientImpersonation, ApiProtocol } from './model';
 export type { ExperienceVO, SuggestedQuestionVO, AgentVO, AgentAvatarUploadVO } from './agent';
 export type { WeixinPreferenceVO, TaskPanelPreferenceState } from './preference';
-export type { OnboardingState, ReadinessVO, OnboardingCompleteInput } from './readiness';
+export type { BrowserReplayStorage, ReplayFrameMeta, ReplayManifest, ReplaySummary, ReplayTimeline, BrowserReplayListItem, BrowserReplayListResult } from './browser-replay';
 export type { BudgetScope, BudgetLimitType, BudgetAction, BudgetStatus, MyBudgetItemVO, MyBudgetsVO } from './budget';
 export type { AuditLog, AuditListFilter } from './audit';
 export type { MessageSearchGroup, MessageSearchHit, MessageSearchResult, SessionSource } from './session';
@@ -95,4 +97,31 @@ export type {
   EmbedCreateSessionRequest,
   EmbedSessionPage,
   EmbedMessageVO,
+  WsRunnerConnectedData,
+  BrowserLiveStopReason,
+  BrowserLiveStartedData,
+  BrowserFrameData,
+  BrowserFrameMeta,
+  BrowserFrameMetaEventData,
+  BrowserLiveStoppedData,
+  WsRunnerAuthFrame,
+  WsRunnerEventFrame,
+  WsRunnerStopFrame,
+  WsBrowserLiveStopFrame,
+  WsBrowserLiveInputFrame,
+  WsRunnerInputFrame,
+  WsBrowserLiveQualityFrame,
+  WsRunnerQualityFrame,
+  WsBrowserLiveWatchFrame,
+  WsRunnerSuspendFrame,
+  WsBrowserLiveAbsentFrame,
+  BrowserLiveCapability,
+  BrowserFrameBinary,
+  BrowserInputEvent,
+  BrowserTouchPoint,
+  BrowserInputBatch,
+  BrowserQualityLevel,
+  BrowserFpsLevel,
+  BrowserQualityControl,
 } from './ws';
+export { encodeBrowserFrameBinary, decodeBrowserFrameBinary } from './ws';

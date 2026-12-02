@@ -27,6 +27,18 @@ export class SessionActivityRepository {
   }
 
   /**
+   * 按类型取会话活动行（2026-11-30 播报历史 §3.7）：id 倒序取最近 limit 条。
+   * 与 selectBySessionAll 的区别是带 type 过滤与 limit——播报按执行次数累积，
+   * 消息首屏只要最近一批；不混入工具活动行。
+   */
+  selectBySessionAndType(sessionId: number, type: string, limit: number): Promise<SessionActivity[]> {
+    return this.db.query<SessionActivity>(
+      `SELECT * FROM session_activity WHERE session_id = ? AND type = ? ORDER BY id DESC LIMIT ?`,
+      [sessionId, type, limit],
+    );
+  }
+
+  /**
    * run 轨迹用：会话全部活动行（id 升序）。
    * 归属以 tool_call_id 配现存消息为准，异步插入可能晚于下一条用户消息，
    * 因此不能按 created_at 窗口裁剪；行数随会话规模增长，P1 接受整表拉取。

@@ -1,6 +1,6 @@
 import type { ChatRequest, ChatUsage, ToolCall } from '../llm/chat-request.js';
 import type { ToolCallResultMeta } from '../tool/tool-result.js';
-import type { AgentEventListener } from './agent-event-listener.js';
+import type { AgentEventListener, ProgressNote } from './agent-event-listener.js';
 import type { ContextManifest } from './context-manifest.js';
 import { harnessLog } from '../log.js';
 
@@ -66,6 +66,9 @@ export class CompositeAgentEventListener implements AgentEventListener {
   }
   onThinkingDelta(delta: string): void {
     this.forEach('onThinkingDelta', (l) => l.onThinkingDelta?.(delta));
+  }
+  onProgressNote(note: ProgressNote): void {
+    this.forEach('onProgressNote', (l) => l.onProgressNote?.(note));
   }
   onLlmWaiting(phase: string, elapsedSeconds: number): void {
     this.forEach('onLlmWaiting', (l) => l.onLlmWaiting?.(phase, elapsedSeconds));

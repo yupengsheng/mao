@@ -108,6 +108,17 @@ export class AgentExecutionContext {
    * 压缩前后都为 null 会让 resetFrom 被跳过，运行时 streak 与重放结果分叉。
    */
   noProgressEpoch = 0;
+  /**
+   * 执行进展播报配置（技术方案 2026-11-30 §3.4）：buildContext 时从 system_setting 快照，
+   * 执行中不改（admin 改完下一轮会话生效）。null = 全局关闭或渠道门禁命中（微信 /
+   * 子代理）——agent-loop 见 null 即整个机制短路，连状态机都不建。
+   */
+  progressNote?: {
+    enabled: boolean;
+    silentRounds: number;
+    cooldownRounds: number;
+    maxPerExecution: number;
+  } | null;
   /** 当前任务台账的请求期 notice；null 表示没有可注入的待办状态，不落库。 */
   todoStateNotice: string | null = null;
   agentsMdContent?: string | null;

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { handleError } from '../common/http-error.js';
 import { registerSessionRoutes } from './session.routes.js';
 import { registerAdminSessionRoutes } from './admin-session.routes.js';
-import { registerOssRoutes } from '../oss/oss.routes.js';
+import { registerUploadTicketRoutes } from '../upload/upload-ticket.routes.js';
 import type { SessionService } from './session.service.js';
 import type { ActivityService } from './activity.service.js';
 import type { MessageQueueService } from './message-queue.service.js';
@@ -12,10 +12,9 @@ import type { SessionCompactionService } from './session-compaction.service.js';
 import type { RunTraceService } from './run-trace.service.js';
 import type { RunTraceRecordService } from './run-trace-record.service.js';
 import type { SessionTodoRepository, SubagentExecutionRepository } from './activity.repository.js';
-import type { AgentLookup, LlmModelLookup, UserLookup } from './types.js';
-import type { ExecutionWaitQueryStore } from '../task/execution-wait.repository.js';
+import type { AgentLookup, LlmModelLookup, LocalWorkspaceSummaryRow, UserLookup } from './types.js';
 import type { PathSandbox } from '../harness/safety/path-sandbox.js';
-import type { OssStsService } from '../oss/oss-sts.service.js';
+import type { UploadTicketService } from '../upload/upload-ticket.service.js';
 import { useTmpDir } from '../testing/tmp-dir.js';
 import { InFlightToolRegistry } from '../harness/core/in-flight-tool-registry.js';
 import { join } from 'node:path';
@@ -40,13 +39,10 @@ function session(overrides: Record<string, unknown> = {}) {
 describe('session and admin routes', () => {
   async function app(options: {
     participated?: boolean;
-    sessionOverrides?: Record<string, unknown>;
-    descendantsByRoots?: Map<number, ReturnType<typeof session>[]>;
-    approvalCounts?: Map<number, number>;
-    questionCounts?: Map<number, number>;
-    executionWaitRepository?: ExecutionWaitQueryStore | null;
     hasDeviceConnection?: (userId: number, deviceId: string) => boolean;
     getExecutorClientType?: (userId: number, deviceId: string) => string | null;
+    getTerminalHost?: (userId: number, deviceId: string) => string | null;
+    localWorkspaceRows?: LocalWorkspaceSummaryRow[];
   } = {}) {
     const fastify = Fastify();
     fastify.setErrorHandler(handleError);
@@ -55,18 +51,19 @@ describe('session and admin routes', () => {
       done();
     });
     const sessionService = {
-      createSession: vi.fn(async () => session(options.sessionOverrides)),
-      getSession: vi.fn(async () => session(options.sessionOverrides)),
-      listSessions: vi.fn(async () => [session(options.sessionOverrides)]),
+      createSession: vi.fn(async () => session()),
+      getSession: vi.fn(async () => session()),
+      listSessions: vi.fn(async () => [session()]),
+      listLocalWorkspaceSummaries: vi.fn(async () => options.localWorkspaceRows ?? []),
       listSessionGroups: vi.fn(async () => []),
       listSessionsByGroup: vi.fn(),
       listSessionsByFilter: vi.fn(async () => ({ items: [session({ source: 'embed' })], total: 1, offset: 0, limit: 20, hasMore: false })),
       markSessionSource: vi.fn(async () => session({ source: 'embed' })),
-      searchMessages: vi.fn(async () => ({ items: [], total: 0, page: 1, size: 20, path: 'LIKE' })),
+      searchMessages: vi.fn(async () => ({ items: [], truncated: false })),
       listSessionsForDashboard: vi.fn(async () => ({ running: [], recent: [] })),
       listSideTaskSessions: vi.fn(async () => []),
       listDescendantSideTaskSessions: vi.fn(async () => []),
-      listDescendantSideTaskSessionsByRoots: vi.fn(async () => options.descendantsByRoots ?? new Map()),
+      listDescendantSideTaskSessionsByRoots: vi.fn(async () => new Map()),
       listSubagentSessionsWithSideTasks: vi.fn(async () => []),
       deleteSession: vi.fn(),
       promoteSideTaskToMainSession: vi.fn(async () => session({ id: 2, sessionType: 'NORMAL', parentSessionId: null })),
@@ -122,11 +119,16 @@ describe('session and admin routes', () => {
         tokenCount: 12, createdAt: '2026-10-22 10:00:00', updatedAt: '2026-10-22 10:00:00', edited: false,
       })),
     };
+    const activityService = {
+      listBySession: vi.fn(async () => []),
+      // 执行进展播报历史（2026-11-30）：仓库按 id 倒序取，路由反转为升序下发
+      listProgressNotes: vi.fn(async () => [] as Array<Record<string, unknown>>),
+    } as unknown as ActivityService;
     registerSessionRoutes(fastify, {
       sessionService,
       agentLookup,
       modelLookup,
-      activityService: { listBySession: vi.fn(async () => []) } as unknown as ActivityService,
+      activityService,
       todoRepo: {
         listBySession: vi.fn(async () => []),
         resetInProgressExcept: vi.fn(),
@@ -140,15 +142,10 @@ describe('session and admin routes', () => {
       sessionCompactionService: compactionRecordService as unknown as SessionCompactionService,
       runTraceService: runTraceService as unknown as RunTraceService,
       runTraceRecordService: runTraceRecordService as unknown as RunTraceRecordService,
-      approvalRegistry: { countForSessionIds: vi.fn(() => options.approvalCounts ?? new Map()) },
-      askUserQuestionsRegistry: {
-        countPendingBySessionIds: vi.fn(() => options.questionCounts ?? new Map()),
-        getPendingForSession: vi.fn(() => []),
-      },
-      executionWaitRepository: options.executionWaitRepository,
       existsSessionUnderWorkspace: vi.fn(async () => options.participated ?? false),
       hasDeviceConnection: options.hasDeviceConnection,
       getExecutorClientType: options.getExecutorClientType,
+      getTerminalHost: options.getTerminalHost,
     });
     registerAdminSessionRoutes(fastify, {
       sessionService,
@@ -162,14 +159,16 @@ describe('session and admin routes', () => {
         getPendingForSession: vi.fn(() => []),
       },
     });
-    const ossStsService = {
-      generateStsToken: vi.fn(async () => ({
-        accessKeyId: 'a', accessKeySecret: 'b', securityToken: 'c', expiration: 'e',
-        bucket: 'bucket', region: 'cn-hangzhou', uploadDir: 'uploads/',
+    const uploadTicketService = {
+      generateTicket: vi.fn(async () => ({
+        uploadUrl: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/uploads/1/1_a.png?x-oss-signature=sig',
+        key: 'uploads/1/1_a.png',
+        publicUrl: 'https://bucket.oss-cn-hangzhou.aliyuncs.com/uploads/1/1_a.png',
+        expiration: '2026-11-21T03:35:45.000Z',
       })),
-    } as unknown as OssStsService;
-    registerOssRoutes(fastify, { ossStsService });
-    return { fastify, sessionService, ossStsService, compactionEvents: compactionEventService, compactionRecordService, runTraceService, runTraceRecordService, root };
+    } as unknown as UploadTicketService;
+    registerUploadTicketRoutes(fastify, { uploadTicketService });
+    return { fastify, sessionService, uploadTicketService, compactionEvents: compactionEventService, compactionRecordService, runTraceService, runTraceRecordService, activityService, root };
   }
 
   it('covers session rest endpoints', async () => {
@@ -181,7 +180,8 @@ describe('session and admin routes', () => {
     expect((await json('POST', '/v1/sessions', { title: 't', agentId: '9' })).body.data.agentName).toBe('Coder');
     expect((await json('GET', '/v1/sessions')).body.data).toHaveLength(1);
     expect((await json('GET', '/v1/sessions/groups')).body.data.groups).toEqual([]);
-    expect((await json('GET', '/v1/sessions/search?keyword=hi')).body.data.items).toEqual([]);
+    expect((await json('GET', '/v1/sessions/search?keyword=hi&dateFrom=2026-08-01&dateTo=2026-08-07')).body.data)
+      .toEqual({ items: [], truncated: false });
     expect((await json('GET', '/v1/sessions/dashboard')).body.data.running).toEqual([]);
     const projects = await json('GET', '/v1/sessions/cloud-projects');
     expect(projects.body.data[0].name).toBe('demo');
@@ -206,7 +206,7 @@ describe('session and admin routes', () => {
     expect((await json('GET', '/v1/admin/sessions')).body.data.records[0].pendingQuestionCount).toBe(2);
     // 活跃时间窗参数原样透传给 service（默认窗口由后端兜底，显式参数优先）
     await json('GET', '/v1/admin/sessions?range=ALL&dateFrom=2026-11-01&dateTo=2026-11-06');
-    expect(vi.mocked(sessionService.listSessionsForAdmin).mock.calls.at(-1)?.[12]).toEqual({
+    expect(vi.mocked(sessionService.listSessionsForAdmin).mock.calls.at(-1)?.[10]).toEqual({
       range: 'ALL',
       dateFrom: '2026-11-01',
       dateTo: '2026-11-06',
@@ -220,100 +220,49 @@ describe('session and admin routes', () => {
     await fastify.close();
   });
 
-  it('Session 详情返回最早待处理等待，列表不返回 pendingWait', async () => {
-    const wait = {
-      id: 11,
-      sessionId: 1,
-      executionId: 'exec-1',
-      requestType: 'APPROVAL' as const,
-      requestId: 'req-1',
-      payloadSummary: '需要审批 git push',
-      expiresAt: '2026-11-05 12:00:00',
-      fencingToken: 3n,
-      expired: false,
-      recovered: true,
-    };
-    const executionWaitRepository = {
-      findEarliestPending: vi.fn(async () => wait),
-      countPendingBySessionIds: vi.fn(async () => new Map()),
-    } as unknown as ExecutionWaitQueryStore;
-    const { fastify } = await app({ executionWaitRepository });
-
-    const detail = JSON.parse((await fastify.inject({ method: 'GET', url: '/v1/sessions/1' })).body);
-    expect(detail.data.pendingWait).toEqual({
-      kind: 'APPROVAL',
-      requestId: 'req-1',
-      summary: '需要审批 git push',
-      expiresAt: '2026-11-05 12:00:00',
-      recovered: true,
-      actionable: false,
+  it('GET /sessions/search forwards explicit search filters and returns items/truncated only', async () => {
+    const { fastify, sessionService } = await app();
+    vi.mocked(sessionService.searchMessages).mockResolvedValueOnce({
+      items: [{
+        sessionId: 1, title: '登录', sessionType: 'NORMAL', parentSessionId: null, rootSessionId: 1,
+        updatedAt: '2026-08-07T10:00', phase: 'IDLE', status: 'ACTIVE', agentId: 9, agentName: 'Coder',
+        hitCount: 1, hits: [{ messageId: 5, role: 'USER', snippet: '登录失败', createdAt: '2026-08-07T10:00' }],
+      }],
+      truncated: true,
     });
-    expect(executionWaitRepository.findEarliestPending).toHaveBeenCalledWith(1);
-
-    const list = JSON.parse((await fastify.inject({ method: 'GET', url: '/v1/sessions' })).body);
-    expect(list.data[0]).not.toHaveProperty('pendingWait');
-    expect(executionWaitRepository.findEarliestPending).toHaveBeenCalledTimes(1);
-    await fastify.close();
-  });
-
-  it('等待查询异常时详情不返回 pendingWait（Jackson 兼容省略 null），不阻断会话详情', async () => {
-    const executionWaitRepository = {
-      findEarliestPending: vi.fn(async () => { throw new Error('db down'); }),
-      countPendingBySessionIds: vi.fn(async () => new Map()),
-    } as unknown as ExecutionWaitQueryStore;
-    const { fastify } = await app({ executionWaitRepository });
-
-    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/1' });
+    const res = await fastify.inject({
+      method: 'GET',
+      url: '/v1/sessions/search?keyword=%E7%99%BB%E5%BD%95&agentId=9&sessionType=SIDE_TASK&dateFrom=2026-08-01&dateTo=2026-08-07',
+    });
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
     expect(body.code).toBe(0);
-    expect(body.data).not.toHaveProperty('pendingWait');
+    expect(body.data.items[0].sessionId).toBe(1);
+    expect(body.data.truncated).toBe(true);
+    expect(body.data).not.toHaveProperty('total');
+    expect(body.data).not.toHaveProperty('page');
+    expect(body.data).not.toHaveProperty('size');
+    expect(body.data).not.toHaveProperty('path');
+    expect(sessionService.searchMessages).toHaveBeenCalledWith(7, '登录', {
+      agentId: 9, sessionType: 'SIDE_TASK', dateFrom: '2026-08-01', dateTo: '2026-08-07',
+    });
     await fastify.close();
   });
 
-  it('会话列表聚合后代等待，并对 Registry 与持久化计数逐项取 max', async () => {
-    const executionWaitRepository = {
-      findEarliestPending: vi.fn(async () => null),
-      countPendingBySessionIds: vi.fn(async () => new Map([
-        [1, { approval: 3, question: 1 }],
-        [2, { approval: 0, question: 4 }],
-      ])),
-    } as unknown as ExecutionWaitQueryStore;
-    const { fastify } = await app({
-      descendantsByRoots: new Map([[1, [session({ id: 2, sessionType: 'SIDE_TASK', parentSessionId: 1 })]]]),
-      approvalCounts: new Map([[1, 1], [2, 1]]),
-      questionCounts: new Map([[1, 2], [2, 0]]),
-      executionWaitRepository,
-    });
-
-    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions' });
-    const data = JSON.parse(res.body).data[0];
-    expect(executionWaitRepository.countPendingBySessionIds).toHaveBeenCalledWith([1, 2]);
-    expect(data.pendingApprovalCount).toBe(3);
-    expect(data.pendingQuestionCount).toBe(2);
-    expect(data.treePendingApprovalCount).toBe(3);
-    expect(data.treePendingQuestionCount).toBe(5);
-    await fastify.close();
-  });
-
-  it('持久化计数查询失败时回退 Registry，不影响列表返回', async () => {
-    const executionWaitRepository = {
-      findEarliestPending: vi.fn(async () => null),
-      countPendingBySessionIds: vi.fn(async () => { throw new Error('db down'); }),
-    } as unknown as ExecutionWaitQueryStore;
-    const { fastify } = await app({
-      approvalCounts: new Map([[1, 2]]),
-      questionCounts: new Map([[1, 1]]),
-      executionWaitRepository,
-    });
-
-    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions' });
+  it.each([
+    'keyword=hi',
+    'keyword=hi&dateFrom=2026-08-01',
+    'keyword=hi&dateTo=2026-08-07',
+  ])('GET /sessions/search forwards missing dates for service validation: %s', async (query) => {
+    const { fastify, sessionService } = await app();
+    const res = await fastify.inject({ method: 'GET', url: `/v1/sessions/search?${query}` });
     expect(res.statusCode).toBe(200);
-    const data = JSON.parse(res.body).data[0];
-    expect(data.pendingApprovalCount).toBe(2);
-    expect(data.treePendingApprovalCount).toBe(2);
-    expect(data.pendingQuestionCount).toBe(1);
-    expect(data.treePendingQuestionCount).toBe(1);
+    expect(sessionService.searchMessages).toHaveBeenCalledWith(7, 'hi', {
+      agentId: undefined,
+      sessionType: undefined,
+      dateFrom: query.includes('dateFrom=') ? '2026-08-01' : undefined,
+      dateTo: query.includes('dateTo=') ? '2026-08-07' : undefined,
+    });
     await fastify.close();
   });
 
@@ -564,6 +513,42 @@ describe('session and admin routes', () => {
     await fastify.close();
   });
 
+  it('messages first page carries progress notes in ascending order', async () => {
+    // 执行进展播报（2026-11-30 §3.7）：与 compactionEvents 同款只随首屏下发；
+    // 仓库按 id 倒序取最近 N 条，路由反转为时间升序给客户端按锚点内联。
+    const { fastify, sessionService, activityService } = await app();
+    vi.mocked(sessionService.getMessagesByRounds).mockResolvedValue({
+      messages: [{ id: 5, sessionId: 1, role: 'ASSISTANT', content: 'done', createdAt: '2026-11-30 10:01:00' }],
+      hasMore: false,
+      nextBeforeMessageId: null,
+    } as never);
+    vi.mocked(activityService.listProgressNotes).mockResolvedValue([
+      { id: 31, sessionId: 1, type: 'progress_note', summary: '正在打包', detailJson: '{"anchorMsgId":810,"round":16}', status: 'SUCCESS', createdAt: '2026-11-30 10:02:00' },
+      { id: 12, sessionId: 1, type: 'progress_note', summary: '正在编译', detailJson: '{"anchorMsgId":800,"round":15}', status: 'SUCCESS', createdAt: '2026-11-30 10:01:00' },
+    ] as never);
+    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/1/messages' });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).data.progressNotes).toEqual([
+      { id: 12, text: '正在编译', round: 15, anchorMsgId: 800, createdAt: '2026-11-30T10:01' },
+      { id: 31, text: '正在打包', round: 16, anchorMsgId: 810, createdAt: '2026-11-30T10:02' },
+    ]);
+    await fastify.close();
+  });
+
+  it('messages paging and around-window requests do not carry progress notes', async () => {
+    // 翻更早轮次 / 定位窗口时不重复带全量播报（与 compactionEvents 同口径）
+    const { fastify, sessionService, activityService } = await app();
+    vi.mocked(sessionService.getMessagesByRounds).mockResolvedValue({
+      messages: [], hasMore: true, nextBeforeMessageId: 4,
+    } as never);
+    const older = await fastify.inject({ method: 'GET', url: '/v1/sessions/1/messages?beforeMessageId=5' });
+    expect(JSON.parse(older.body).data.progressNotes).toBeUndefined();
+    const around = await fastify.inject({ method: 'GET', url: '/v1/sessions/1/messages?aroundMessageId=5' });
+    expect(JSON.parse(around.body).data.progressNotes).toBeUndefined();
+    expect(activityService.listProgressNotes).not.toHaveBeenCalled();
+    await fastify.close();
+  });
+
   it('side-tasks default keeps direct children behavior', async () => {
     const { fastify, sessionService } = await app();
     vi.mocked(sessionService.listSideTaskSessions).mockResolvedValue([session({ id: 20, parentSessionId: 1 })] as never);
@@ -783,24 +768,24 @@ describe('session and admin routes', () => {
     await fastify.close();
   });
 
-  it('issuesOssStsToken', async () => {
+  it('issuesUploadTicket', async () => {
     const { fastify } = await app();
-    const res = await fastify.inject({ method: 'POST', url: '/v1/oss/sts-token', payload: { sessionId: 1 } });
-    expect(JSON.parse(res.body).data.uploadDir).toBe('uploads/');
+    const res = await fastify.inject({ method: 'POST', url: '/v1/upload/ticket', payload: { contentType: 'image/png', fileName: 'a.png' } });
+    expect(JSON.parse(res.body).data.key).toBe('uploads/1/1_a.png');
     await fastify.close();
   });
 
   it('creates session with client-declared source and rejects unknown/system source', async () => {
     const { fastify, sessionService } = await app();
-    // 五个客户端可自报值全部放行，source 落在 createSession 的倒数第 3 个参数
-    // （其后还有 targetDeviceId / targetDeviceName）
+    // 五个客户端可自报值全部放行，source 落在 createSession 的第 16 参
+    // （第 17/18 参是 LOCAL 执行端绑定 targetDeviceId / targetDeviceName）
     for (const source of ['web', 'embed', 'desktop', 'cli', 'android']) {
       const created = JSON.parse((await fastify.inject({
         method: 'POST', url: '/v1/sessions', payload: { title: 't', agentId: 9, source },
       })).body);
       expect(created.code, `source=${source}`).toBe(0);
     }
-    expect(vi.mocked(sessionService.createSession).mock.calls.map((args) => args[args.length - 3]))
+    expect(vi.mocked(sessionService.createSession).mock.calls.map((args) => args[15]))
       .toEqual(['web', 'embed', 'desktop', 'cli', 'android']);
     // 未知值 / 系统来源仍拒绝：系统来源只能由各通道内部调用方写入
     // （否则可把会话伪造进「信号哨兵」等分组，防伪造分组归属）
@@ -811,28 +796,6 @@ describe('session and admin routes', () => {
       expect(bad.code, `source=${source} 应被拒`).toBe(2001);
     }
     expect(vi.mocked(sessionService.createSession).mock.calls).toHaveLength(5);
-    await fastify.close();
-  });
-
-  it('binds LOCAL target device on create and rejects invalid ids', async () => {
-    const { fastify, sessionService } = await app();
-    const ok = JSON.parse((await fastify.inject({
-      method: 'POST', url: '/v1/sessions', payload: {
-        title: 't', agentId: 9, executionMode: 'LOCAL', targetDeviceId: 'dev-a_1', targetDeviceName: '  Mac  ',
-      },
-    })).body);
-    expect(ok.code).toBe(0);
-    const args = vi.mocked(sessionService.createSession).mock.calls[0];
-    expect(args[16]).toBe('dev-a_1');
-    expect(args[17]).toBe('Mac');
-
-    for (const targetDeviceId of ['bad id!', 'x'.repeat(65)]) {
-      const bad = JSON.parse((await fastify.inject({
-        method: 'POST', url: '/v1/sessions', payload: { title: 't', agentId: 9, targetDeviceId },
-      })).body);
-      expect(bad.code, `targetDeviceId=${targetDeviceId}`).toBe(2001);
-    }
-    expect(vi.mocked(sessionService.createSession).mock.calls).toHaveLength(1);
     await fastify.close();
   });
 
@@ -1093,6 +1056,59 @@ describe('session and admin routes', () => {
     expect((await jsonRejected(join(rejected.root, '7', 'my-ws'))).body.code).toBe(0);
     await rejected.fastify.close();
   });
+
+  // 桌面端/CLI 创建 LOCAL 会话时绑定本机设备（技术方案 2026-11-05 §4.1-1/§4.1-7）。
+  it('POST /sessions 透传并回显 LOCAL 目标设备绑定；空白值归 null', async () => {
+    const { fastify, sessionService } = await app();
+    vi.mocked(sessionService.createSession).mockResolvedValueOnce(session({
+      executionMode: 'LOCAL', targetDeviceId: 'dev-a', targetDeviceName: 'Mac A',
+    }) as never);
+
+    const res = await fastify.inject({
+      method: 'POST', url: '/v1/sessions',
+      payload: {
+        title: 't', agentId: '9', executionMode: 'LOCAL', platform: 'darwin',
+        targetDeviceId: 'dev-a', targetDeviceName: '  Mac A  ',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.code).toBe(0);
+    expect(body.data.targetDeviceId).toBe('dev-a');
+    expect(body.data.targetDeviceName).toBe('Mac A');
+    // 未注入在线判定回调：null 按 Jackson 口径省略（前端按缺省不展示）
+    expect(body.data.targetDeviceOnline).toBeUndefined();
+    const args = vi.mocked(sessionService.createSession).mock.calls.at(-1)!;
+    expect(args[16]).toBe('dev-a');
+    expect(args[17]).toBe('Mac A');
+
+    // 空设备 ID / 空白设备名：归 null（视为未提供）
+    await fastify.inject({
+      method: 'POST', url: '/v1/sessions',
+      payload: { title: 't', agentId: '9', executionMode: 'LOCAL', targetDeviceId: '', targetDeviceName: '   ' },
+    });
+    const blankArgs = vi.mocked(sessionService.createSession).mock.calls.at(-1)!;
+    expect(blankArgs[16]).toBeNull();
+    expect(blankArgs[17]).toBeNull();
+    await fastify.close();
+  });
+
+  it('POST /sessions 拒绝非法 targetDeviceId 与超长 targetDeviceName', async () => {
+    const { fastify, sessionService } = await app();
+    const post = (payload: object) => fastify.inject({ method: 'POST', url: '/v1/sessions', payload });
+
+    for (const bad of ['dev/a', 'dev a', 'a'.repeat(65), '设备-1']) {
+      const res = await post({ title: 't', agentId: '9', executionMode: 'LOCAL', targetDeviceId: bad });
+      expect(JSON.parse(res.body).code).toBe(2001);
+    }
+    const longName = await post({
+      title: 't', agentId: '9', executionMode: 'LOCAL', targetDeviceId: 'dev-a', targetDeviceName: 'x'.repeat(129),
+    });
+    expect(JSON.parse(longName.body).code).toBe(2001);
+    expect(sessionService.createSession).not.toHaveBeenCalled();
+    await fastify.close();
+  });
+
   it('GET /sessions/:id 回显 targetDeviceOnline：在线 true / 离线 false / 未绑定与未注入 null', async () => {
     const online = await app({ hasDeviceConnection: (_uid, deviceId) => deviceId === 'dev-a' });
     const get = () => online.fastify.inject({ method: 'GET', url: '/v1/sessions/1' });
@@ -1119,6 +1135,130 @@ describe('session and admin routes', () => {
     const res = await plain.fastify.inject({ method: 'GET', url: '/v1/sessions/1' });
     expect(JSON.parse(res.body).data.targetDeviceOnline).toBeUndefined();
     await plain.fastify.close();
+  });
+
+  it('GET /sessions/:id 回显 terminalHost：设备在线且有主机 → 值；离线 / 未绑定 → null（P2-15）', async () => {
+    const { fastify, sessionService } = await app({
+      hasDeviceConnection: (_uid, deviceId) => deviceId === 'dev-a',
+      getTerminalHost: (_uid, deviceId) => (deviceId === 'dev-a' ? 'enabled' : null),
+    });
+    const get = () => fastify.inject({ method: 'GET', url: '/v1/sessions/1' });
+
+    // 在线 + 主机 enabled：快照带值
+    vi.mocked(sessionService.getSession).mockResolvedValueOnce(
+      session({ executionMode: 'LOCAL', targetDeviceId: 'dev-a' }) as never,
+    );
+    expect(JSON.parse((await get()).body).data.terminalHost).toBe('enabled');
+
+    // 设备离线（hasDeviceConnection false）：强制 null；JSON 序列化按 Jackson 口径省略 null 字段
+    vi.mocked(sessionService.getSession).mockResolvedValueOnce(
+      session({ executionMode: 'LOCAL', targetDeviceId: 'dev-b' }) as never,
+    );
+    expect(JSON.parse((await get()).body).data).not.toHaveProperty('terminalHost');
+
+    // 未绑定：同样省略
+    vi.mocked(sessionService.getSession).mockResolvedValueOnce(session({ executionMode: 'LOCAL' }) as never);
+    expect(JSON.parse((await get()).body).data).not.toHaveProperty('terminalHost');
+    await fastify.close();
+
+    // 未注入回调（非 WS 装配场景）：字段缺省
+    const plain = await app();
+    vi.mocked(plain.sessionService.getSession).mockResolvedValueOnce(
+      session({ executionMode: 'LOCAL', targetDeviceId: 'dev-a' }) as never,
+    );
+    const res = await plain.fastify.inject({ method: 'GET', url: '/v1/sessions/1' });
+    expect(JSON.parse(res.body).data.terminalHost).toBeUndefined();
+    await plain.fastify.close();
+  });
+
+  it('GET /sessions/local-workspaces 聚合条目：路径尾段 / 设备沿用 / 在线三态 / isGit 归一；路由先于 :id 匹配', async () => {
+    const rows: LocalWorkspaceSummaryRow[] = [
+      {
+        workspace: 'D:\\code\\proj-a',
+        sessionCount: 3,
+        activeSessions: 2,
+        archivedSessions: 1,
+        lastActiveAt: '2026-11-17 10:00:00',
+        targetDeviceId: 'dev-a',
+        targetDeviceName: 'DEV-A',
+        platform: 'win32',
+        shellPath: 'powershell.exe',
+        osVersion: '11',
+        isGit: 1,
+      },
+      {
+        workspace: '/home/u/proj-b',
+        sessionCount: 1,
+        activeSessions: 0,
+        archivedSessions: 1,
+        lastActiveAt: '2026-11-16 09:00:00',
+        targetDeviceId: null,
+        targetDeviceName: null,
+        platform: 'darwin',
+        shellPath: '/bin/zsh',
+        osVersion: '15',
+        isGit: null,
+      },
+    ];
+    const { fastify, sessionService } = await app({
+      hasDeviceConnection: (_uid, deviceId) => deviceId === 'dev-a',
+      getExecutorClientType: (_uid, deviceId) => (deviceId === 'dev-a' ? 'electron' : null),
+      localWorkspaceRows: rows,
+    });
+    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/local-workspaces' });
+    expect(res.statusCode).toBe(200);
+    const data = JSON.parse(res.body).data;
+    // 路由顺序回归：聚合端点命中静态段，未落进 /sessions/:id（getSession 未被调用）
+    expect(sessionService.getSession).not.toHaveBeenCalled();
+    expect(vi.mocked(sessionService.listLocalWorkspaceSummaries).mock.calls[0]).toEqual([7]);
+    expect(data).toHaveLength(2);
+    expect(data[0].workspace).toBe('D:\\code\\proj-a');
+    expect(data[0].name).toBe('proj-a');
+    expect(data[0].sessionCount).toBe(3);
+    expect(data[0].activeSessions).toBe(2);
+    expect(data[0].archivedSessions).toBe(1);
+    expect(data[0].lastActiveAt).toBe('2026-11-17 10:00:00');
+    expect(data[0].targetDeviceId).toBe('dev-a');
+    expect(data[0].targetDeviceName).toBe('DEV-A');
+    expect(data[0].targetDeviceOnline).toBe(true);
+    expect(data[0].executorClientType).toBe('electron');
+    expect(data[0].platform).toBe('win32');
+    expect(data[0].shell).toBe('powershell.exe');
+    expect(data[0].osVersion).toBe('11');
+    expect(data[0].isGit).toBe(true);
+    // 未绑定工作区：设备 / 在线 / 执行端类型为空（序列化省略 null 字段），环境快照仍随代表会话带出
+    expect(data[1].targetDeviceId ?? null).toBeNull();
+    expect(data[1].targetDeviceOnline).toBeUndefined();
+    expect(data[1].executorClientType).toBeUndefined();
+    expect(data[1].isGit).toBeUndefined();
+    expect(data[1].platform).toBe('darwin');
+    expect(data[1].name).toBe('proj-b');
+    await fastify.close();
+  });
+
+  it('GET /sessions/local-workspaces 未注入设备回调：在线态缺省，条目仍返回', async () => {
+    const { fastify } = await app({
+      localWorkspaceRows: [{
+        workspace: '/home/u/proj-c',
+        sessionCount: 1,
+        activeSessions: 1,
+        archivedSessions: 0,
+        lastActiveAt: '2026-11-15 08:00:00',
+        targetDeviceId: 'dev-c',
+        targetDeviceName: null,
+        platform: null,
+        shellPath: null,
+        osVersion: null,
+        isGit: 0,
+      }],
+    });
+    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/local-workspaces' });
+    const data = JSON.parse(res.body).data;
+    expect(data).toHaveLength(1);
+    expect(data[0].targetDeviceId).toBe('dev-c');
+    expect(data[0].targetDeviceOnline).toBeUndefined();
+    expect(data[0].isGit).toBe(false);
+    await fastify.close();
   });
 
   it('GET /sessions/:id 回显 executorClientType：执行连接一致，离线/未绑定/未注入缺省', async () => {
@@ -1155,5 +1295,4 @@ describe('session and admin routes', () => {
     expect(JSON.parse(res.body).data.executorClientType).toBeUndefined();
     await plain.fastify.close();
   });
-
 });

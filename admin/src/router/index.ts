@@ -34,7 +34,7 @@ const routes: RouteRecordRaw[] = [
         path: 'experience',
         name: 'ExperienceLibrary',
         component: () => import('../views/experience/ExperienceLibraryView.vue'),
-        meta: { title: '团队经验库', keepAlive: true, permission: 'agent:read' }
+        meta: { title: '经验库管理', keepAlive: true, permission: 'agent:read' }
       },
       {
         path: 'models',
@@ -65,6 +65,13 @@ const routes: RouteRecordRaw[] = [
         name: 'Sessions',
         component: () => import('../views/session/SessionListView.vue'),
         meta: { title: '会话管理', keepAlive: true, permission: 'session:read' }
+      },
+      {
+        // 跨会话浏览器回放入口（技术方案 2026-11-27 §5.1）：复用 session:read，LOCAL 录制不可见
+        path: 'browser-replays',
+        name: 'BrowserReplays',
+        component: () => import('../views/session/BrowserReplayListView.vue'),
+        meta: { title: '浏览器回放', keepAlive: true, permission: 'session:read' }
       },
       {
         path: 'roles',
@@ -134,9 +141,9 @@ const routes: RouteRecordRaw[] = [
       },
       {
         path: 'memory',
-        name: 'MemoryAudit',
-        component: () => import('../views/memory/MemoryAuditView.vue'),
-        meta: { title: '用户记忆', keepAlive: true, permission: 'memory:read' }
+        name: 'MemoryManage',
+        component: () => import('../views/memory/MemoryManageView.vue'),
+        meta: { title: '记忆管理', keepAlive: true, permission: 'memory:read' }
       },
       {
         path: 'scheduled-tasks',
@@ -246,9 +253,10 @@ router.beforeEach(async (to, _from, next) => {
     if (!menuStore.loaded) await menuStore.fetch()
     // 「/」与 404 兜底的静态 redirect 都会先解析成 /analytics：此时按首页降级链改落到首个可见有权限页，
     // 避免隐藏「用量分析」后登录 / 访问根地址仍落在被隐藏页面。用户主动输入 /analytics 没有
-    // redirectedFrom，保持可达——隐藏 ≠ 收权。
+    // redirectedFrom，保持可达——隐藏 ≠ 收权（D8）。
     if (to.path === '/analytics' && to.redirectedFrom && menuStore.isHidden('/analytics')) {
-      next(pickHomePath((p) => authStore.hasPermission(p), (i) => menuStore.isHidden(i)))
+      const home = pickHomePath((p) => authStore.hasPermission(p), (i) => menuStore.isHidden(i))
+      next(home)
       return
     }
     if (permission && !authStore.hasPermission(permission)) {

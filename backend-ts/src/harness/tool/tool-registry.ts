@@ -40,9 +40,9 @@ import { DumpUserMessagesTool } from './impl/dump-user-messages-tool.js';
 import { GenerateImageTool } from './impl/generate-image-tool.js';
 import { EditImageTool } from './impl/edit-image-tool.js';
 import { TaskCreateTool, TaskDeleteTool, TaskListTool, TaskUpdateTool } from './impl/task-tools.js';
-import { CreateSignalWatcherTool, ListSignalWatchersTool, type SignalWatcherServiceRef } from './impl/signal-watcher-tools.js';
 import {
   CreateScheduledTaskTool, DeleteScheduledTaskTool, ListScheduledTasksTool, UpdateScheduledTaskTool,
+  type SignalWatcherServiceRef,
 } from './impl/scheduled-task-tools.js';
 import { SendWechatFileTool, SendWechatImageTool } from './impl/wechat-tools.js';
 import { FeishuDownloadFileTool, ReadFeishuDocTool, SendFeishuFileTool, SendFeishuImageTool } from './impl/feishu-tools.js';
@@ -174,12 +174,8 @@ export function createDefaultToolRegistry(deps: DefaultToolRegistryDeps): ToolRe
     new TaskListTool(deps.sessionTodoMapper),
     new TaskUpdateTool(deps.sessionTodoMapper),
     new TaskDeleteTool(deps.sessionTodoMapper),
-    ...(deps.getSignalWatcherService != null ? [
-      new ListSignalWatchersTool(deps.getSignalWatcherService, deps.sessionService),
-      new CreateSignalWatcherTool(deps.getSignalWatcherService, deps.sessionService),
-    ] : []),
     new CreateScheduledTaskTool(deps.scheduledTaskService, deps.sessionService),
-    new ListScheduledTasksTool(deps.scheduledTaskService),
+    new ListScheduledTasksTool(deps.scheduledTaskService, deps.getSignalWatcherService),
     new UpdateScheduledTaskTool(deps.scheduledTaskService),
     new DeleteScheduledTaskTool(deps.scheduledTaskService),
     new SendWechatImageTool(deps.pathSandbox, deps.weixinToolSupport, deps.weixinUploadService, deps.weixinSendService, deps.sendBytesSupport),

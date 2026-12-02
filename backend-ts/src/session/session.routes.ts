@@ -39,6 +39,7 @@ import {
   indexSubagentExecutions,
   toActivityVO,
   toCompactionEventVO,
+  toProgressNoteVO,
   toMessageVO,
   toMessageVOList,
   toQueueMessageVO,
@@ -326,16 +327,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const dateFrom = queryOptStr(request, 'dateFrom');
     const dateTo = queryOptStr(request, 'dateTo');
     const sessionType = queryOptStr(request, 'sessionType');
-    const page = queryOptInt(request, 'page');
-    const size = queryOptInt(request, 'size');
-    const result = await sessionService.searchMessages(userId, keyword, {
-      agentId,
-      dateFrom,
-      dateTo,
-      sessionType,
-      page,
-      size,
-    });
+    const result = await sessionService.searchMessages(userId, keyword, { agentId, dateFrom, dateTo, sessionType });
     return sendOk(reply, result);
   });
 
@@ -556,6 +548,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       nextBeforeMessageId: number | null;
       hasNewer?: boolean;
       compactionEvents?: ReturnType<typeof toCompactionEventVO>[];
+      progressNotes?: ReturnType<typeof toProgressNoteVO>[];
     } = {
       messages: toMessageVOList(page.messages, changesByMsg),
       hasMore: page.hasMore,
@@ -566,6 +559,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     }
     if (beforeMessageId == null && aroundMessageId == null) {
       vo.compactionEvents = (await deps.sessionCompactionEventService.listBySessionId(id)).map(toCompactionEventVO);
+      vo.progressNotes = (await deps.activityService.listProgressNotes(id)).reverse().map(toProgressNoteVO);
     }
     return sendOk(reply, vo);
   });

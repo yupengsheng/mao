@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent, ContentPart, LlmModel, LocalSkillRef, Message, MessageQueueItem, McpToolRef, Session } from '../../domain/types.js';
+import type { LeaseHandle } from '../../task/execution-lease.service.js';
 import type { TaskNotifySource } from '../task-terminal.service.js';
 import type { MessageQueueSource } from '../types.js';
 import type { ExternalEventRef } from '../../task/types.js';
@@ -67,6 +68,7 @@ import type { JwtService } from '../../crypto/jwt.service.js';
 import { contentParts, WsStreamingEventListener, type AgentEventListener, type WsListenerDeps } from './ws-streaming-event-listener.js';
 import type { StreamingWsRegistry, WsDeliveryResult, WsDeviceInfo, WsSocket } from './streaming-ws-registry.js';
 import { wsEvent } from './ws-event.js';
+import { WsRateLimiter } from './ws-rate-limiter.js';
 import { isActivePhase } from '../session-vo.js';
 import type { AgentExecutionContext } from '../../harness/core/agent-execution-context.js';
 import type { EmbedPageToolRegistry } from '../../harness/embed-page-tool-registry.js';
@@ -79,7 +81,9 @@ import type { ApprovalRequestPayload } from '../../harness/approval/approval-reg
  * 必须中文：多端（桌面 / Web / 安卓）用户可见，与同文件其它中文拒绝文案保持同一口径。
  */
 const LOCAL_CLIENT_OFFLINE_MESSAGE = '本地执行端未连接，请确保桌面客户端正在运行';
-import type { LeaseHandle } from '../../task/execution-lease.service.js';
+import type { BrowserFrameMetaEventData } from '@mao/contracts';
+import { decodeBrowserFrameBinary } from './browser-frame-binary.js';
+
 
 export interface WsHandlerDeps {
   registry: StreamingWsRegistry;
@@ -299,6 +303,9 @@ function cancelFlag(): { get(): boolean; set(v: boolean): void } {
   return { get: () => v, set: (n) => { v = n; } };
 }
 
+/** 浏览器直播事件的接收端：electron（画中画 / Tab）+ browser（Web 端 Tab 观看）；安卓不收（带宽保护）。 */
+const BROWSER_LIVE_CLIENT_TYPES = new Set(['electron', 'browser']);
+
 /**
  * 队列消费侧的回写绑定：autoConsume / 插队消费到带来源的队列行时登记，
  * 执行终态后由 settleQueuedBinding 按绑定分发回写；同时承载收件箱来源透传。
@@ -387,6 +394,21 @@ export class StreamingWsHandler {
   private readonly pendingSkillSyncs = new Map<number, { syncId: string; resolve: () => void; reject: (e: Error) => void }>();
   private readonly pendingMcpSyncs = new Map<number, { syncId: string; resolve: () => void; reject: (e: Error) => void }>();
   private readonly autoConsumingSessionIds = new Set<number>();
+  /** browser-use live sidecar connections are session-scoped and never enter the user registry. */
+  private readonly runnerSessions = new Map<number, WsSocket>();
+  private readonly runnerBindings = new Map<string, { sessionId: number; userId: number }>();
+  private readonly browserFrameRateLimiter = new WsRateLimiter(6, 12);
+  private readonly liveWatchRateLimiter = new WsRateLimiter(1, 5);
+  private readonly runnerStopForwarded = new Map<number, number>();
+  /** 当前会话仍在线的观看连接；连接断开时按 socket id 反向清账。 */
+  private readonly liveWatchers = new Map<number, Set<string>>();
+  private readonly liveWatchSocketSessions = new Map<string, Set<number>>();
+  /** 仅在 runner 已 started 的场次启用挂起门；stopped 后等下一次 started 重新武装。 */
+  private readonly liveWatchGateSessions = new Set<number>();
+  private readonly liveWatchSuspendTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly runnerSuspendState = new Map<number, boolean>();
+  private readonly liveWatchSuspendDelayMs = 8_000;
+
   /**
    * autoConsume 函数级重入保护：并发触发（WS 收尾 / IM 收尾接力 / 崩溃恢复）只放一个进入。
    * 没有它，两个调用可能都在「listPending → 占位」窗口内判定空闲、都出队造成双执行。
@@ -488,6 +510,28 @@ export class StreamingWsHandler {
   }
 
   afterConnectionClosed(session: WsSocket): void {
+    // runner 连接不参与用户侧清理（未注册进 registry；停止/兜底在此收敛）
+    const runnerBinding = this.runnerBindings.get(session.id);
+    if (runnerBinding != null) {
+      this.runnerBindings.delete(session.id);
+      if (this.runnerSessions.get(runnerBinding.sessionId) === session) {
+        this.runnerSessions.delete(runnerBinding.sessionId);
+        this.browserFrameRateLimiter.clear(String(runnerBinding.sessionId));
+        this.liveWatchGateSessions.delete(runnerBinding.sessionId);
+        this.cancelLiveWatchSuspend(runnerBinding.sessionId);
+        this.runnerSuspendState.delete(runnerBinding.sessionId);
+        const lastStopped = this.runnerStopForwarded.get(runnerBinding.sessionId);
+        this.runnerStopForwarded.delete(runnerBinding.sessionId);
+        // sidecar 非正常断开（没来得及发 stopped）：合成 runner_exit，客户端才收得了窗
+        if (lastStopped == null || Date.now() - lastStopped > 5_000) {
+          this.deps.registry.sendToClientTypes(runnerBinding.userId,
+            wsEvent('browser_live_stopped', runnerBinding.sessionId, { reason: 'runner_exit' }), BROWSER_LIVE_CLIENT_TYPES);
+        }
+      }
+      return;
+    }
+    // 观看端断开时立即撤销其会话声明；每个会话仍由统一迟滞调度决定是否挂起 runner。
+    this.clearLiveWatchForSocket(session);
     const userId = this.deps.registry.getUserId(session);
     // 设备身份必须在 unregister 前取：unregister 会清理 connectionDevice / deviceExecutors
     const deviceId = this.deps.registry.getDeviceId(session);
@@ -599,6 +643,15 @@ export class StreamingWsHandler {
     // 鉴权改为首帧 auth 消息：token 不再出现在握手 URL（避免进日志/代理记录）。
     // 未注册连接仅接受 auth 帧；其余消息 fail fast 关闭，防止无凭据占用连接。
     const userId = this.deps.registry.getUserId(session);
+    if (userId == null && type === 'runner_auth') {
+      this.handleRunnerAuth(session, root);
+      return;
+    }
+    if (userId == null && this.runnerBindings.has(session.id)) {
+      // runner 已握手：只接受直播事件帧（未知类型忽略，兼容 sidecar 先于后端升级）
+      this.handleRunnerEvent(session, type, root);
+      return;
+    }
     if (userId == null) {
       if (type !== 'auth') {
         this.deps.registry.closeConnection(session, 'Not authenticated');
@@ -619,19 +672,43 @@ export class StreamingWsHandler {
       // 页面操作能力声明：缺省/非布尔按 true（旧版 SDK 不发送该字段，行为与现状一致）。
       const pageEnabled = typeof root.pageEnabled === 'boolean' ? root.pageEnabled : true;
       const device = this.parseDevice(root);
+      const capabilities = new Set(
+        Array.isArray(root.capabilities)
+          ? root.capabilities.filter((value): value is string => typeof value === 'string' && value.length <= 64)
+          : [],
+      );
+      const clientVersion = typeof root.clientVersion === 'string' ? root.clientVersion.slice(0, 128) : null;
+      const watchIntent = root.watchIntent === true;
       // 注册前记下当前执行连接的类型：覆盖后若类型变了（桌面 ↔ mao-agent），
       // 在线态没变也要再广播一帧，横幅才能换文案。同类型互顶不发。
       const previousType = device != null ? this.currentExecutorClientType(metadata.userId, device.id) : null;
       // 注册前判定设备此前是否已有执行连接：只有「无 → 有」的跃迁才广播上线，
       // 同设备重连/多窗口覆盖不产生状态变化，不广播。
       const deviceWasOnline = device != null && this.deps.registry.hasDeviceConnection(metadata.userId, device.id);
-      this.deps.registry.register(session, metadata.userId, clientType, metadata, pageEnabled, device);
+      this.deps.registry.register(
+        session,
+        metadata.userId,
+        clientType,
+        metadata,
+        pageEnabled,
+        device,
+        capabilities,
+        clientVersion,
+        watchIntent,
+      );
       // 能力协商：声明本服务端支持审批广播 + 回声放行。旧后端不带该字段，
       // 新客户端按 false 处理（投票后立即本地放行）；每次连接重新判定，不跨重连粘滞。
       this.deps.registry.sendToConnection(
         session,
         wsEvent('connected', null, { userId: metadata.userId, approvalRelay: true }),
       );
+      // 旧客户端不会携带 watchIntent，接入已挂起的 runner 时立即恢复采集；
+      // 声明 watchIntent=true 的新客户端仅表示支持按需观看，不等于当前正在观看。
+      if (!watchIntent) {
+        for (const binding of this.runnerBindings.values()) {
+          if (binding.userId === metadata.userId) this.alignRunnerSuspendState(binding.sessionId, metadata.userId, true);
+        }
+      }
       // 非本地能力客户端自报设备不构成执行连接，不广播。
       if (device != null && !deviceWasOnline && this.deps.registry.hasDeviceConnection(metadata.userId, device.id)) {
         this.broadcastDeviceStatus(
@@ -679,9 +756,220 @@ export class StreamingWsHandler {
       case 'cancel_side_task': await this.handleCancelSideTask(userId, root); break;
       case 'retry_execution': await this.handleRetryExecution(session, userId, root); break;
       case 'compact_now': await this.handleCompactNow(userId, root); break;
+      case 'browser_live_stop': await this.handleBrowserLiveStop(userId, root); break;
+      case 'browser_live_watch': await this.handleBrowserLiveWatch(session, userId, root); break;
       case 'ping': this.deps.registry.send(userId, wsEvent('pong', null, {})); break;
       default: break;
     }
+  }
+
+  // ---------- 浏览器直播 runner（方案 2026-11-20 v2 §4.2） ----------
+
+  /**
+   * runner_auth 握手：只接受 shell JWT（MAO_TOKEN，access token 不能伪装 runner），
+   * 校验会话属主与 CLOUD 模式。成功绑定后会话至多一条 runner 连接，新连踢旧。
+   */
+  private handleRunnerAuth(session: WsSocket, root: Record<string, unknown>): void {
+    const token = typeof root.token === 'string' ? root.token : '';
+    const rawSessionId = root.sessionId;
+    const sessionId = typeof rawSessionId === 'number' ? rawSessionId : Number(rawSessionId);
+    const reject = (reason: string) => {
+      this.deps.registry.closeConnection(session, reason);
+    };
+    if (!token || !Number.isInteger(sessionId) || sessionId <= 0) {
+      reject('Invalid runner auth');
+      return;
+    }
+    const metadata = this.deps.jwtService.getAccessTokenMetadata(token);
+    if (!metadata) {
+      reject('Invalid runner token');
+      return;
+    }
+    if (this.deps.jwtService.getTokenType(token) !== 'shell') {
+      reject('Runner token must be a shell token');
+      return;
+    }
+    void (async () => {
+      const owned = await this.deps.sessionService.getSession(sessionId);
+      if (!owned || owned.userId == null || owned.userId !== metadata.userId) {
+        reject('Runner session not owned');
+        return;
+      }
+      if (owned.executionMode !== 'CLOUD') {
+        reject('Runner only for CLOUD sessions');
+        return;
+      }
+      const previous = this.runnerSessions.get(sessionId);
+      if (previous != null && previous.id !== session.id) {
+        this.runnerBindings.delete(previous.id);
+        this.deps.registry.closeConnection(previous, 'Replaced by new runner');
+      }
+      this.runnerSessions.set(sessionId, session);
+      this.runnerBindings.set(session.id, { sessionId, userId: metadata.userId });
+      this.deps.registry.sendToConnection(session, wsEvent('connected', sessionId, {
+        runner: true,
+        binaryFrames: true,
+        watchGate: true,
+      }));
+      this.liveWatchGateSessions.add(sessionId);
+      this.alignRunnerSuspendState(sessionId, metadata.userId);
+    })().catch((e) => {
+      console.error(`runner_auth failed for session ${sessionId}`, e);
+      reject('Runner auth error');
+    });
+  }
+
+  /** runner 入站直播事件：帧走 per-session 限速后转发属主（electron/browser，安卓不收）。 */
+  private handleRunnerEvent(session: WsSocket, type: string, root: Record<string, unknown>): void {
+    const binding = this.runnerBindings.get(session.id);
+    if (binding == null || this.runnerSessions.get(binding.sessionId) !== session) {
+      this.deps.registry.closeConnection(session, 'Runner not registered');
+      return;
+    }
+    const data = (root.data ?? {}) as Record<string, unknown>;
+    if (type === 'browser_frame') {
+      if (this.liveWatchGateSessions.has(binding.sessionId)
+        && (this.liveWatchers.get(binding.sessionId)?.size ?? 0) === 0
+        && !this.hasLegacyLiveClient(binding.userId)) return;
+      if (!this.browserFrameRateLimiter.allow(String(binding.sessionId))) return;
+      this.deps.registry.sendToClientTypes(binding.userId, wsEvent('browser_frame', binding.sessionId, data), BROWSER_LIVE_CLIENT_TYPES);
+      return;
+    }
+    if (type === 'browser_live_started' || type === 'browser_live_stopped') {
+      if (type === 'browser_live_stopped') {
+        this.runnerStopForwarded.set(binding.sessionId, Date.now());
+        this.liveWatchGateSessions.delete(binding.sessionId);
+        this.cancelLiveWatchSuspend(binding.sessionId);
+        this.runnerSuspendState.delete(binding.sessionId);
+      } else {
+        this.liveWatchGateSessions.add(binding.sessionId);
+        this.alignRunnerSuspendState(binding.sessionId, binding.userId);
+      }
+      this.deps.registry.sendToClientTypes(binding.userId, wsEvent(type, binding.sessionId, data), BROWSER_LIVE_CLIENT_TYPES);
+    }
+  }
+
+  /** Accept the fixed 12-byte browser-live binary frame header and relay it unchanged. */
+  /** 处理浏览器端观看声明；声明只影响对应用户会话的 runner 挂起门，不改变普通 WS 订阅。 */
+  private async handleBrowserLiveWatch(session: WsSocket, userId: number, root: Record<string, unknown>): Promise<void> {
+    if (!this.liveWatchRateLimiter.allow(session.id)) return;
+    const sessionId = this.getLong(root, 'sessionId');
+    const data = root.data as Record<string, unknown> | null | undefined;
+    if (sessionId == null || data == null || typeof data.watch !== 'boolean') return;
+    const owned = await this.requireOwnedSession(userId, sessionId);
+    if (!owned) return;
+    const watching = data.watch;
+    let watchers = this.liveWatchers.get(sessionId);
+    if (watching) {
+      if (!watchers) {
+        watchers = new Set<string>();
+        this.liveWatchers.set(sessionId, watchers);
+      }
+      watchers.add(session.id);
+      let sessions = this.liveWatchSocketSessions.get(session.id);
+      if (!sessions) {
+        sessions = new Set<number>();
+        this.liveWatchSocketSessions.set(session.id, sessions);
+      }
+      sessions.add(sessionId);
+      this.cancelLiveWatchSuspend(sessionId);
+      this.alignRunnerSuspendState(sessionId, userId);
+      return;
+    }
+    watchers?.delete(session.id);
+    if (watchers?.size === 0) this.liveWatchers.delete(sessionId);
+    this.liveWatchSocketSessions.get(session.id)?.delete(sessionId);
+    if (this.liveWatchSocketSessions.get(session.id)?.size === 0) this.liveWatchSocketSessions.delete(session.id);
+    this.scheduleLiveWatchSuspend(sessionId, userId);
+  }
+
+  private hasLegacyLiveClient(userId: number): boolean {
+    const registry = this.deps.registry as unknown as {
+      hasLegacyLiveClient?: (id: number, types: ReadonlySet<string>) => boolean;
+    };
+    return registry.hasLegacyLiveClient?.(userId, BROWSER_LIVE_CLIENT_TYPES) === true;
+  }
+
+  private alignRunnerSuspendState(sessionId: number, userId: number, legacyConnection = false): void {
+    if (!this.liveWatchGateSessions.has(sessionId)) return;
+    const runner = this.runnerSessions.get(sessionId);
+    if (!runner) return;
+    const watching = (this.liveWatchers.get(sessionId)?.size ?? 0) > 0
+      || legacyConnection
+      || this.hasLegacyLiveClient(userId);
+    const suspend = !watching;
+    if (this.runnerSuspendState.get(sessionId) === suspend) return;
+    this.runnerSuspendState.set(sessionId, suspend);
+    this.deps.registry.sendToConnection(runner, {
+      type: 'browser_live_suspend',
+      data: { suspend },
+    });
+  }
+
+  private cancelLiveWatchSuspend(sessionId: number): void {
+    const timer = this.liveWatchSuspendTimers.get(sessionId);
+    if (timer != null) clearTimeout(timer);
+    this.liveWatchSuspendTimers.delete(sessionId);
+  }
+
+  private scheduleLiveWatchSuspend(sessionId: number, userId: number): void {
+    this.cancelLiveWatchSuspend(sessionId);
+    if (!this.liveWatchGateSessions.has(sessionId) || (this.liveWatchers.get(sessionId)?.size ?? 0) > 0) return;
+    if (this.hasLegacyLiveClient(userId)) return;
+    this.liveWatchSuspendTimers.set(sessionId, setTimeout(() => {
+      this.liveWatchSuspendTimers.delete(sessionId);
+      if (!this.liveWatchGateSessions.has(sessionId) || (this.liveWatchers.get(sessionId)?.size ?? 0) > 0) return;
+      if (this.hasLegacyLiveClient(userId)) return;
+      this.alignRunnerSuspendState(sessionId, userId);
+    }, this.liveWatchSuspendDelayMs));
+  }
+
+  private clearLiveWatchForSocket(session: WsSocket): void {
+    const sessionIds = this.liveWatchSocketSessions.get(session.id);
+    if (!sessionIds) return;
+    this.liveWatchSocketSessions.delete(session.id);
+    const userId = this.deps.registry.getUserId(session);
+    for (const sessionId of sessionIds) {
+      const watchers = this.liveWatchers.get(sessionId);
+      watchers?.delete(session.id);
+      if (watchers?.size === 0) this.liveWatchers.delete(sessionId);
+      if (userId != null) this.scheduleLiveWatchSuspend(sessionId, userId);
+    }
+  }
+
+  /** 直播二进制帧直发；帧走独立 session 限速，不参与观看声明门。 */
+  processBinaryMessage(session: WsSocket, raw: Buffer): void {
+    const binding = this.runnerBindings.get(session.id);
+    if (!binding || this.runnerSessions.get(binding.sessionId) !== session) return;
+    const decoded = decodeBrowserFrameBinary(raw);
+    if (!decoded || decoded.sessionId !== binding.sessionId) return;
+    if (this.liveWatchGateSessions.has(binding.sessionId)
+      && (this.liveWatchers.get(binding.sessionId)?.size ?? 0) === 0
+      && !this.hasLegacyLiveClient(binding.userId)) return;
+    if (!this.browserFrameRateLimiter.allow(String(binding.sessionId))) return;
+    this.deps.registry.sendBrowserFrameBinary(binding.userId, raw, BROWSER_LIVE_CLIENT_TYPES);
+  }
+
+  /** 用户「停止浏览器」：校验属主后转发给该会话的 runner；无 runner 时直接回 stopped 收窗。 */
+  private async handleBrowserLiveStop(userId: number, root: Record<string, unknown>): Promise<void> {
+    const sessionId = this.getLong(root, 'sessionId');
+    if (sessionId == null) return;
+    const session = await this.requireOwnedSession(userId, sessionId);
+    if (!session) return;
+    const runner = this.runnerSessions.get(sessionId);
+    if (runner == null) {
+      this.deps.registry.sendToClientTypes(userId,
+        wsEvent('browser_live_stopped', sessionId, { reason: 'user_stop' }), BROWSER_LIVE_CLIENT_TYPES);
+      return;
+    }
+    this.deps.registry.sendToConnection(runner, { type: 'browser_live_stop', data: { reason: 'user_stop' } });
+  }
+
+  /** 会话终态（CLOUD）：通知 runner 停止直播并 Browser.close；映射等 stopped/断连收敛。 */
+  private notifyRunnerStop(sessionId: number): void {
+    const runner = this.runnerSessions.get(sessionId);
+    if (runner == null) return;
+    this.deps.registry.sendToConnection(runner, { type: 'browser_live_stop', data: { reason: 'session_end' } });
   }
 
   private async handleSubscribe(session: WsSocket, userId: number, root: Record<string, unknown>): Promise<void> {

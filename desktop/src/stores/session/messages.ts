@@ -1,10 +1,11 @@
 import { computed, ref } from 'vue'
-import type { ChatMessage, TodoItem, ContextWindowInfo, CompactionEvent, QueueMessage, FileChange, PendingQuestion } from '../../types/chat'
+import type { ChatMessage, TodoItem, ContextWindowInfo, CompactionEvent, ProgressNote, QueueMessage, FileChange, PendingQuestion, FeishuInboundQueueItem, QueueRunningChannel } from '../../types/chat'
 import { appendTextDelta, appendThinkingDelta as appendThinkingDeltaUtil, appendToolCallStart as appendToolCallStartUtil, discardAbortedStreamTail } from '../../utils/chatMessage'
 import { elapsedBaseMs } from '../../utils/elapsed'
 import { stripImageUrlLines } from '../../utils/imageUrlAnnotation'
 import { nowDateTime } from '../../utils/datetime'
 import { toRelativeWorkspacePath } from '../../utils/workspace-path'
+import { getBackgroundCompletion } from '../../utils/backgroundNotice'
 import type { TaskPhase } from './types'
 import type { LlmRetryInfo } from './types'
 
@@ -60,6 +61,30 @@ function echoesPersistedReply(local: ChatMessage[], index: number, fetched: Chat
 }
 
 /**
+ * 派发该后台子代理的工具调用所在消息的下标（找不到返回 -1）。
+ *
+ * `spawn_subagent` / `subagent_followup` 的 result JSON 带 `child_session_id`，与完成通知
+ * metadata 里的 `childSessionId` 是同一个值；后端 persistCompletionNotice 就是把通知落在
+ * 这条消息之后（background-subagent-manager.ts）。取最后一条匹配：追问复用同一
+ * child_session_id，通知属于最近一次派发。
+ */
+function findSpawnCallIndex(list: ChatMessage[], childSessionId: number): number {
+  for (let i = list.length - 1; i >= 0; i--) {
+    for (const call of list[i]!.toolCalls ?? []) {
+      if (call.name !== 'spawn_subagent' && call.name !== 'subagent_followup') continue
+      if (typeof call.result !== 'string' || call.result === '') continue
+      try {
+        const parsed = JSON.parse(call.result) as Record<string, unknown>
+        if (Number(parsed.child_session_id) === childSessionId) return i
+      } catch {
+        // 结果被截断/不是 JSON：这条调用认不出子会话，继续往前找
+      }
+    }
+  }
+  return -1
+}
+
+/**
  * 会话运行态缓存：消息、todo、活动、上下文窗口、压缩、流式、审批、队列、文件变更、待回答、执行错误。
  * 按领域拆出，由 session store 主文件组装并导出。
  */
@@ -75,15 +100,44 @@ export function createMessageRuntimeModule(ctx: {
   const sessionActivities = ref<Map<string, any[]>>(new Map())
   const sessionContextWindow = ref<Map<string, ContextWindowInfo>>(new Map())
   const sessionCompactionEvents = ref<Map<string, CompactionEvent[]>>(new Map())
+  /**
+   * 执行进展播报（2026-11-30 §3.5.2）：按会话 → note id → 播报。实时事件与 REST 首屏
+   * 天然按 id 去重；落库失败的播报 id 为空，用 round+锚点合成键（它不会出现在 REST 里，
+   * 不会与任何历史条目撞键）。
+   */
+  const sessionProgressNotes = ref<Map<string, Map<string, ProgressNote>>>(new Map())
+  /** 本端 WS 事件已收到的播报 key：用于跨 REST 快照保留实时条目，避免请求竞态闪丢。 */
+  const sessionWsProgressNoteKeys = ref<Map<string, Set<string>>>(new Map())
+  /**
+   * 仅收录 WS 实时事件 origin 的播报 key。REST 历史可能返回最近 200 条，而消息首屏只加载
+   * 最近 5 轮；若把「锚点不在当前消息窗口」当成实时特征，旧执行的高轮次播报会被新执行
+   * 气泡接管并垫底。历史播报只能由 ChatRoundList 按 anchorMsgId 内联，不能进入 live 集合。
+   */
+  const sessionLiveProgressNoteKeys = ref<Map<string, Set<string>>>(new Map())
+  /**
+   * 实时播报驻留标记（§3.5.2 D1）：true = 该会话还有没被 REST 历史接管的实时播报，
+   * 实时气泡节点可以越过 message_end 继续显示（否则执行一结束就空窗到下次刷新）。
+   */
+  const sessionProgressNoteLive = ref<Map<string, boolean>>(new Map())
+  /** 每条实时播报固定绑定一个宿主气泡；REST 刷新不得改绑，空值也不得通配。 */
+  const sessionProgressNoteHostIds = ref<Map<string, Map<string, string>>>(new Map())
   const sessionCompacting = ref<Map<string, boolean>>(new Map())
   const sessionThinking = ref<Map<string, boolean>>(new Map())
   const sessionStreaming = ref<Map<string, boolean>>(new Map())
   const streamingAssistantMessageIds = new Map<string, string>()
-  /** 当前流式气泡按 Agent round 收集的文本，用于折叠模型重复播报的进度句。 */
-  const streamingRoundTexts = new Map<string, { lastToolRoundText: string | null; currentText: string; currentHasTool: boolean }>()
+  /** 当前执行的助手气泡 id：message_end 后保留，供即发即忘的迟到播报绑定原气泡。 */
+  const sessionExecutionHostId = new Map<string, string>()
+  /** 当前执行的流式轮次：只用于给实时 segment 打标，供进展播报插回触发轮。 */
+  const sessionLiveRound = new Map<string, number>()
   const sessionLlmRetry = ref<Map<string, LlmRetryInfo>>(new Map())
   const sessionPendingApprovals = ref<Map<string, number>>(new Map())
   const sessionQueueMessages = ref<Map<string, QueueMessage[]>>(new Map())
+  /** 飞书入站排队项（与本地 message_queue 并排展示，互不影响消费语义）。 */
+  const sessionInboundQueue = ref<Map<string, FeishuInboundQueueItem[]>>(new Map())
+  /** 会话上一轮执行是否失败（决定排队面板的滞留提示条）。 */
+  const sessionLastRunFailed = ref<Map<string, boolean>>(new Map())
+  /** 当前执行来源（飞书 / 本地 / 无），用于两组队列的「下一组」标注。 */
+  const sessionRunningChannel = ref<Map<string, QueueRunningChannel>>(new Map())
   const sessionFileChanges = ref<Map<string, FileChange[]>>(new Map())
   /** 工作区 → 相对路径 → 实时变更修订号。只在 appendFileChange 时递增。 */
   const fileQuoteRevisions = ref<Map<string, Map<string, number>>>(new Map())
@@ -97,6 +151,18 @@ export function createMessageRuntimeModule(ctx: {
   const historyAnchorEpoch = ref<Map<string, number>>(new Map())
   // Phase cache for sessions not in the main list (e.g. side tasks)
   const sessionPhases = ref<Map<string, TaskPhase>>(new Map())
+
+  /**
+   * 暂存的落库通知（后台子代理完成卡片等），按会话排队。
+   *
+   * 后端把流式事件广播给该用户的所有连接（不按 subscribe 过滤），一个「已经跑起来、
+   * 但本端没打开过」的会话，本地列表在 REST 历史到达前可能只有流式占位气泡，
+   * 还没有启动本轮的用户消息。那种情况下通知没有锚点：按「插在流式气泡之前」的
+   * 旧规则会落到 index 0，卡片整批串到时间线最前面，用户的问题反而被挤到回复下面
+   * （useMessageRounds 还会把首个 user 之前的助手消息整批丢掉）。
+   * 先在这里暂存，等用户消息或 REST 历史落地后按锚点补插。
+   */
+  const pendingNoticeMessages = ref<Map<string, ChatMessage[]>>(new Map())
 
   const activeMessages = computed(() =>
     sessionMessages.value.get(getActiveSessionId() ?? '') ?? []
@@ -118,6 +184,69 @@ export function createMessageRuntimeModule(ctx: {
     sessionCompactionEvents.value.get(getActiveSessionId() ?? '') ?? []
   )
 
+  /** 当前会话全部播报（id 升序）：历史内联节点按 anchorMsgId 取用。 */
+  const activeProgressNotes = computed(() => {
+    const notes = sessionProgressNotes.value.get(getActiveSessionId() ?? '')
+    if (notes == null || notes.size === 0) return []
+    return [...notes.values()].sort((a, b) => Number(a.id) - Number(b.id))
+  })
+
+  /** 锚点消息已进入当前历史窗口：该播报应由 ChatRoundList 的历史节点接管。 */
+  function isProgressNoteClaimedByHistory(sessionId: string, note: ProgressNote): boolean {
+    if (note.anchorMsgId == null) return false
+    const loadedIds = new Set((sessionMessages.value.get(sessionId) ?? []).map(m => String(m.id)))
+    return loadedIds.has(String(note.anchorMsgId))
+  }
+
+  /** 历史窗口扩大或刷新后，把已被锚点认领的实时播报从 live 集合收回。 */
+  function pruneClaimedLiveProgressNotes(sessionId: string): void {
+    const sid = String(sessionId)
+    const liveKeys = sessionLiveProgressNoteKeys.value.get(sid)
+    if (liveKeys == null || liveKeys.size === 0) return
+    const notes = sessionProgressNotes.value.get(sid)
+    const next = new Set<string>()
+    for (const key of liveKeys) {
+      const note = notes?.get(key)
+      if (note != null && !isProgressNoteClaimedByHistory(sid, note)) next.add(key)
+    }
+    if (next.size === liveKeys.size) return
+    sessionLiveProgressNoteKeys.value.set(sid, next)
+    sessionProgressNoteLive.value.set(sid, next.size > 0)
+    const hosts = sessionProgressNoteHostIds.value.get(sid)
+    if (hosts != null) {
+      const nextHosts = new Map<string, string>()
+      for (const key of next) {
+        const hostId = hosts.get(key)
+        if (hostId != null) nextHosts.set(key, hostId)
+      }
+      if (nextHosts.size === 0) sessionProgressNoteHostIds.value.delete(sid)
+      else sessionProgressNoteHostIds.value.set(sid, nextHosts)
+    }
+  }
+
+  /**
+   * 取「最新且未被历史通道认领」的一条实时播报（实时气泡节点用）。
+   * 只遍历 WS origin 的 live 集合；REST 历史里锚点不在最近 5 轮窗口的旧播报仍是历史数据，
+   * 不能因为「当前页面看不到锚点」就被新执行气泡接管。
+   */
+  function pickLiveProgressNote(sessionId: string): ProgressNote | null {
+    const notes = sessionProgressNotes.value.get(sessionId)
+    const liveKeys = sessionLiveProgressNoteKeys.value.get(sessionId)
+    if (notes == null || liveKeys == null || liveKeys.size === 0) return null
+    const hosts = sessionProgressNoteHostIds.value.get(sessionId)
+    const ordered = [...notes.values()]
+      .filter(note => liveKeys.has(progressNoteKey(note)) && hosts?.has(progressNoteKey(note)) === true)
+      .sort((a, b) => Number(b.id) - Number(a.id))
+    for (const note of ordered) {
+      if (!isProgressNoteClaimedByHistory(sessionId, note)) return note
+    }
+    return null
+  }
+
+  const activeLiveProgressNote = computed(() =>
+    pickLiveProgressNote(getActiveSessionId() ?? '')
+  )
+
   const activeCompacting = computed(() =>
     sessionCompacting.value.get(getActiveSessionId() ?? '') ?? false
   )
@@ -136,6 +265,18 @@ export function createMessageRuntimeModule(ctx: {
 
   const activeQueueMessages = computed(() =>
     sessionQueueMessages.value.get(getActiveSessionId() ?? '') ?? []
+  )
+
+  const activeInboundQueue = computed(() =>
+    sessionInboundQueue.value.get(getActiveSessionId() ?? '') ?? []
+  )
+
+  const activeLastRunFailed = computed(() =>
+    sessionLastRunFailed.value.get(getActiveSessionId() ?? '') ?? false
+  )
+
+  const activeRunningChannel = computed<QueueRunningChannel>(() =>
+    sessionRunningChannel.value.get(getActiveSessionId() ?? '') ?? null
   )
 
   const activeFileChanges = computed(() =>
@@ -170,6 +311,7 @@ export function createMessageRuntimeModule(ctx: {
   function setMessages(sessionId: string, messages: ChatMessage[]) {
     const sid = String(sessionId)
     sessionMessages.value.set(sid, messages)
+    pruneClaimedLiveProgressNotes(sid)
     // 边路任务首发时占位 key（tabId）下挂着流式占位气泡；side_session_created 后用
     // setMessages(newId, [...tempMsgs]) + clearMessages(placeholderKey) 整体迁移，两个 action
     // 都会删注册。末条是本地流式占位气泡时把注册改记到新 key，否则首个 content_delta
@@ -177,9 +319,14 @@ export function createMessageRuntimeModule(ctx: {
     const last = messages[messages.length - 1]
     if (last && last.role === 'assistant' && !last.interrupted && STREAMING_PLACEHOLDER_ID.test(String(last.id))) {
       streamingAssistantMessageIds.set(sid, String(last.id))
+      sessionExecutionHostId.set(sid, String(last.id))
     } else {
       streamingAssistantMessageIds.delete(sid)
+      sessionExecutionHostId.delete(sid)
+      sessionLiveRound.delete(sid)
     }
+    // 占位 key → 真实 sid 迁移时，用户消息随消息一起到位，暂存的通知可以补插了
+    flushPendingNotices(sid)
   }
 
   /**
@@ -260,11 +407,17 @@ export function createMessageRuntimeModule(ctx: {
     const prevStreamingId = streamingAssistantMessageIds.get(sid)
     const merged = [...earlier, ...fetched, ...tail]
     sessionMessages.value.set(sid, merged.length > 0 ? merged : messages)
+    pruneClaimedLiveProgressNotes(sid)
     if (prevStreamingId && tail.some(m => String(m.id) === prevStreamingId)) {
       streamingAssistantMessageIds.set(sid, prevStreamingId)
+      sessionExecutionHostId.set(sid, prevStreamingId)
     } else {
       streamingAssistantMessageIds.delete(sid)
+      sessionExecutionHostId.delete(sid)
+      sessionLiveRound.delete(sid)
     }
+    // REST 历史带回本轮用户消息：暂存的通知在这里拿到锚点
+    flushPendingNotices(sid)
   }
 
   function prependMessages(sessionId: string, messages: ChatMessage[]) {
@@ -273,6 +426,8 @@ export function createMessageRuntimeModule(ctx: {
     const existingIds = new Set(existing.map(m => String(m.id)))
     const older = messages.filter(m => !existingIds.has(String(m.id)))
     sessionMessages.value.set(sid, [...older, ...existing])
+    pruneClaimedLiveProgressNotes(sid)
+    flushPendingNotices(sid)
   }
 
   function setMessagePageState(sessionId: string, hasMore: boolean, nextBeforeId: string | null) {
@@ -327,13 +482,34 @@ export function createMessageRuntimeModule(ctx: {
     historyAnchored.value = next
   }
 
-  function addUserMessage(sessionId: string, msg: ChatMessage) {
+  /**
+   * 追加用户消息。
+   *
+   * options.beforeLiveStream：远端回显专用（user_message_saved 里无本端乐观消息可匹配的
+   * 分支）。后端广播不按 subscribe 过滤，这条消息在本端可能先由流式 delta 建出了本轮气泡，
+   * 追加会把提问排到回复下面；插到气泡之前，还能让随后的 ensureStreamingAssistantMessage
+   * 认出尾部就是本轮气泡、继续往里追加，而不是另起一个空气泡。
+   * 本端发送链路（先加乐观消息、后建气泡）不能用这个选项：那时尾部的 tracked 气泡属于
+   * 上一轮，插到它前面会让两轮回复并进同一条气泡。
+   */
+  function addUserMessage(sessionId: string, msg: ChatMessage, options?: { beforeLiveStream?: boolean }) {
     const sid = String(sessionId)
     if (isHistoryAnchored(sid)) return
     const list = sessionMessages.value.get(sid) ?? []
     const msgId = String(msg.id)
     if (list.some(m => String(m.id) === msgId)) return
-    sessionMessages.value.set(sid, [...list, msg])
+    let next = [...list, msg]
+    if (options?.beforeLiveStream) {
+      const liveId = streamingAssistantMessageIds.get(sid)
+      const tailIndex = list.length - 1
+      if (liveId != null && tailIndex >= 0 && String(list[tailIndex].id) === liveId) {
+        next = [...list]
+        next.splice(tailIndex, 0, msg)
+      }
+    }
+    sessionMessages.value.set(sid, next)
+    // 用户消息就是通知的锚点：之前暂存的卡片到这里才能定位
+    flushPendingNotices(sid)
   }
 
   function addAssistantMessage(sessionId: string, msg: ChatMessage) {
@@ -341,6 +517,7 @@ export function createMessageRuntimeModule(ctx: {
     if (isHistoryAnchored(sid)) return
     const list = sessionMessages.value.get(sid) ?? []
     sessionMessages.value.set(sid, [...list, msg])
+    pruneClaimedLiveProgressNotes(sid)
   }
 
   /**
@@ -352,23 +529,100 @@ export function createMessageRuntimeModule(ctx: {
    * 把同一轮回复劈成「历史一段 + 新起一段」，时间线与回合分组都会错乱。
    *
    * 这正是后台子代理在主会话执行中完成时的真实时序：通知插入时主线还在流式输出。
+   *
+   * 插入位置按优先级取：
+   *  1. 派发该子代理的 spawn_subagent / subagent_followup 消息之后——与服务端落库顺序
+   *     一致（见 findSpawnCallIndex）。子代理在后台跑，主线往往已推进到后面几条消息，
+   *     只按气泡插会让卡片漂到时间线顶部。
+   *  2. 本轮提问之后、流式气泡之前。
+   *  3. 都没有锚点（列表里还没有本轮提问）时暂存，等用户消息/历史落地后补插。
+   * 绝不能插到列表里最后一条 user 消息之前：广播不按 subscribe 过滤，进行中会话被
+   * 打开/刷新时本地可能只有流式气泡，那时插就等于把卡片顶到时间线最前面，
+   * useMessageRounds 还会把首个 user 之前的助手消息整批丢掉（卡片直接消失）。
    */
   function insertPersistedAssistantMessage(sessionId: string, msg: ChatMessage) {
     const sid = String(sessionId)
     if (isHistoryAnchored(sid)) return
     const list = sessionMessages.value.get(sid) ?? []
+    const msgId = String(msg.id)
+    // REST 历史已带回该通知时不再插（WS 广播与 fetch 两条路径都会到）
+    if (list.some(m => String(m.id) === msgId)) return
+
+    // 尚无任何历史或流式消息时没有排序歧义，立即展示通知；后续用户/助手消息到达时
+    // REST 去重仍按 message id 生效。若列表已有未锚定的流式气泡，则继续暂存，避免
+    // 把卡片插到首个用户问题之前。
+    if (list.length === 0) {
+      sessionMessages.value.set(sid, [msg])
+      pruneClaimedLiveProgressNotes(sid)
+      return
+    }
+
+    let lastUserIndex = -1
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]!.role === 'user') { lastUserIndex = i; break }
+    }
+    if (lastUserIndex < 0) {
+      const pending = pendingNoticeMessages.value.get(sid) ?? []
+      if (!pending.some(m => String(m.id) === msgId)) {
+        pendingNoticeMessages.value.set(sid, [...pending, msg])
+      }
+      return
+    }
+
+    // 后台子代理完成通知优先按「派发它的那条工具调用」定位，和服务端落库顺序对齐。
+    // 只按流式气泡插是错的：子代理在后台跑，主线早就推进到后面几条消息，卡片会整批漂到
+    // 时间线顶部（用户实测：漂到第一轮思考之上），只有刷新后从 REST 历史里才归位。
+    // 追问（subagent_followup）复用同一 child_session_id，findSpawnCallIndex 取最后一条匹配。
+    const childSessionId = getBackgroundCompletion(msg)?.childSessionId
+    const spawnIndex = childSessionId != null ? findSpawnCallIndex(list, childSessionId) : -1
+    if (spawnIndex >= 0) {
+      const next = [...list]
+      next.splice(Math.max(spawnIndex + 1, lastUserIndex + 1), 0, msg)
+      sessionMessages.value.set(sid, next)
+      pruneClaimedLiveProgressNotes(sid)
+      return
+    }
+
     const liveId = streamingAssistantMessageIds.get(sid)
     const streamTailIndex = list.length - 1
     const hasStreamTail = liveId != null
       && streamTailIndex >= 0
       && String(list[streamTailIndex].id) === liveId
-    if (hasStreamTail) {
-      const next = [...list]
-      next.splice(streamTailIndex, 0, msg)
-      sessionMessages.value.set(sid, next)
+    // 流式气泡排在本轮提问之前（用户消息迟到的竞态残留）时，退到提问之后，
+    // 保证通知永远不属于「首个 user 之前」的那批消息。
+    const insertIndex = hasStreamTail
+      ? Math.max(streamTailIndex, lastUserIndex + 1)
+      : list.length
+    const next = [...list]
+    next.splice(insertIndex, 0, msg)
+    sessionMessages.value.set(sid, next)
+    pruneClaimedLiveProgressNotes(sid)
+  }
+
+  /**
+   * 用户消息/REST 历史落地后，把暂存的通知按锚点补插进列表。
+   *
+   * options.allowTailAppend：本轮提问本端始终没见过（进行中会话被打开、跑完都没等到
+   * 用户消息落地）时的兜底。此时锚点永远不出现，继续暂存等于卡片一直不显示，退化为
+   * 直接追加；顺序不理想，但后续重拉历史会按服务端顺序归位。
+   */
+  function flushPendingNotices(sessionId: string, options?: { allowTailAppend?: boolean }) {
+    const sid = String(sessionId)
+    const pending = pendingNoticeMessages.value.get(sid)
+    if (pending == null || pending.length === 0) return
+    pendingNoticeMessages.value.delete(sid)
+    if (options?.allowTailAppend
+      && !(sessionMessages.value.get(sid) ?? []).some(m => m.role === 'user')) {
+      const list = sessionMessages.value.get(sid) ?? []
+      const known = new Set(list.map(m => String(m.id)))
+      const fresh = pending.filter(m => !known.has(String(m.id)))
+      if (fresh.length > 0) sessionMessages.value.set(sid, [...list, ...fresh])
       return
     }
-    sessionMessages.value.set(sid, [...list, msg])
+    // 仍然没有锚点时会重新暂存，等下一次落地
+    for (const msg of pending) {
+      insertPersistedAssistantMessage(sid, msg)
+    }
   }
 
   function ensureStreamingAssistantMessage(sessionId: string): ChatMessage {
@@ -388,6 +642,7 @@ export function createMessageRuntimeModule(ctx: {
     if (lastMsg?.role === 'assistant' && streamingAssistantMessageIds.get(sid) === String(lastMsg.id)) {
       if (!lastMsg.toolCalls) lastMsg.toolCalls = []
       if (!lastMsg.segments) lastMsg.segments = []
+      sessionExecutionHostId.set(sid, String(lastMsg.id))
       return lastMsg
     }
 
@@ -400,6 +655,7 @@ export function createMessageRuntimeModule(ctx: {
       segments: []
     }
     streamingAssistantMessageIds.set(sid, String(msg.id))
+    sessionExecutionHostId.set(sid, String(msg.id))
     sessionMessages.value.set(sid, [...list, msg])
     return msg
   }
@@ -422,6 +678,8 @@ export function createMessageRuntimeModule(ctx: {
     list.pop()
     if (streamingAssistantMessageIds.get(sid) === String(lastMsg.id)) {
       streamingAssistantMessageIds.delete(sid)
+      sessionExecutionHostId.delete(sid)
+      sessionLiveRound.delete(sid)
     }
   }
 
@@ -453,57 +711,42 @@ export function createMessageRuntimeModule(ctx: {
     }, 150))
   }
 
-  /**
-   * Agent 每个工具轮开始时调用。连续工具轮若重复输出同一整段进度播报，
-   * 只折叠上一轮的重复文本；不同轮次、不同内容和最终纯文本回复均不受影响。
-   */
-  function startAssistantRound(sessionId: string) {
+  function setLiveRound(sessionId: string, round: number) {
     const sid = String(sessionId)
-    const state = streamingRoundTexts.get(sid) ?? {
-      lastToolRoundText: null,
-      currentText: '',
-      currentHasTool: false,
-    }
-    const currentText = state.currentText.trim()
-    if (state.currentHasTool && currentText !== '' && state.lastToolRoundText === currentText) {
-      removeLatestRoundText(sid, state.currentText)
-    }
-    state.lastToolRoundText = state.currentHasTool && currentText !== '' ? currentText : null
-    state.currentText = ''
-    state.currentHasTool = false
-    streamingRoundTexts.set(sid, state)
-  }
+    const value = Number(round)
+    if (!Number.isFinite(value) || value <= 0) return
 
-  /** 从流式气泡末尾移除当前轮的文本段，保留前面已完成的工具段与文本。 */
-  function removeLatestRoundText(sessionId: string, text: string) {
-    if (!text) return
-    const sid = String(sessionId)
+    // 同一个执行可能在连续工具轮里重复输出上一轮的进展句。第三轮开始时，
+    // 前两轮的文本段已经可比较；只回收紧邻的重复段，保留工具段和第一份正文。
+    // message.content 是 segments 文本的聚合字段，也必须同步删除最后一次出现，
+    // 否则历史/纯文本渲染仍会显示重复内容。
     const list = sessionMessages.value.get(sid) ?? []
-    const message = list.find(m => String(m.id) === streamingAssistantMessageIds.get(sid))
-    if (!message) return
-    let remaining = text.length
-    let removedText = false
-    const segments = message.segments ?? []
-    for (let i = segments.length - 1; i >= 0 && remaining > 0; i--) {
-      const segment = segments[i]
-      if (segment.type === 'tool') {
-        // 工具段通常紧跟在本轮播报后，先跳过它再回收播报文本。
-        if (removedText) break
-        continue
-      }
-      if (segment.type !== 'text') continue
-      removedText = true
-      if (segment.content.length <= remaining) {
-        remaining -= segment.content.length
-        segments.splice(i, 1)
-      } else {
-        segment.content = segment.content.slice(0, segment.content.length - remaining)
-        remaining = 0
+    const messageId = streamingAssistantMessageIds.get(sid)
+    const message = messageId == null
+      ? undefined
+      : list.find(item => String(item.id) === messageId)
+    if (message?.segments != null) {
+      const textIndexes = message.segments
+        .map((segment, index) => segment.type === 'text' ? index : -1)
+        .filter(index => index >= 0)
+      if (textIndexes.length >= 2) {
+        const previousIndex = textIndexes[textIndexes.length - 2]!
+        const latestIndex = textIndexes[textIndexes.length - 1]!
+        const previous = message.segments[previousIndex]
+        const latest = message.segments[latestIndex]
+        if (previous?.type === 'text' && latest?.type === 'text'
+          && previous.content === latest.content) {
+          message.segments.splice(latestIndex, 1)
+          const content = message.content || ''
+          const duplicateAt = content.lastIndexOf(latest.content)
+          if (duplicateAt >= 0) {
+            message.content = content.slice(0, duplicateAt) + content.slice(duplicateAt + latest.content.length)
+          }
+          sessionMessages.value.set(sid, [...list])
+        }
       }
     }
-    if (remaining !== 0) return
-    message.content = message.content.slice(0, Math.max(0, message.content.length - text.length))
-    sessionMessages.value.set(sid, [...list])
+    sessionLiveRound.set(sid, value)
   }
 
   function appendDelta(sessionId: string, delta: string) {
@@ -511,9 +754,7 @@ export function createMessageRuntimeModule(ctx: {
     if (isHistoryAnchored(sid)) return
     sessionStreaming.value.set(sid, true)
     const lastMsg = ensureStreamingAssistantMessage(sid)
-    appendTextDelta(lastMsg, delta)
-    const state = streamingRoundTexts.get(sid)
-    if (state) state.currentText += delta
+    appendTextDelta(lastMsg, delta, sessionLiveRound.get(sid))
     notifyMessagesUpdate(sid)
   }
 
@@ -521,7 +762,7 @@ export function createMessageRuntimeModule(ctx: {
     const sid = String(sessionId)
     if (isHistoryAnchored(sid)) return
     const lastMsg = ensureStreamingAssistantMessage(sid)
-    appendThinkingDeltaUtil(lastMsg, delta)
+    appendThinkingDeltaUtil(lastMsg, delta, sessionLiveRound.get(sid))
     notifyMessagesUpdate(sid)
   }
 
@@ -538,13 +779,14 @@ export function createMessageRuntimeModule(ctx: {
   }
 
   const TASK_TOOL_NAMES = new Set(['task_create', 'task_update', 'task_delete', 'task_list'])
+  // 用户隐藏工具（report_issue，2026-11-27 agent-issue-report）：服务端实时流已过滤，
+  // 此处为纵深防御（防未来新路径漏过滤）；start/result 对称拦截同 task 工具口径。
+  const USER_HIDDEN_TOOL_NAMES = new Set(['report_issue'])
   const filteredToolCallIds = new Set<string>()
 
   function appendToolCallStart(sessionId: string, data: { tool_call_id: string; tool_name: string; arguments?: string; elapsed_ms?: number }) {
     if (isHistoryAnchored(sessionId)) return
-    const roundState = streamingRoundTexts.get(String(sessionId))
-    if (roundState) roundState.currentHasTool = true
-    if (TASK_TOOL_NAMES.has(data.tool_name)) {
+    if (TASK_TOOL_NAMES.has(data.tool_name) || USER_HIDDEN_TOOL_NAMES.has(data.tool_name)) {
       filteredToolCallIds.add(data.tool_call_id)
       // 跳过 task 工具，但在末尾 text 段追加换行，保证后续文本不与前文粘连
       const sid = String(sessionId)
@@ -576,7 +818,7 @@ export function createMessageRuntimeModule(ctx: {
       // 执行中耗时起表：实时事件以收包时刻为准；订阅重放的在途调用带 elapsed_ms（服务端
       // 已耗时），基座换算到真正的开始时刻，页面刷新/重连后不再从 0 起表
       startedAtMs: elapsedBaseMs(data.elapsed_ms)
-    })
+    }, sessionLiveRound.get(sid))
     const list = sessionMessages.value.get(sid) ?? []
     sessionMessages.value.set(sid, [...list])
   }
@@ -611,7 +853,8 @@ export function createMessageRuntimeModule(ctx: {
       }
       lastMsg.toolCalls.push(call)
       if (!lastMsg.segments) lastMsg.segments = []
-      lastMsg.segments.push({ type: 'tool', callId: data.tool_call_id })
+      const round = sessionLiveRound.get(sid)
+      lastMsg.segments.push({ type: 'tool', callId: data.tool_call_id, ...(round != null ? { round } : {}) })
     }
     if (data.tool_name && (!call.name || call.name === 'tool')) call.name = data.tool_name
     call.result = data.result
@@ -673,7 +916,8 @@ export function createMessageRuntimeModule(ctx: {
       sessionMessages.value.set(sid, [...list])
     }
     streamingAssistantMessageIds.delete(sid)
-    streamingRoundTexts.delete(sid)
+    sessionExecutionHostId.delete(sid)
+    sessionLiveRound.delete(sid)
   }
 
   function finishInterruptedStreamingMessage(sessionId: string, reason = '已被新的纠偏中断') {
@@ -699,7 +943,7 @@ export function createMessageRuntimeModule(ctx: {
       sessionMessages.value.set(sid, [...list])
     }
     streamingAssistantMessageIds.delete(sid)
-    streamingRoundTexts.delete(sid)
+    sessionLiveRound.delete(sid)
     sessionStreaming.value.set(sid, false)
     sessionThinking.value.set(sid, false)
   }
@@ -707,9 +951,11 @@ export function createMessageRuntimeModule(ctx: {
   function markMessageComplete(sessionId: string, _data: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }) {
     const sid = String(sessionId)
     streamingAssistantMessageIds.delete(sid)
-    streamingRoundTexts.delete(sid)
+    sessionLiveRound.delete(sid)
     sessionStreaming.value.set(sid, false)
     sessionThinking.value.set(sid, false)
+    // 本轮结束：锚点始终没出现就不等了，兜底把暂存的通知放出来（见 flushPendingNotices）
+    flushPendingNotices(sid, { allowTailAppend: true })
     // Message end — the full assistant message is now persisted server-side
     // Refresh will pick it up via fetchMessages
   }
@@ -717,8 +963,16 @@ export function createMessageRuntimeModule(ctx: {
   function clearMessages(sessionId: string) {
     const sid = String(sessionId)
     streamingAssistantMessageIds.delete(sid)
-    streamingRoundTexts.delete(sid)
+    sessionExecutionHostId.delete(sid)
+    sessionLiveRound.delete(sid)
     sessionMessages.value.delete(sid)
+    sessionProgressNotes.value.delete(sid)
+    sessionWsProgressNoteKeys.value.delete(sid)
+    sessionLiveProgressNoteKeys.value.delete(sid)
+    sessionProgressNoteLive.value.delete(sid)
+    sessionProgressNoteHostIds.value.delete(sid)
+    // 缓存连内容一起清空，暂存的通知没有意义（重新拉取时 REST 历史会带回）
+    pendingNoticeMessages.value.delete(sid)
   }
 
   /**
@@ -786,6 +1040,7 @@ export function createMessageRuntimeModule(ctx: {
     if (isHistoryAnchored(sid)) return
     const list = sessionMessages.value.get(sid) ?? []
     sessionMessages.value.set(sid, [...list, msg])
+    pruneClaimedLiveProgressNotes(sid)
   }
 
   /**
@@ -847,6 +1102,90 @@ export function createMessageRuntimeModule(ctx: {
     const list = sessionCompactionEvents.value.get(sid) ?? []
     if (list.some(e => e.id === event.id)) return
     sessionCompactionEvents.value.set(sid, [...list, event])
+  }
+
+  /** 播报 key：有 id 用 id（实时/REST 去重靠它）；落库失败的空 id 用轮次+锚点合成。 */
+  function progressNoteKey(note: ProgressNote): string {
+    return note.id !== '' ? note.id : `live-${note.round}-${note.anchorMsgId ?? 'none'}`
+  }
+
+  function upsertProgressNote(sessionId: string, note: ProgressNote) {
+    const sid = String(sessionId)
+    const list = sessionProgressNotes.value.get(sid) ?? new Map<string, ProgressNote>()
+    const key = progressNoteKey(note)
+    list.set(key, note)
+    sessionProgressNotes.value.set(sid, new Map(list))
+    const wsKeys = new Set(sessionWsProgressNoteKeys.value.get(sid) ?? [])
+    wsKeys.add(key)
+    sessionWsProgressNoteKeys.value.set(sid, wsKeys)
+
+    const liveKeys = new Set(sessionLiveProgressNoteKeys.value.get(sid) ?? [])
+    const hosts = new Map(sessionProgressNoteHostIds.value.get(sid) ?? [])
+    if (isProgressNoteClaimedByHistory(sid, note)) {
+      liveKeys.delete(key)
+      hosts.delete(key)
+    } else {
+      // 宿主只在 WS 接收时绑定一次；message_end 后沿用 sessionExecutionHostId，
+      // 新执行创建气泡也不会改写旧 note 的宿主。没有明确宿主时不进入 live，避免通配串场。
+      const hostId = hosts.get(key) ?? sessionExecutionHostId.get(sid)
+      if (hostId != null) {
+        liveKeys.add(key)
+        hosts.set(key, hostId)
+      } else {
+        liveKeys.delete(key)
+        hosts.delete(key)
+      }
+    }
+    sessionLiveProgressNoteKeys.value.set(sid, liveKeys)
+    if (hosts.size === 0) sessionProgressNoteHostIds.value.delete(sid)
+    else sessionProgressNoteHostIds.value.set(sid, hosts)
+    // 实时节点驻留标记（§3.5.2 D1）：message_end 只把会话流式标清零，不会自动重拉消息，
+    // 而锚点是库里的 assistant 消息 id、此时还没进已加载列表——不驻留就会出现
+    // 「执行一结束播报当场消失，直到用户手动刷新才回来」的空窗。锚点消息落地或清理路径
+    // 负责收回这个标记；REST 历史本身不会把任何条目变成实时播报。
+    sessionProgressNoteLive.value.set(sid, liveKeys.size > 0)
+  }
+
+  function setProgressNotes(sessionId: string, notes: ProgressNote[]) {
+    const sid = String(sessionId)
+    const previous = sessionProgressNotes.value.get(sid) ?? new Map<string, ProgressNote>()
+    const previousWsKeys = sessionWsProgressNoteKeys.value.get(sid) ?? new Set<string>()
+    const previousLiveKeys = sessionLiveProgressNoteKeys.value.get(sid) ?? new Set<string>()
+    const list = new Map<string, ProgressNote>()
+    for (const note of notes) list.set(progressNoteKey(note), note)
+    // REST 响应可能早于 WS 播报事件：快照里没有的 WS origin 条目必须保留，否则执行中刷新会闪丢。
+    // 即使锚点已先随 messages 落地、live 标记已被收回，也仍需保留到下一份快照确认历史已接管。
+    for (const key of previousWsKeys) {
+      const note = previous.get(key)
+      if (note != null && !list.has(key)) list.set(key, note)
+    }
+    sessionProgressNotes.value.set(sid, list)
+    sessionLiveProgressNoteKeys.value.set(sid, new Set(previousLiveKeys))
+    pruneClaimedLiveProgressNotes(sid)
+    // REST 只合并历史数据，绝不修改实时宿主绑定。
+    sessionProgressNoteLive.value.set(sid, (sessionLiveProgressNoteKeys.value.get(sid)?.size ?? 0) > 0)
+  }
+
+  /** 最新一条实时播报的宿主气泡；message_end 后仍保留，供渲染层精确识别。 */
+  function getLiveProgressNoteHostId(sessionId: string): string | null {
+    const sid = String(sessionId)
+    const note = pickLiveProgressNote(sid)
+    if (note == null) return null
+    return sessionProgressNoteHostIds.value.get(sid)?.get(progressNoteKey(note)) ?? null
+  }
+
+  /** 指定会话的实时播报节点；传入 messageId 时只返回固定挂在该气泡上的那条。 */
+  function getLiveProgressNote(sessionId: string, messageId?: string): ProgressNote | null {
+    const sid = String(sessionId)
+    const note = pickLiveProgressNote(sid)
+    if (!note || messageId == null) return note
+    const hostId = sessionProgressNoteHostIds.value.get(sid)?.get(progressNoteKey(note))
+    return hostId != null && hostId === String(messageId) ? note : null
+  }
+
+  /** 该会话是否有「还没被 REST 历史接管」的实时播报（决定实时节点能否越过 message_end 驻留）。 */
+  function isProgressNoteLive(sessionId: string): boolean {
+    return sessionProgressNoteLive.value.get(String(sessionId)) === true
   }
 
   function setCompacting(sessionId: string, compacting: boolean) {
@@ -930,6 +1269,35 @@ export function createMessageRuntimeModule(ctx: {
 
   function clearQueueMessages(sessionId: string) {
     sessionQueueMessages.value.delete(String(sessionId))
+  }
+
+  /** 飞书入站排队项：id 统一成字符串（REST 与 WS 两种来源口径一致）。 */
+  function setInboundQueue(sessionId: string, items: FeishuInboundQueueItem[]) {
+    const normalized = (items ?? []).map((item) => ({
+      ...item,
+      id: item.id == null ? '' : String(item.id),
+    }))
+    sessionInboundQueue.value.set(String(sessionId), normalized)
+  }
+
+  function getInboundQueue(sessionId: string): FeishuInboundQueueItem[] {
+    return sessionInboundQueue.value.get(String(sessionId)) ?? []
+  }
+
+  function setLastRunFailed(sessionId: string, failed: boolean) {
+    sessionLastRunFailed.value.set(String(sessionId), failed === true)
+  }
+
+  function getLastRunFailed(sessionId: string): boolean {
+    return sessionLastRunFailed.value.get(String(sessionId)) ?? false
+  }
+
+  function setRunningChannel(sessionId: string, channel: QueueRunningChannel) {
+    sessionRunningChannel.value.set(String(sessionId), channel)
+  }
+
+  function getRunningChannel(sessionId: string): QueueRunningChannel {
+    return sessionRunningChannel.value.get(String(sessionId)) ?? null
   }
 
   function appendFileChange(sessionId: string, change: FileChange, workspace?: string | null) {
@@ -1062,7 +1430,15 @@ export function createMessageRuntimeModule(ctx: {
     sessionActivities.value.delete(sid)
     sessionContextWindow.value.delete(sid)
     sessionCompactionEvents.value.delete(sid)
+    sessionProgressNotes.value.delete(sid)
+    sessionWsProgressNoteKeys.value.delete(sid)
+    sessionLiveProgressNoteKeys.value.delete(sid)
+    sessionProgressNoteLive.value.delete(sid)
+    sessionProgressNoteHostIds.value.delete(sid)
     sessionQueueMessages.value.delete(sid)
+    sessionInboundQueue.value.delete(sid)
+    sessionLastRunFailed.value.delete(sid)
+    sessionRunningChannel.value.delete(sid)
     sessionFileChanges.value.delete(sid)
     clearMessagePageState(sid)
     sessionCompacting.value.delete(sid)
@@ -1074,6 +1450,8 @@ export function createMessageRuntimeModule(ctx: {
     sessionExecutionErrors.value.delete(sid)
     sessionPhases.value.delete(sid)
     streamingAssistantMessageIds.delete(sid)
+    sessionExecutionHostId.delete(sid)
+    sessionLiveRound.delete(sid)
     if (historyAnchored.value.has(sid)) {
       const next = new Set(historyAnchored.value)
       next.delete(sid)
@@ -1087,6 +1465,11 @@ export function createMessageRuntimeModule(ctx: {
     sessionActivities.value = new Map()
     sessionContextWindow.value = new Map()
     sessionCompactionEvents.value = new Map()
+    sessionProgressNotes.value = new Map()
+    sessionWsProgressNoteKeys.value = new Map()
+    sessionLiveProgressNoteKeys.value = new Map()
+    sessionProgressNoteLive.value = new Map()
+    sessionProgressNoteHostIds.value = new Map()
     sessionCompacting.value = new Map()
     sessionThinking.value = new Map()
     sessionStreaming.value = new Map()
@@ -1095,6 +1478,9 @@ export function createMessageRuntimeModule(ctx: {
     sessionFileChanges.value = new Map()
     fileQuoteRevisions.value = new Map()
     sessionQueueMessages.value = new Map()
+    sessionInboundQueue.value = new Map()
+    sessionLastRunFailed.value = new Map()
+    sessionRunningChannel.value = new Map()
     sessionPendingQuestions.value = new Map()
     sessionExecutionErrors.value = new Map()
     sessionMessageHasMore.value = new Map()
@@ -1103,7 +1489,10 @@ export function createMessageRuntimeModule(ctx: {
     historyAnchored.value = new Set()
     historyAnchorEpoch.value = new Map()
     sessionPhases.value = new Map()
+    pendingNoticeMessages.value = new Map()
     streamingAssistantMessageIds.clear()
+    sessionExecutionHostId.clear()
+    sessionLiveRound.clear()
     filteredToolCallIds.clear()
   }
 
@@ -1114,6 +1503,8 @@ export function createMessageRuntimeModule(ctx: {
     sessionActivities,
     sessionContextWindow,
     sessionCompactionEvents,
+    sessionProgressNotes,
+    sessionProgressNoteLive,
     sessionCompacting,
     sessionThinking,
     sessionStreaming,
@@ -1121,6 +1512,9 @@ export function createMessageRuntimeModule(ctx: {
     sessionLlmRetry,
     sessionPendingApprovals,
     sessionQueueMessages,
+    sessionInboundQueue,
+    sessionLastRunFailed,
+    sessionRunningChannel,
     sessionFileChanges,
     fileQuoteRevisions,
     sessionPendingQuestions,
@@ -1135,11 +1529,16 @@ export function createMessageRuntimeModule(ctx: {
     activeActivities,
     activeContextWindow,
     activeCompactionEvents,
+    activeProgressNotes,
+    activeLiveProgressNote,
     activeCompacting,
     activeThinking,
     activeStreaming,
     activeLlmRetry,
     activeQueueMessages,
+    activeInboundQueue,
+    activeLastRunFailed,
+    activeRunningChannel,
     activeFileChanges,
     activePendingQuestions,
     activeExecutionError,
@@ -1166,7 +1565,7 @@ export function createMessageRuntimeModule(ctx: {
     getMessages,
     removeTrailingEmptyAssistant,
     removeLastUserMessage,
-    startAssistantRound,
+    setLiveRound,
     appendDelta,
     appendThinkingDelta,
     resetStreamingAssistantMessage,
@@ -1192,6 +1591,14 @@ export function createMessageRuntimeModule(ctx: {
     addCompactionEvent,
     getCompactionEvents: (sessionId: string) =>
       sessionCompactionEvents.value.get(String(sessionId)) ?? [],
+    upsertProgressNote,
+    setProgressNotes,
+    getLiveProgressNote,
+    getLiveProgressNoteHostId,
+    isProgressNoteLive,
+    getProgressNotes: (sessionId: string) =>
+      [...(sessionProgressNotes.value.get(String(sessionId))?.values() ?? [])]
+        .sort((a, b) => Number(a.id) - Number(b.id)),
     setCompacting,
     setThinking,
     setStreaming,
@@ -1207,6 +1614,12 @@ export function createMessageRuntimeModule(ctx: {
     setQueueMessages,
     getQueueMessages,
     clearQueueMessages,
+    setInboundQueue,
+    getInboundQueue,
+    setLastRunFailed,
+    getLastRunFailed,
+    setRunningChannel,
+    getRunningChannel,
     appendFileChange,
     fileQuoteRevision,
     setFileChanges,

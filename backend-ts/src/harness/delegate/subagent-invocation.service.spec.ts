@@ -3,7 +3,10 @@ import { Db } from '../../db/db.js';
 import type { Session } from '../deps.js';
 import { SubagentInvocationService } from './subagent-invocation.service.js';
 
-// 使用真实 Db.transaction，验证清理和新执行写入共用事务及失败时的回滚。
+function sqlText(value: unknown): string {
+  return typeof value === 'string' ? value : String((value as { sql?: unknown })?.sql ?? '');
+}
+
 function setup(child: Session | null = {
   id: 42, parentSessionId: 10, sessionType: 'SUBAGENT', phase: 'COMPLETED',
 }) {
@@ -29,10 +32,11 @@ describe('SubagentInvocationService 运行身份继承（§5.8）', () => {
     const parentWithRuntime: Session = { id: 10, userId: 7, modelId: 3, lastRuntimeUserId: 67 };
     const result = await service.createBackground(parentWithRuntime, 'worker', 'task', '子任务', 'tc-runtime');
     expect(result.child.lastRuntimeUserId).toBe(67);
-    const insert = connection.execute.mock.calls.find(([sql]) => sql.startsWith('INSERT INTO `session`'));
+    const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
     const [sql, params] = insert!;
-    const cols = sql.slice(sql.indexOf('(') + 1, sql.indexOf(')')).split(', ').map((c) => c.replace(/`/g, ''));
+    const sqlString = sqlText(sql);
+    const cols = sqlString.slice(sqlString.indexOf('(') + 1, sqlString.indexOf(')')).split(', ').map((c) => c.replace(/`/g, ''));
     // 列名与值按位对齐：漏字段/串位都会在这里暴露。
     expect(params[cols.indexOf('last_runtime_user_id')]).toBe(67);
   });
@@ -49,7 +53,7 @@ describe('SubagentInvocationService 运行身份继承（§5.8）', () => {
     const result = await service.createFollowupWithOptions(parentWithRuntime, 42, 'reviewer', '再审查', 'tc-fu', null);
     expect(result?.child.lastRuntimeUserId).toBe(67);
     expect(connection.execute).toHaveBeenCalledWith(
-      expect.stringContaining('last_runtime_user_id = ?'), [3, 67, 42],
+      expect.objectContaining({ sql: expect.stringContaining('last_runtime_user_id = ?'), values: [3, 67, 42] }),
     );
   });
 });
@@ -80,7 +84,7 @@ describe('SubagentInvocationService 执行设备继承', () => {
     const result = await service.createBackground(parentWithDevice, 'worker', 'task', '子任务', 'tc-device');
     expect(result.child.targetDeviceId).toBe('dev-parent');
     expect(result.child.targetDeviceName).toBe('父会话桌面端');
-    const insert = connection.execute.mock.calls.find(([sql]) => sql.startsWith('INSERT INTO `session`'));
+    const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
     const [sql, params] = insert!;
     const cols = sql.slice(sql.indexOf('(') + 1, sql.indexOf(')')).split(', ').map((c: string) => c.replace(/`/g, ''));
@@ -95,7 +99,7 @@ describe('SubagentInvocationService 执行设备继承', () => {
     }, 'worker', 'task', '子任务', 'tc-no-device');
     expect(result.child.targetDeviceId).toBe(empty);
     expect(result.child.targetDeviceName).toBe(empty);
-    const insert = connection.execute.mock.calls.find(([sql]) => sql.startsWith('INSERT INTO `session`'));
+    const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
     const [sql, params] = insert!;
     const cols = sql.slice(sql.indexOf('(') + 1, sql.indexOf(')')).split(', ').map((c: string) => c.replace(/`/g, ''));

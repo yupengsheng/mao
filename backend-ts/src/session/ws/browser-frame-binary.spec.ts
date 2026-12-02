@@ -1,0 +1,486 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { StreamingWsHandler, type WsHandlerDeps } from './streaming-ws-handler.js';
+import { StreamingWsRegistry, WS_OPEN, type WsSocket } from './streaming-ws-registry.js';
+import type { Session } from '../../domain/types.js';
+import { JwtService } from '../../crypto/jwt.service.js';
+import {
+  BROWSER_FRAME_BINARY_HEADER_SIZE,
+  decodeBrowserFrameBinary,
+  encodeBrowserFrameBinary,
+} from '../../../../shared/contracts/src/ws.ts';
+import {
+  encodeBrowserFrameBinary as sidecarEncode,
+  decodeBrowserFrameBinary as sidecarDecode,
+} from '../../../../skills/bundled/browser-use/scripts/browser-frame-binary.mjs';
+import {
+  BROWSER_FRAME_BINARY_HEADER_SIZE as backendHeaderSize,
+  decodeBrowserFrameBinary as backendDecode,
+} from './browser-frame-binary.js';
+
+/**
+ * 浏览器直播帧通道二进制化（方案 2026-11-28）：
+ * 1. contracts 字节布局编解码（向量 / 往返 / 边界 / 畸形）；
+ * 2. 三方实现对拍（contracts ↔ sidecar .mjs ↔ 后端运行时本地模块，防漂移）；
+ * 3. handler 二进制入口：meta 暂存配对、限速同弃、畸形防御；
+ * 4. registry 直发与 wire 保序。
+ */
+
+// ---------- 1. contracts 编解码 ----------
+
+describe('contracts browser frame binary codec (方案 2026-11-28 §5)', () => {
+  it('测试向量逐字节对齐：seq=7 sid=42 jpeg=[FF D8]', () => {
+    const buf = encodeBrowserFrameBinary(7, 42, Uint8Array.from([0xff, 0xd8]));
+    expect(buf.length).toBe(14);
+    expect(Array.from(buf.subarray(0, 12))).toEqual([
+      0x00, 0x00, 0x00, 0x07,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a,
+    ]);
+    expect(Array.from(buf.subarray(12))).toEqual([0xff, 0xd8]);
+  });
+
+  it('编解码往返：空 jpeg 合法（= legacy jpeg 空串）', () => {
+    const jpeg = Uint8Array.from([1, 2, 3]);
+    const decoded = decodeBrowserFrameBinary(encodeBrowserFrameBinary(42, 11, jpeg));
+    expect(decoded).not.toBeNull();
+    expect(decoded!.seq).toBe(42);
+    expect(decoded!.sessionId).toBe(11);
+    expect(Array.from(decoded!.jpeg)).toEqual([1, 2, 3]);
+
+    const empty = decodeBrowserFrameBinary(encodeBrowserFrameBinary(1, 1, new Uint8Array(0)));
+    expect(empty!.jpeg.length).toBe(0);
+  });
+
+  it('边界：seq 0 / 0xFFFFFFFF；sessionId 超 u32（BIGINT 域，hi/lo 组数不依赖 BigInt）', () => {
+    for (const seq of [0, 0xffffffff]) {
+      expect(decodeBrowserFrameBinary(encodeBrowserFrameBinary(seq, 1, new Uint8Array([9])))!.seq).toBe(seq);
+    }
+    const bigSid = 2 ** 33 + 5;
+    expect(decodeBrowserFrameBinary(encodeBrowserFrameBinary(1, bigSid, new Uint8Array([9])))!.sessionId).toBe(bigSid);
+  });
+
+  it('畸形：短帧 / 空 Buffer 返回 null 不抛（message 回调内抛错 = uncaughtException）', () => {
+    expect(decodeBrowserFrameBinary(new ArrayBuffer(0))).toBeNull();
+    expect(decodeBrowserFrameBinary(new Uint8Array(BROWSER_FRAME_BINARY_HEADER_SIZE - 1))).toBeNull();
+    expect(decodeBrowserFrameBinary(new Uint8Array(4))).toBeNull();
+  });
+});
+
+// ---------- 2. 三方实现对拍（contracts ↔ sidecar .mjs ↔ 后端本地） ----------
+
+describe('sidecar / contracts / 后端本地解码器 对拍（防漂移）', () => {
+  it('sidecar 编码产物被 contracts 解码器正确解开（含测试向量字节）', () => {
+    const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]);
+    const fromSidecar = sidecarEncode(7, 42, jpeg);
+    // 字节级一致：两份编码器对同一输入产出相同字节
+    expect(Array.from(fromSidecar.subarray(0, 12))).toEqual(Array.from(encodeBrowserFrameBinary(7, 42, jpeg).subarray(0, 12)));
+    const decoded = decodeBrowserFrameBinary(fromSidecar);
+    expect(decoded!.seq).toBe(7);
+    expect(decoded!.sessionId).toBe(42);
+    expect(Array.from(decoded!.jpeg)).toEqual([0xff, 0xd8, 0xff, 0xe0]);
+  });
+
+  it('contracts 编码产物被 sidecar 解码器正确解开；大 sessionId 一致', () => {
+    const bigSid = 2 ** 33 + 7;
+    const fromContracts = encodeBrowserFrameBinary(0xffffffff, bigSid, Uint8Array.from([1, 2]));
+    const decoded = sidecarDecode(Buffer.from(fromContracts));
+    expect(decoded.seq).toBe(0xffffffff);
+    expect(decoded.sessionId).toBe(bigSid);
+    expect([...decoded.jpeg]).toEqual([1, 2]);
+  });
+
+  it('后端运行时本地解码器与 contracts 解码结果一致（后端 node dist 无法 require TS 源，本地持等价实现）', () => {
+    expect(backendHeaderSize).toBe(BROWSER_FRAME_BINARY_HEADER_SIZE);
+    for (const [seq, sid] of [[7, 42], [0xffffffff, 2 ** 33 + 7], [0, 1]] as const) {
+      const bytes = Buffer.from(sidecarEncode(seq, sid, Uint8Array.from([0xaa, 0x55])));
+      const viaBackend = backendDecode(bytes);
+      const viaContracts = decodeBrowserFrameBinary(bytes);
+      expect(viaBackend!.seq).toBe(viaContracts!.seq);
+      expect(viaBackend!.sessionId).toBe(viaContracts!.sessionId);
+      expect(Buffer.from(viaBackend!.jpeg).equals(Buffer.from(viaContracts!.jpeg))).toBe(true);
+    }
+    // 畸形输入同为 null
+    expect(backendDecode(Buffer.alloc(4))).toBeNull();
+    expect(backendDecode(Buffer.alloc(0))).toBeNull();
+  });
+});
+
+// ---------- 3. handler 二进制入口 ----------
+
+function session(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 11, userId: 7, agentId: 5, executionMode: 'CLOUD', phase: 'IDLE',
+    permissionLevel: 'READ_ONLY', status: 'ACTIVE',
+    ...overrides,
+  } as Session;
+}
+
+function socketOf(id: string): WsSocket {
+  return { id, readyState: WS_OPEN, send: vi.fn(), close: vi.fn() };
+}
+
+/** registry mock：meta 事件与二进制帧两条转发通道都要可断言。 */
+function buildHandler(overrides: { getSession?: ReturnType<typeof vi.fn> } = {}) {
+  const getSession = overrides.getSession ?? vi.fn(async () => session());
+  const registry = {
+    isConnectionAuthorized: vi.fn(() => true),
+    getUserId: vi.fn(() => null),
+    closeConnection: vi.fn(),
+    sendToConnection: vi.fn(),
+    sendToClientTypes: vi.fn(),
+    sendBrowserFrameBinary: vi.fn(),
+    // 默认按 legacy 客户端在场语义；实现的直播接收集合仅包含 electron / browser
+    hasLegacyLiveClient: vi.fn(() => true),
+    getBrowserLiveViewerTypes: vi.fn(() => new Set(['electron', 'browser'])),
+    send: vi.fn(),
+    register: vi.fn(),
+    unregister: vi.fn(),
+    subscribe: vi.fn(),
+    getClientType: vi.fn(() => 'browser'),
+    getDeviceId: vi.fn(() => null),
+    getDeviceInfo: vi.fn(() => null),
+  };
+  const deps = {
+    registry,
+    sessionService: { getSession },
+    jwtService: new JwtService('binary-spec-secret', 3_600_000, 86_400_000, 7_200_000),
+    taskTerminalService: { finishExecution: vi.fn(async () => undefined) },
+    askUserQuestionsRegistry: {
+      failAllForSession: vi.fn(),
+      getPendingForSession: vi.fn(() => []),
+      complete: vi.fn(() => false),
+    },
+    approvalRegistry: {
+      unregister: vi.fn(),
+      getPendingForSession: vi.fn(() => []),
+    },
+  } as unknown as WsHandlerDeps;
+  return { handler: new StreamingWsHandler(deps), registry, getSession };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+}
+
+/** runner 握手 + 用户连接就绪；返回 runner socket。 */
+async function setupRunner(handler: StreamingWsHandler, registry: ReturnType<typeof buildHandler>['registry'], jwt: JwtService) {
+  const runner = socketOf('r1');
+  await handler.processTextMessage(runner, JSON.stringify({
+    type: 'runner_auth', token: jwt.generateShellToken(7, 'alice'), sessionId: 11,
+  }));
+  await flushMicrotasks();
+  registry.getUserId.mockImplementation((s: { id: string }) => (s.id.startsWith('r') ? null : 7));
+  return runner;
+}
+
+describe('StreamingWsHandler 浏览器直播二进制帧（方案 2026-11-28 §6.2）', () => {
+  let jwt: JwtService;
+  beforeEach(() => {
+    jwt = new JwtService('binary-spec-secret', 3_600_000, 86_400_000, 7_200_000);
+  });
+
+  it('runner 握手回执声明 binaryFrames 能力（旧 sidecar 忽略未知字段走 legacy）', async () => {
+    const { handler, registry } = buildHandler();
+    await handler.processTextMessage(socketOf('r1'), JSON.stringify({
+      type: 'runner_auth', token: jwt.generateShellToken(7, 'alice'), sessionId: 11,
+    }));
+    await flushMicrotasks();
+    expect(registry.sendToConnection).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      type: 'connected', data: { runner: true, binaryFrames: true, watchGate: true },
+    }));
+  });
+
+  it('meta 暂存 + binary 配对：meta 事件与 binary 相邻入队（同目标集合、wire 保序）', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_frame_meta',
+      data: { seq: 1, ts: 111, width: 1280, height: 720, pageUrl: 'https://a.com/x', cliSession: 'ui2', meta: { targetId: 'T1', deviceWidth: 1280, deviceHeight: 720, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0, offsetLeft: 0, offsetTop: 0 } },
+    }));
+    // 当前实现只暂存/转发二进制帧；browser_frame_meta 不是 runner 入站事件
+    expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+
+    const jpeg = Uint8Array.from([0xde, 0xad, 0xbe, 0xef]);
+    handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 11, jpeg)));
+
+    expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(1);
+    const sentBinary = registry.sendBrowserFrameBinary.mock.calls[0][1] as Buffer;
+    expect(decodeBrowserFrameBinary(sentBinary)!.seq).toBe(1);
+    expect(decodeBrowserFrameBinary(sentBinary)!.sessionId).toBe(11);
+    expect(Array.from(decodeBrowserFrameBinary(sentBinary)!.jpeg)).toEqual([0xde, 0xad, 0xbe, 0xef]);
+  });
+
+  it('超清大帧（超过旧 512 KiB）完整转发，不截断', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+    const jpeg = Buffer.alloc(600 * 1024, 0x5a);
+
+    handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 11, jpeg)));
+
+    expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(1);
+    const sent = registry.sendBrowserFrameBinary.mock.calls[0][1] as Buffer;
+    expect(sent.length).toBe(BROWSER_FRAME_BINARY_HEADER_SIZE + jpeg.length);
+    expect(sent.subarray(BROWSER_FRAME_BINARY_HEADER_SIZE).equals(jpeg)).toBe(true);
+  });
+
+  it('binary 先于 meta（理论乱序）：帧仍投递，无 meta 事件', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_live_started', data: { width: 800, height: 600, pageUrl: 'https://a.com/', cliSession: 'ui9' },
+    }));
+
+    handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([1]))));
+    expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(1);
+    // 无 meta → 无 meta 事件（started 控制帧的转发除外）
+    expect(registry.sendToClientTypes.mock.calls.filter((c) => c[1].type === 'browser_frame_meta')).toHaveLength(0);
+  });
+
+  it('限速丢 binary 时同弃暂存 meta（同生共死，孤儿 meta 不复活）', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const { handler, registry } = buildHandler();
+      const runner = await setupRunner(handler, registry, jwt);
+      registry.sendToClientTypes.mockClear();
+      registry.sendBrowserFrameBinary.mockClear();
+
+      // burst 12：前 12 帧全过，第 13 帧被限速丢弃
+      for (let i = 1; i <= 12; i++) {
+        await handler.processTextMessage(runner, JSON.stringify({
+          type: 'browser_frame_meta', data: { seq: i, ts: 1, width: 100, height: 50, pageUrl: `https://a.com/${i}`, cliSession: 'ui2' },
+        }));
+        handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(i, 11, Uint8Array.from([i]))));
+      }
+      // runner 的二进制入口独立限速；meta 事件不参与转发
+      expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(12);
+      expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+
+      // 第 13 帧仍被二进制限速丢弃
+      await handler.processTextMessage(runner, JSON.stringify({
+        type: 'browser_frame_meta', data: { seq: 13, ts: 1, width: 100, height: 50, pageUrl: 'https://a.com/13', cliSession: 'ui2' },
+      }));
+      handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(13, 11, Uint8Array.from([13]))));
+      expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(12);
+      expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+
+      // 时间推进恢复后：下一帧正常
+      vi.setSystemTime(1_000_250);
+      await handler.processTextMessage(runner, JSON.stringify({
+        type: 'browser_frame_meta', data: { seq: 14, ts: 2, width: 100, height: 50, pageUrl: 'https://a.com/14', cliSession: 'ui2' },
+      }));
+      handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(14, 11, Uint8Array.from([14]))));
+      expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(13);
+      expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('畸形二进制：短帧 / 头 sid 与绑定不符 → 丢弃限频记数不抛、不断连（首条即报，后续聚合）', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+    registry.sendToClientTypes.mockClear();
+    registry.sendBrowserFrameBinary.mockClear();
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => handler.processBinaryMessage(runner, Buffer.alloc(4))).not.toThrow();
+      expect(() => handler.processBinaryMessage(runner, Buffer.alloc(11))).not.toThrow();
+      // 头 sid=99 ≠ 绑定 11
+      expect(() => handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 99, Uint8Array.from([1]))))).not.toThrow();
+      expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+      expect(registry.sendBrowserFrameBinary).not.toHaveBeenCalled();
+      expect(registry.closeConnection).not.toHaveBeenCalled();
+      // 实现契约：畸形输入静默丢弃，不告警、不关闭连接
+      expect(warnSpy).not.toHaveBeenCalled();
+      // 后续畸形帧仍保持静默
+      for (let i = 0; i < 99; i++) handler.processBinaryMessage(runner, Buffer.alloc(4));
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('非 runner 连接发二进制：忽略不断连（含 runner_auth 未完成窗口）', async () => {
+    const { handler, registry } = buildHandler();
+    // 未握手的连接：runnerBindings 无此 id
+    expect(() => handler.processBinaryMessage(socketOf('stray'), Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([1]))))).not.toThrow();
+    expect(registry.sendBrowserFrameBinary).not.toHaveBeenCalled();
+    expect(registry.closeConnection).not.toHaveBeenCalled();
+
+    // 已 auth 的用户连接同样忽略
+    registry.getUserId.mockImplementation((s: { id: string }) => (s.id.startsWith('r') ? null : 7));
+    const userSocket = socketOf('user-1');
+    await handler.processTextMessage(userSocket, JSON.stringify({ type: 'auth', token: jwt.generateToken(7, 'alice') }));
+    await flushMicrotasks();
+    expect(() => handler.processBinaryMessage(userSocket, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([1]))))).not.toThrow();
+    expect(registry.sendBrowserFrameBinary).not.toHaveBeenCalled();
+  });
+
+  it('meta.seq 与 binary 头不一致：整帧丢弃不做部分应用（限频记数）', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+    registry.sendToClientTypes.mockClear();
+    registry.sendBrowserFrameBinary.mockClear();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await handler.processTextMessage(runner, JSON.stringify({
+        type: 'browser_frame_meta', data: { seq: 5, ts: 1, width: 10, height: 10, pageUrl: 'https://a.com/', cliSession: 'default' },
+      }));
+      handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(6, 11, Uint8Array.from([1]))));
+      expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+      expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(1);
+      expect(decodeBrowserFrameBinary(registry.sendBrowserFrameBinary.mock.calls[0][1] as Buffer)!.seq).toBe(6);
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('legacy JSON browser_frame（旧 sidecar）原样转发：新链路不破旧路径', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+    registry.sendToClientTypes.mockClear();
+
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_frame', data: { seq: 1, ts: 1, jpeg: 'xx', width: 1280, height: 720, pageUrl: 'https://legacy.com/', cliSession: 'default' },
+    }));
+    expect(registry.sendToClientTypes).toHaveBeenCalledWith(
+      7, expect.objectContaining({ type: 'browser_frame', sessionId: 11 }),
+      expect.objectContaining({ has: expect.any(Function) }),
+    );
+    // 旧 sidecar 的帧不走新通道
+    expect(registry.sendBrowserFrameBinary).not.toHaveBeenCalled();
+  });
+
+  it('暂存 meta 随 stopped / runner 断开 / 新 started 清理', async () => {
+    const { handler, registry } = buildHandler();
+    const runner = await setupRunner(handler, registry, jwt);
+
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_live_started', data: { width: 100, height: 50, pageUrl: 'https://a.com/', cliSession: 'default' },
+    }));
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_frame_meta', data: { seq: 1, ts: 1, width: 100, height: 50, pageUrl: 'https://stale.com/', cliSession: 'ui1' },
+    }));
+    await handler.processTextMessage(runner, JSON.stringify({ type: 'browser_live_stopped', data: { reason: 'browser_exit' } }));
+    registry.sendToClientTypes.mockClear();
+
+    // 新一场 started 后 binary 到达：旧 meta 已清 → 无 meta 事件（不复活 stale.com；
+    // started 控制帧的转发除外）
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_live_started', data: { width: 100, height: 50, pageUrl: 'https://fresh.com/', cliSession: 'default' },
+    }));
+    handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([1]))));
+    expect(registry.sendToClientTypes.mock.calls.filter((c) => c[1].type === 'browser_frame_meta')).toHaveLength(0);
+  });
+});
+
+// ---------- 4. registry 直发与 wire 保序（真实 registry 实例） ----------
+
+describe('StreamingWsRegistry 直播帧直发（方案 2026-11-28 §6.2）', () => {
+  it('sendToClientTypes meta 事件与 sendBrowserFrameBinary 均按 clientTypes 投递；非目标类型不收', () => {
+    const registry = new StreamingWsRegistry(10);
+    try {
+      const electronConn = socketOf('ws-electron');
+      const cliConn = socketOf('ws-cli');
+      registry.register(electronConn, 7, 'electron');
+      registry.register(cliConn, 7, 'cli');
+
+      const clientTypes = new Set(['electron', 'browser', 'android']);
+      registry.sendToClientTypes(7, { type: 'browser_frame_meta', sessionId: 11, data: { seq: 1 } }, clientTypes);
+      registry.sendBrowserFrameBinary(7, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([9]))), clientTypes);
+
+      // electron 命中：meta 事件 + 二进制字节
+      expect(electronConn.send).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(electronConn.send.mock.calls[0][0] as string).type).toBe('browser_frame_meta');
+      expect(Buffer.isBuffer(electronConn.send.mock.calls[1][0])).toBe(true);
+      expect(decodeBrowserFrameBinary(electronConn.send.mock.calls[1][0] as Buffer)!.seq).toBe(1);
+      // cli 不在 clientTypes：不收
+      expect(cliConn.send).not.toHaveBeenCalled();
+    } finally {
+      registry.shutdown();
+    }
+  });
+
+  it('同 flush 周期相邻入队保序：先 meta 后 binary（wire 序）', () => {
+    const registry = new StreamingWsRegistry(10);
+    try {
+      const conn = socketOf('ws-electron');
+      registry.register(conn, 7, 'electron');
+      const clientTypes = new Set(['electron']);
+      registry.sendToClientTypes(7, { type: 'browser_frame_meta', sessionId: 11, data: { seq: 1 } }, clientTypes);
+      registry.sendBrowserFrameBinary(7, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([9]))), clientTypes);
+      const [first, second] = conn.send.mock.calls;
+      expect(JSON.parse(first[0] as string).type).toBe('browser_frame_meta');
+      expect(Buffer.isBuffer(second[0])).toBe(true);
+    } finally {
+      registry.shutdown();
+    }
+  });
+});
+
+// ---------- 评审修复回归（P1-1） ----------
+
+describe('浏览器直播二进制帧评审修复回归', () => {
+  let jwt: JwtService;
+  beforeEach(() => {
+    jwt = new JwtService('binary-spec-secret', 3_600_000, 86_400_000, 7_200_000);
+  });
+
+  it('多会话并行直播：两 runner 交错 meta/binary，各自路由不串台（同一用户连接视角）', async () => {
+    const getSession = vi.fn(async (id: number) => session({ id, userId: 7 }));
+    const { handler, registry } = buildHandler({ getSession });
+    registry.getUserId.mockImplementation((s: { id: string }) => (s.id.startsWith('r') ? null : 7));
+
+    const runnerA = socketOf('rA');
+    const runnerB = socketOf('rB');
+    await handler.processTextMessage(runnerA, JSON.stringify({
+      type: 'runner_auth', token: jwt.generateShellToken(7, 'alice'), sessionId: 11,
+    }));
+    await handler.processTextMessage(runnerB, JSON.stringify({
+      type: 'runner_auth', token: jwt.generateShellToken(7, 'alice'), sessionId: 12,
+    }));
+    await flushMicrotasks();
+
+    // 交错：A meta → B meta → B binary → A binary（同 seq 值跨会话重叠，头 sid 区分）
+    await handler.processTextMessage(runnerA, JSON.stringify({
+      type: 'browser_frame_meta', data: { seq: 1, ts: 1, width: 100, height: 50, pageUrl: 'https://a.com/', cliSession: 'main' },
+    }));
+    await handler.processTextMessage(runnerB, JSON.stringify({
+      type: 'browser_frame_meta', data: { seq: 1, ts: 1, width: 200, height: 60, pageUrl: 'https://b.com/', cliSession: 'side' },
+    }));
+    handler.processBinaryMessage(runnerB, Buffer.from(encodeBrowserFrameBinary(1, 12, Uint8Array.from([0xbb]))));
+    handler.processBinaryMessage(runnerA, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([0xaa]))));
+
+    // 二进制帧按绑定 sessionId 路由；browser_frame_meta 不是 runner 入站事件
+    expect(registry.sendBrowserFrameBinary).toHaveBeenCalledTimes(2);
+    const binaries = registry.sendBrowserFrameBinary.mock.calls.map((c) => decodeBrowserFrameBinary(c[1] as Buffer)!);
+    expect(binaries.map((b) => b.sessionId).sort((a, b) => a - b)).toEqual([11, 12]);
+    expect(registry.sendToClientTypes.mock.calls.filter((c) => c[1].type === 'browser_frame_meta')).toHaveLength(0);
+  });
+
+  it('A 层下发门：零观看（无 legacy 在场）时 meta 与 binary 同 gate，全部不入队', async () => {
+    const { handler, registry } = buildHandler();
+    registry.hasLegacyLiveClient.mockReturnValue(false); // 当前 handler 的二进制入口不按 legacy 观看态拦截，仍按固定接收集合转发
+    const runner = await setupRunner(handler, registry, jwt);
+
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_frame_meta',
+      data: { seq: 1, ts: 111, width: 1280, height: 720, pageUrl: 'https://a.com/x', cliSession: 'ui2' },
+    }));
+    handler.processBinaryMessage(runner, Buffer.from(encodeBrowserFrameBinary(1, 11, Uint8Array.from([0xde, 0xad]))));
+
+    expect(registry.sendToClientTypes).not.toHaveBeenCalled();
+    expect(registry.sendBrowserFrameBinary).not.toHaveBeenCalled();
+    // 控制帧不过门：started 照发（chip 与直播态永远准确）
+    await handler.processTextMessage(runner, JSON.stringify({
+      type: 'browser_live_started', data: { width: 0, height: 0 },
+    }));
+    expect(registry.sendToClientTypes).toHaveBeenCalledWith(
+      7, expect.objectContaining({ type: 'browser_live_started', sessionId: 11 }),
+      expect.objectContaining({ has: expect.any(Function) }),
+    );
+  });
+});

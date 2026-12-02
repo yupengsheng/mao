@@ -25,7 +25,7 @@ function makeCall(toolsJson: string | null, systemPrompt: string | null = 'ä½ æ˜
   return {
     llmCallId: 101, provider: 'anthropic', protocol: 'openai', stream: true, effort: 'medium',
     scene: 'agent', modelName: 'step-5', retryCount: 0, firstTokenMs: 800, durationMs: 4200,
-    errorMessage: null, promptTokens: 1000, completionTokens: 200, cachedTokens: 300,
+    errorMessage: null, promptTokens: 1000, requestBytes: 4096, completionTokens: 200, cachedTokens: 300,
     cacheCreationTokens: 40, costMicros: 2_500_000, createdAt: '2026-10-10 09:03:00',
     systemPrompt, toolsJson,
   }

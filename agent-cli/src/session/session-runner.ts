@@ -39,7 +39,10 @@ export class SessionRunner {
   private reconnected = false;
   private currentText = '';
   private lastAssistantText = '';
-  /** 本轮 error 帧原文：打印 / JSON 模式据此输出失败原因，而不只给状态。 */
+  /**
+   * 本轮 `error` 帧的文案。打印 / JSON 模式原先只从状态推 FAILED、把 error 帧的内容丢掉，
+   * 用户只能看到「执行失败」四个字，排障时必须回平台看日志——这里保留原文供 RunResult.error 输出。
+   */
   private lastErrorMessage: string | null = null;
   private usage: UsageRecord = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   private toolCalls = new Map<string, ToolCallRecord>();
@@ -225,6 +228,37 @@ export class SessionRunner {
     }
   }
 
+  async cancel(): Promise<void> {
+    this.cancelledByUserFlag = true;
+    await this.sendCancel();
+  }
+
+  markApprovalDenied(): void {
+    this.approvalFailedFlag = true;
+    void this.cancel();
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.durationTimer) {
+      clearTimeout(this.durationTimer);
+      this.durationTimer = null;
+    }
+    if (this.sessionId) {
+      this.opts.ws.unsubscribe(this.sessionId);
+      try {
+        await this.opts.rest.markRead(this.sessionId);
+      } catch {
+        // ignore
+      }
+    }
+    this.unsub?.();
+    this.unsub = null;
+    if (this.opts.localExecutor) {
+      await this.opts.localExecutor.close(this.sessionId || undefined);
+    }
+    this.opts.ws.close();
+  }
+
   /**
    * 只换会话、不关进程：退订旧会话并把旧会话标记已读，然后挂载新会话。
    * 与 shutdown() 的区别：不断 WS、不关本地执行器、不解除事件监听。
@@ -284,37 +318,6 @@ export class SessionRunner {
     // 切换成功后才清会话级聚合数据（失败回挂时保留原会话的 todo / context）。
     this.todos = [];
     this.lastContext = {};
-  }
-
-  async cancel(): Promise<void> {
-    this.cancelledByUserFlag = true;
-    await this.sendCancel();
-  }
-
-  markApprovalDenied(): void {
-    this.approvalFailedFlag = true;
-    void this.cancel();
-  }
-
-  async shutdown(): Promise<void> {
-    if (this.durationTimer) {
-      clearTimeout(this.durationTimer);
-      this.durationTimer = null;
-    }
-    if (this.sessionId) {
-      this.opts.ws.unsubscribe(this.sessionId);
-      try {
-        await this.opts.rest.markRead(this.sessionId);
-      } catch {
-        // ignore
-      }
-    }
-    this.unsub?.();
-    this.unsub = null;
-    if (this.opts.localExecutor) {
-      await this.opts.localExecutor.close(this.sessionId || undefined);
-    }
-    this.opts.ws.close();
   }
 
   getSentCancelPayload(): { type: string; sessionId: number } {
@@ -408,7 +411,12 @@ export class SessionRunner {
       if (this.opts.ifRunning === 'cancel') {
         await this.sendCancel();
         await this.waitUntilSettled(CANCEL_WAIT_MS);
-        this.resetRound();
+        // 与下方 wait 分支同口径：等待期间用户按了 Ctrl+C（或 --max-duration 超时）时
+        // 不能 resetRound——那会把 cancelledByUserFlag 清掉，令 runPrompt:160 的
+        // 提前收尾判断被绕过，用户已取消的消息经重试循环照发。
+        if (!this.timedOutFlag && !this.cancelledByUserFlag) {
+          this.resetRound();
+        }
         return;
       }
       await this.waitOccupantWithOptionalTimeout();
@@ -450,6 +458,9 @@ export class SessionRunner {
 
     if (
       evt.type === 'tool_execute'
+      || evt.type === 'file_op_request'
+      || evt.type === 'file_fetch'
+      || evt.type === 'delivery_read'
       || evt.type === 'skill_sync_required'
       || evt.type === 'mcp_sync_required'
       || evt.type === 'tool_approval_resolved'
@@ -604,6 +615,15 @@ export class SessionRunner {
           durationMs: d.durationMs != null ? Number(d.durationMs) : undefined,
         });
         break;
+      case 'progress_note':
+        this.emit({
+          type: 'progress_note',
+          id: d.id != null ? Number(d.id) : null,
+          text: String(d.text ?? ''),
+          round: d.round != null ? Number(d.round) : 0,
+          anchorMsgId: d.anchorMsgId != null ? Number(d.anchorMsgId) : null,
+        });
+        break;
       case 'llm_waiting':
         this.emit({
           type: 'llm_waiting',
@@ -645,6 +665,7 @@ export class SessionRunner {
         this.emit({ type: 'activity', summary: d.summary != null ? String(d.summary) : undefined, status: d.status != null ? String(d.status) : undefined });
         break;
       case 'error':
+        // 文案必须留到 buildResult：打印 / JSON 模式只看终态 status 会把错误原因整个丢掉。
         this.lastErrorMessage = String(d.message ?? 'Agent 执行异常');
         this.emit({ type: 'error', message: this.lastErrorMessage });
         this.terminal = { phase: 'FAILED' };
@@ -731,7 +752,7 @@ export class SessionRunner {
   private flushWaiters(): void {
     const list = this.waiters.splice(0);
     for (const w of list) w();
-    // 本轮已结束：审批模态不能继续挂着；只在终态时发一次
+    // 本轮已结束：审批模态不能继续挂着（多端审批 §4.5-7）；只在终态时发一次
     if (this.terminal != null && !this.approvalAbortedEmitted) {
       this.approvalAbortedEmitted = true;
       this.emit({ type: 'approval_aborted' });
@@ -782,6 +803,7 @@ export class SessionRunner {
       durationMs: Math.max(0, this.now() - this.startedAt),
     };
     if (this.reconnected) result.reconnected = true;
+    // error 帧兜底：finishWith 的显式 error（发送失败等）在调用处覆盖本字段，语义不变。
     if (this.lastErrorMessage != null) result.error = this.lastErrorMessage;
     this.renderer.finish?.(result);
     return result;
@@ -841,13 +863,15 @@ function normalizeModelKey(raw: string | null | undefined): string {
  */
 export async function resolveModelId(rest: RestClient, spec?: string, fallbackId?: number): Promise<number | undefined> {
   if (!spec && fallbackId == null) return undefined;
+  // 数字模型标识仍需通过可见模型列表校验，避免把拼写错误的 id 静默传到执行端。
+  if (spec && /^\d+$/.test(spec)) {
+    const id = Number(spec);
+    const models = await rest.listActiveModels();
+    if (models.some((model) => Number(model.id) === id)) return id;
+    throw new CliError(`找不到模型 id=${spec}`);
+  }
   const models = await rest.listActiveModels();
   if (spec) {
-    if (/^\d+$/.test(spec)) {
-      const found = models.find((m) => Number(m.id) === Number(spec));
-      if (!found) throw new CliError(`找不到模型 id=${spec}`);
-      return found.id;
-    }
     const want = normalizeModelKey(spec);
     const byName = models.filter((m) => normalizeModelKey(m.name) === want);
     const nameHits = byName.length > 0

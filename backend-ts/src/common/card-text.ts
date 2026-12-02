@@ -2,7 +2,7 @@
  * 按 UTF-16 码元上限截断字符串，切点落在代理对中间时回退一个码元。
  * 卡片正文的最后一道兜底不能产生孤立代理（例如 emoji 的高代理）。
  */
-function clipByCodePoints(source: string, maxLength: number): string {
+export function clipByCodePoints(source: string, maxLength: number): string {
   if (source.length <= maxLength) return source;
   let end = Math.max(0, maxLength);
   const last = end > 0 ? source.charCodeAt(end - 1) : 0;

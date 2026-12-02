@@ -3,6 +3,16 @@ import { asIntStrict, asText, errorJson, parseObject, toJson } from '../json.js'
 import type { SessionService } from '../../deps.js';
 import { harnessLog } from '../../log.js';
 import type { ScheduledTask, ScheduledTaskService } from '../../../schedule/scheduled-task.service.js';
+import type { WatcherService } from '../../../signal/watcher.service.js';
+
+/** WatcherService 经装配层晚绑定获取（harness 引擎装配先于 openapi 服务装配）。 */
+export type SignalWatcherServiceRef = () => WatcherService;
+
+/** list_scheduled_tasks 附带哨兵概要的体积上限。 */
+const SIGNAL_WATCHER_SUMMARY_LIMIT = 20;
+const SIGNAL_WATCHER_NAME_LIMIT = 40;
+const SIGNAL_WATCHER_TARGET_LIMIT = 120;
+const SIGNAL_WATCHER_HINT = '以上为哨兵概要（按最近创建排序，名称/目标超长已截断）。完整信息请用 mao-cli：mao signal-watcher list / mao signal-watcher get --id <id>；新建或修改用 mao signal-watcher create/update。';
 
 export class CreateScheduledTaskTool extends BaseTool {
   constructor(
@@ -117,23 +127,67 @@ export class CreateScheduledTaskTool extends BaseTool {
 }
 
 export class ListScheduledTasksTool extends BaseTool {
-  constructor(private readonly scheduledTaskService: ScheduledTaskService) { super(); }
+  constructor(
+    private readonly scheduledTaskService: ScheduledTaskService,
+    private readonly getSignalWatcherService?: SignalWatcherServiceRef,
+  ) { super(); }
   getName(): string { return 'list_scheduled_tasks'; }
-  getDescription(): string { return '列出当前用户的定时任务。'; }
+  getDescription(): string { return '列出当前用户的定时任务；同时返回本人信号哨兵概要（最多 20 条、字段截断），便于判断高频检测类需求是否已由哨兵承接。'; }
   getInputSchema(): Record<string, unknown> { return { type: 'object', properties: {} }; }
   getOutputSchema(): Record<string, unknown> { return { type: 'object' }; }
 
-  protected async executeWithUser(_argumentsJson: string, sessionId: number | null, userId: number | null, _workspace: string | null): Promise<string> {
+  protected async executeWithUser(_argumentsJson: string, _sessionId: number | null, userId: number | null, _workspace: string | null): Promise<string> {
     try {
-      let resolved = userId;
-      if (resolved == null && sessionId != null) {
-        /* userId required */
+      if (userId == null) return errorJson('无法获取当前用户信息');
+      const tasks = await this.scheduledTaskService.listByUser(userId);
+      const payload: Record<string, unknown> = { tasks, total: tasks.length };
+      const watchers = await this.listSignalWatcherSummary(userId);
+      if (watchers == null) {
+        // 服务未装配（如裁剪装配 / 单测）：不输出该字段，也不让任务列表失败
+      } else if (watchers.error != null) {
+        payload.signal_watchers_error = watchers.error;
+      } else {
+        payload.signal_watchers = watchers.items;
+        payload.signal_watchers_total = watchers.total;
+        payload.signal_watchers_truncated = watchers.truncated;
+        if (watchers.total > 0) payload.signal_watchers_hint = SIGNAL_WATCHER_HINT;
       }
-      if (resolved == null) return errorJson('无法获取当前用户信息');
-      const tasks = await this.scheduledTaskService.listByUser(resolved);
-      return toJson({ tasks, total: tasks.length });
+      return toJson(payload);
     } catch (e) {
       return errorJson((e as Error).message);
+    }
+  }
+
+  /** 附带有限体积的哨兵概要；读取失败不影响定时任务列表。 */
+  private async listSignalWatcherSummary(userId: number): Promise<{
+    items: Array<Record<string, unknown>>; total: number; truncated: boolean; error: string | null;
+  } | null> {
+    const getter = this.getSignalWatcherService;
+    if (getter == null) return null;
+    try {
+      const watchers = await getter().list(userId);
+      const items = watchers.slice(0, SIGNAL_WATCHER_SUMMARY_LIMIT).map((w) => ({
+        watcher_id: w.id,
+        name: truncateByCodePoint(w.name, SIGNAL_WATCHER_NAME_LIMIT),
+        agent_id: w.agentId,
+        probe_type: w.probeType,
+        target: truncateByCodePoint(
+          w.probeType === 'SCRIPT' ? (w.scriptPath ?? '') : `${w.method} ${w.url}`,
+          SIGNAL_WATCHER_TARGET_LIMIT,
+        ),
+        interval_minutes: w.intervalMinutes,
+        status: w.status,
+        trigger_mode: w.triggerMode,
+        last_changed_at: w.lastChangedAt,
+      }));
+      return {
+        items,
+        total: watchers.length,
+        truncated: watchers.length > SIGNAL_WATCHER_SUMMARY_LIMIT,
+        error: null,
+      };
+    } catch (e) {
+      return { items: [], total: 0, truncated: false, error: (e as Error).message ?? '信号哨兵列表读取失败' };
     }
   }
 }
@@ -229,4 +283,10 @@ function reliabilityFromArgs(args: Record<string, unknown>): { retryMax?: number
     out.missedPolicy = String(args.missed_policy).trim();
   }
   return out;
+}
+
+/** 按 Unicode 码点截断，避免把 emoji / 代理对切成乱码。 */
+function truncateByCodePoint(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length <= max ? text : `${chars.slice(0, max).join('')}…`;
 }
