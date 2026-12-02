@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CARD_TRUNCATE_NOTICE } from '../common/card-text.js';
 import { FeishuCardProgressListener, countCompletedAgentRounds } from './card-progress-listener.js';
 
 describe('FeishuCardProgressListener', () => {
@@ -268,6 +269,46 @@ describe('FeishuCardProgressListener', () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(updates[0]).toEqual({ content: '正在思考…', tools: [] });
     expect(updates[1]).toEqual({ content: '', tools: ['shell：`pwd`（执行中）'] });
+  });
+
+  it('终态正文超过卡片上限时按边界截断并附提示', async () => {
+    const updates: string[] = [];
+    const listener = new FeishuCardProgressListener({
+      update: async (_status, _round, content) => { updates.push(content); },
+    });
+    const rows = Array.from({ length: 400 }, (_, i) => `| 应用${i} | 85,286 | 0.013% |`);
+    const report = `# 巡检报告\\n\\n## 一、结论\\n\\n${'结论内容 '.repeat(200)}\\n\\n## 四、晚高峰\\n\\n${rows.join('\\n')}`;
+
+    await listener.complete(report);
+
+    const content = updates[updates.length - 1];
+    const body = content.slice(0, content.length - CARD_TRUNCATE_NOTICE.length);
+    expect(content.length).toBeLessThanOrEqual(6000);
+    expect(content.endsWith(CARD_TRUNCATE_NOTICE)).toBe(true);
+    expect(body.split('\\n').pop()).toMatch(/^\\| 应用\\d+ \\| 85,286 \\| 0\\.013% \\|$/);
+    expect(content).toContain('## 四、晚高峰');
+  });
+
+  it('流式正文超上限后冻结，下一轮重新累积', async () => {
+    const updates: string[] = [];
+    const listener = new FeishuCardProgressListener({
+      update: async (_status, _round, content) => { updates.push(content); },
+    });
+    listener.onRoundStart(1);
+    listener.onContentDelta('甲'.repeat(6100));
+    listener.onRoundEnd(1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    const frozen = updates[updates.length - 1];
+    expect(frozen.length).toBeLessThanOrEqual(6000);
+    expect(frozen.endsWith(CARD_TRUNCATE_NOTICE)).toBe(true);
+
+    listener.onRoundStart(2);
+    listener.onContentDelta('乙'.repeat(100));
+    listener.onRoundEnd(2);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(updates[updates.length - 1]).toBe('乙'.repeat(100));
   });
 });
 

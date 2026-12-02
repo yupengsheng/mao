@@ -2,6 +2,7 @@ import type { AgentEventListener } from '../harness/core/agent-event-listener.js
 import type { ChatUsage, ToolCall } from '../harness/llm/chat-request.js';
 import { ToolResultSummarizer } from '../session/util/tool-result-summarizer.js';
 import { stripCitationMarkers } from '../session/util/citation-markers.js';
+import { CARD_BODY_MAX, clipCardText } from '../common/card-text.js';
 import { formatFeishuDuration } from './progress-card.js';
 
 export interface FeishuCardProgress {
@@ -31,6 +32,8 @@ export class FeishuCardProgressListener implements AgentEventListener {
   private round = 0;
   private readonly roundOffset: number;
   private content = '';
+  /** 本轮流式正文已超卡片上限：内容冻结，后续增量不再累积（卡片展示不了更多）。 */
+  private contentTruncated = false;
   /** 上一轮收尾时留下的正文：本轮没有 assistant content 时用它撑住卡片。 */
   private carriedContent = '';
   /** 首个轮次的「正在思考…」占位是否已推送：仅首次思考推送，后续轮次不重刷（避免进度重置感）。 */
@@ -82,7 +85,7 @@ export class FeishuCardProgressListener implements AgentEventListener {
   onContentDelta(delta: string): void {
     // 换行、空行经常单独成为一个 delta。累积时不能 trim，否则段末换行被吃掉，
     // 下一段会粘在上一句后面。询问态卡片会停在这份正文上，标题和列表就挤成一段。
-    if (delta === '' || this.content.length >= CARD_TEXT_MAX) return;
+    if (delta === '' || this.contentTruncated) return;
     // 首个非空白增量到达：模型已开始输出（首 token），首次思考结束、停耗时刷新；
     // 纯空白 delta（换行等）不算产出，思考计时继续。
     if (this.thinkingStartedAtMs != null && delta.trim() !== '') {
@@ -90,7 +93,13 @@ export class FeishuCardProgressListener implements AgentEventListener {
       if (!this.hasRunningTool()) this.stopTicker();
     }
     const next = this.content + delta;
-    this.content = next.length <= CARD_TEXT_MAX ? next : next.slice(0, CARD_TEXT_MAX);
+    if (next.length > CARD_BODY_MAX) {
+      // 超过卡片上限：按段落/行边界截断并附「正文过长」提示，随后冻结。
+      this.content = clipCardText(next, CARD_BODY_MAX);
+      this.contentTruncated = true;
+      return;
+    }
+    this.content = next;
   }
 
   onToolCallStart(toolCall: ToolCall): void {
@@ -146,6 +155,7 @@ export class FeishuCardProgressListener implements AgentEventListener {
     // 本轮正文留给下一轮兜底（如登录链接），随后清空本轮累积。
     if (this.content.trim() !== '') this.carriedContent = this.content;
     this.content = '';
+    this.contentTruncated = false;
     this.tools.clear();
   }
 
@@ -270,14 +280,12 @@ export class FeishuCardProgressListener implements AgentEventListener {
   }
 }
 
-const CARD_TEXT_MAX = 6000;
-
 /** 首次思考占位文案：区别于首卡「正在准备执行」，明确 agent 已进入思考；满 1s 后附耗时后缀（如 `正在思考…（1 分 30 秒）`）。 */
 const THINKING_TEXT = '正在思考…';
 
-/** 只去掉整段首尾空白。内部换行必须保留，发出卡片时再调用。 */
+/** 只去掉整段首尾空白。内部换行必须保留，发出卡片时再调用。超限时按段落/行边界截断并附提示。 */
 function trimCardText(value: string): string {
-  return value.trim().slice(0, CARD_TEXT_MAX);
+  return clipCardText(value.trim(), CARD_BODY_MAX);
 }
 
 function normalizeRoundOffset(value: number): number {

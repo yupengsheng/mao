@@ -26,12 +26,11 @@
         <el-option v-for="p in cloudProjects" :key="p.name" :label="p.name" :value="p.name" />
       </el-select>
       <template v-else-if="workspaceMode === 'git'">
-        <el-input
+        <GitCloneUrlField
           :model-value="gitCloneUrl"
-          placeholder="HTTPS Git 地址"
+          placeholder="Git 地址（HTTPS 或 SSH）"
           :size="fieldSize"
-          clearable
-          class="ws-field"
+          input-class="ws-field"
           @update:model-value="(v: string) => emit('update:gitCloneUrl', v || '')"
         />
         <el-input
@@ -71,6 +70,7 @@
 import { computed } from 'vue'
 import { FolderOpened, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
+import GitCloneUrlField from './GitCloneUrlField.vue'
 
 const props = defineProps<{
   executionMode: string

@@ -62,6 +62,39 @@ test('shellSingleQuote escapes embedded quotes', () => {
   assert.equal(shellSingleQuote("a'b"), `'a'\\''b'`)
 })
 
+test('exec injects MAO_SESSION_WORKSPACE as the session workspace, not the command workdir', async (t) => {
+  const { runtime, dir } = createRuntime(t)
+  const workspace = path.join(dir, "o'brien work")
+  const sub = path.join(workspace, 'sub')
+  fs.mkdirSync(sub, { recursive: true })
+  const command = process.platform === 'win32'
+    ? 'Write-Output $env:MAO_SESSION_WORKSPACE'
+    : 'printf %s "$MAO_SESSION_WORKSPACE"'
+  const result = await runtime.handle(
+    { command, workdir: sub },
+    { conversationId: 31, workspace, needApproval: false },
+  )
+  assert.equal(result.exit_code, 0)
+  assert.equal(result.output.trim(), path.resolve(workspace))
+})
+
+test('exec unsets MAO_SESSION_WORKSPACE when the session has no workspace', async (t) => {
+  const { runtime, dir } = createRuntime(t)
+  const command = process.platform === 'win32'
+    ? 'if ($null -eq $env:MAO_SESSION_WORKSPACE) { Write-Output absent } else { Write-Output present }'
+    : 'if [ -z "${MAO_SESSION_WORKSPACE+x}" ]; then echo absent; else echo present; fi'
+  const first = await runtime.handle(
+    { command: process.platform === 'win32' ? 'Write-Output ok' : 'echo ok', keep_session: true },
+    { conversationId: 31, workspace: dir, needApproval: false },
+  )
+  const result = await runtime.handle(
+    { command, session_id: first.session_id, keep_session: true },
+    { conversationId: 31, workspace: '', needApproval: false },
+  )
+  assert.equal(result.exit_code, 0)
+  assert.match(result.output, /absent/)
+})
+
 test('exec captures stdout, stderr and the real exit code', async (t) => {
   const { runtime, dir } = createRuntime(t)
   const result = await runtime.handle(
@@ -76,6 +109,23 @@ test('exec captures stdout, stderr and the real exit code', async (t) => {
   assert.equal(fs.readFileSync(result.output_file, 'utf8').includes('validation failed'), true)
   const listed = await runtime.handle({ action: 'list' }, { conversationId: 11 })
   assert.equal(listed.sessions.length, 0)
+})
+
+test('write_stdin also unsets MAO_SESSION_WORKSPACE when a reused session has no workspace', async (t) => {
+  const { runtime, dir } = createRuntime(t)
+  const command = process.platform === 'win32'
+    ? 'if ($null -eq $env:MAO_SESSION_WORKSPACE) { Write-Output absent } else { Write-Output present }'
+    : 'if [ -z "${MAO_SESSION_WORKSPACE+x}" ]; then echo absent; else echo present; fi'
+  const first = await runtime.handle(
+    { command: process.platform === 'win32' ? 'Write-Output ok' : 'echo ok', keep_session: true },
+    { conversationId: 32, workspace: dir, needApproval: false },
+  )
+  const result = await runtime.handle(
+    { action: 'write_stdin', session_id: first.session_id, input: command, keep_session: true },
+    { conversationId: 32, workspace: '', needApproval: false },
+  )
+  assert.equal(result.exit_code, 0)
+  assert.match(result.output, /absent/)
 })
 
 test('keep_session reuses cwd after cd and refreshes current_workdir', async (t) => {

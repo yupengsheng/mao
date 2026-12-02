@@ -1,3 +1,15 @@
+## 1.0.35 (2026-12-02)
+
+### 后端
+- **限制飞书 / 钉钉进度卡片正文长度**：正文超限时优先回退到段落或完整行边界，最后按 Unicode 码点安全截断并附带会话详情提示；飞书流式正文达到上限后冻结本轮展示，避免卡片被超长内容拒收。
+- **补充 Shell 会话上下文**：CLOUD shell 始终注入当前会话绑定的 `MAO_SESSION_WORKSPACE`，切换 `workdir` 或在 shell 内 `cd` 不会改变它；无绑定工作区时清理残留变量。LOCAL 模式提示实际命令宿主，减少把 PowerShell / bash 语法混用的误判。
+
+### 前端（桌面 / Web / 安卓 / iOS）
+- **规范化 Git 工作区地址**：新建 Git 工作区支持粘贴 `git clone` 命令及常见 SSH 地址，默认端口 SSH 地址自动转换为 HTTPS，并提示使用 Git 凭证；非默认端口、别名主机和不完整地址继续要求填写 HTTPS。
+
+### 终端 CLI（mao-cli）
+- **同步 Shell 工作区变量说明**：`mao-agent` 本地 shell 与桌面 Electron shell 对 `MAO_SESSION_WORKSPACE` 的注入和清理口径保持一致。
+
 ## 1.0.34 (2026-12-01)
 
 ### 后端

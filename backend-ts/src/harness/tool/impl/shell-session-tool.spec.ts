@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShellSessionTool } from './shell-session-tool.js';
 import { SecurityException } from '../../safety/path-sandbox.js';
@@ -144,6 +145,7 @@ describe('ShellSessionTool marker and environment handling', () => {
   function harness(
     readResult: Partial<{ output: string; truncated: boolean; completed: boolean; exitCode: number | null; matched: string | null }> = {},
     baseUrlProvider?: { getSiteBaseUrl: () => Promise<string | null> },
+    sessionWorkspace: string | null = null,
   ) {
     const shellSession = {
       sessionId: 'sh-1',
@@ -154,6 +156,7 @@ describe('ShellSessionTool marker and environment handling', () => {
       setCurrentWorkdir: vi.fn(),
       currentWorkdir: '/tmp',
       outputFile: '/tmp/out.log',
+      envWorkspace: sessionWorkspace,
       isAlive: () => true,
       peekBuffer: () => '',
       pendingCommand: null as { marker: string; keepSession: boolean; persist: boolean; taskId: string | null } | null,
@@ -290,6 +293,33 @@ describe('ShellSessionTool marker and environment handling', () => {
     const { tool, written } = harness({}, { getSiteBaseUrl: vi.fn(async () => null) });
     await tool.execute(JSON.stringify({ command: 'echo hi' }), 11, 7, '/tmp');
     expect(written()).not.toContain('MAO_BASE_URL');
+  });
+
+  it('injects MAO_SESSION_WORKSPACE as the absolute session workspace before the command', async () => {
+    const workspace = "/data/o'brien/my work";
+    const { tool, written } = harness({}, { getSiteBaseUrl: vi.fn(async () => null) }, workspace);
+    await tool.execute(JSON.stringify({ command: 'echo "$MAO_SESSION_WORKSPACE"', workdir: '/data/elsewhere' }), 11, 7, workspace);
+    const out = written();
+    const exported = `export MAO_SESSION_WORKSPACE=${"'" + path.resolve(workspace).replace(/'/g, "'\\''") + "'"}`;
+    expect(out).toContain(exported);
+    expect(out).not.toContain('export MAO_SESSION_WORKSPACE=' + "'/data/elsewhere'");
+    expect(out.indexOf('export MAO_SESSION_WORKSPACE=')).toBeLessThan(out.indexOf('echo "$MAO_SESSION_WORKSPACE"'));
+  });
+
+  it('unsets MAO_SESSION_WORKSPACE when the session has no workspace', async () => {
+    const { tool, written } = harness({}, { getSiteBaseUrl: vi.fn(async () => null) });
+    await tool.execute(JSON.stringify({ command: 'echo hi' }), 11, 7, '   ');
+    expect(written()).toContain('unset MAO_SESSION_WORKSPACE');
+    expect(written()).not.toContain('export MAO_SESSION_WORKSPACE=');
+  });
+
+  it('injects the bound workspace before write_stdin commands too', async () => {
+    const workspace = '/data/session-workspace';
+    const { tool, written } = harness({}, undefined, workspace);
+    await tool.execute(JSON.stringify({ action: 'write_stdin', session_id: 'sh-1', input: 'echo hi' }), 11, 7, workspace);
+    const out = written();
+    expect(out).toContain(`export MAO_SESSION_WORKSPACE='${workspace}'`);
+    expect(out.indexOf('export MAO_SESSION_WORKSPACE=')).toBeLessThan(out.indexOf('echo hi'));
   });
 
   it('exports ECP_TOKEN when user has an active ECP session', async () => {

@@ -152,6 +152,40 @@ describe('PromptEngine', () => {
     expect(system).toContain('本地未同步');
   });
 
+  it('names the LOCAL shell-tool host from platform and leaves CLOUD unchanged', async () => {
+    const engine = new PromptEngine(
+      { hasSkill: () => false, getAllNames: () => [], getAllDocuments: () => [] } as never,
+      { getWorkspaceRoot: () => '/ws' } as never,
+      RuntimeDataResolver.forTest('/tmp/rt', '/tmp/home'),
+      { getByUserIdAndName: async () => null } as never,
+      { getUserSkillDocuments: () => [] } as never,
+    );
+    const local = new AgentExecutionContext();
+    local.executionMode = 'LOCAL';
+    local.workspace = '/Users/me/proj';
+    local.platform = 'darwin';
+    local.shellPath = '/bin/zsh';
+    const localSystem = (await engine.buildRequest(local)).messages[0].content as string;
+    expect(localSystem).toContain('命令宿主：`bash --norc --noprofile`');
+    expect(localSystem).toContain('Shell：/bin/zsh');
+    expect(localSystem).toContain('命令在这一宿主里执行');
+
+    const windows = new AgentExecutionContext();
+    windows.executionMode = 'LOCAL';
+    windows.workspace = 'D:\\proj';
+    windows.platform = 'win32';
+    const windowsSystem = (await engine.buildRequest(windows)).messages[0].content as string;
+    expect(windowsSystem).toContain('命令宿主：`powershell.exe -NoProfile -NonInteractive`');
+
+    const cloud = new AgentExecutionContext();
+    cloud.executionMode = 'CLOUD';
+    cloud.workspace = '/opt/mao-data/workspace/1';
+    cloud.platform = 'linux';
+    const cloudSystem = (await engine.buildRequest(cloud)).messages[0].content as string;
+    expect(cloudSystem).toContain('CLOUD 云端模式');
+    expect(cloudSystem).not.toContain('命令宿主');
+  });
+
   it('injects embed channel base and skips coding workspace when page tools exist', async () => {
     const workspace = useTmpDir('pe-embed-');
     writeFileSync(join(workspace, 'AGENTS.md'), '# agents\nshould-not-appear\n');

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CARD_BODY_MAX, CARD_TRUNCATE_NOTICE } from '../common/card-text.js';
 import { buildFeishuProgressCard, createSessionDetailUrlResolver, feishuSessionDetailUrl, formatFeishuDuration, limitMarkdownTables, type FeishuSubagentSummary } from './progress-card.js';
 
 type CardElement = {
@@ -80,7 +81,27 @@ describe('飞书进度卡片状态行', () => {
     expect(statusLineOf(buildFeishuProgressCard('COMPLETED', 0, '任务结果', []))).toBe('**状态：处理完成**');
     expect(statusLineOf(buildFeishuProgressCard('COMPLETED', 2, '任务结果', []))).toBe('**状态：处理完成** · 共 2 轮');
   });
+
+  it('超过 5 张表格且接近上限时，先改写表格再做最终截断', () => {
+    const table = (tableIndex: number): string => [
+      `| 表格${tableIndex} | 值 |`,
+      '| --- | --- |',
+      `| 内容${tableIndex} | ${'x'.repeat(1100)} |`,
+      '',
+    ].join('\n');
+    const source = Array.from({ length: 6 }, (_, index) => table(index + 1)).join('\n\n');
+    const rewritten = limitMarkdownTables(source);
+    const card = buildFeishuProgressCard('COMPLETED', 1, source, []);
+    const content = elementsOf(card).find((element) => element.tag === 'markdown' && element.content?.includes('| 内容1 |'))?.content ?? '';
+    expect(rewritten.length).toBeGreaterThan(CARD_BODY_MAX);
+    expect(content.length).toBeLessThanOrEqual(CARD_BODY_MAX);
+    expect(content.endsWith(CARD_TRUNCATE_NOTICE)).toBe(true);
+    expect(content).toContain('| 内容1 |');
+    expect(content).toContain('| 内容5 |');
+    expect(content).not.toContain('| 内容6 |');
+  });
 });
+
 
 describe('飞书进度卡片「取消任务」按钮', () => {
   const cancelAction = { sessionId: 7, sender: 'ou_sender' };

@@ -108,6 +108,7 @@ mao git delete --id 2
 
 - access token 属于敏感信息，避免写入 shell 历史时可改用环境变量拼命令
 - 克隆地址（`workspace-mode=git` 的 `gitCloneUrl`）**不要携带账号或 Token**，服务端会直接拒绝；鉴权统一由该域名的凭证经 `GIT_ASKPASS` 与 `GIT_TOKEN_<域名>` 环境变量完成
+- 桌面端新建 Git 工作区可以直接粘贴 `git clone` 命令、`git@host:group/repo.git` 或端口为 22 的 `ssh://git@host/group/repo.git`；输入框会规范化为 HTTPS 并提示使用 Git 凭证。非默认 SSH 端口、SSH 别名主机、不完整路径和非法主机不会转换，需改填 HTTPS；不要把凭证放进地址
 - 凭证会被写进工作区 `.git/config`、会话日志与对话历史，因此任何位置都不要把 Token 拼进仓库 URL
 - CLOUD `workspace-mode=git` 前应确保对应域名凭证已配置，否则私有仓库克隆会失败
 

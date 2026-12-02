@@ -107,6 +107,7 @@ mao-agent -p "检查本次 PR 是否有明显的安全问题" \
 |------|------|
 | `MAO_TOKEN` / `MAO_REFRESH_TOKEN` | JWT（兼容旧名 `MAO_ADMIN_TOKEN` / `MAO_USER_TOKEN` / `MAO_ADMIN_REFRESH_TOKEN` / `MAO_USER_REFRESH_TOKEN`） |
 | `MAO_BASE_URL` | 站点地址，如 `https://mao.example.com`（也接受 `/api` 与 `/api/v1`）；未配置时登录会要求先设置，见 [config.md](config.md#站点域名) |
+| `MAO_SESSION_WORKSPACE` | 会话绑定工作区的绝对路径。由平台自动注入，`workdir` 或 shell 内 `cd` 不会改变；无工作区时不设置。不要手动覆盖或把它当作当前 cwd |
 | `MAO_AGENT_OUTPUT_FORMAT` | 默认输出格式 |
 | `MAO_AGENT_VERBOSE` | `1`/`true` 默认展开工具输出，`0`/`false` 强制折叠 |
 | `MAO_AGENT_REPO` / `MAO_AGENT_REF` | `update` 默认仓库与分支/标签（等价于 `--repo` / `--ref`） |

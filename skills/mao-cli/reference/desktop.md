@@ -116,11 +116,10 @@ macOS 窗口态顶栏左侧为红绿灯留白。进入全屏后红绿灯隐藏�
 | 新建 | 可填项目名或临时工作区 |
 | Git 初始化 | HTTPS clone，见下文 |
 
-**Git 工作区**：仅 HTTPS；私有库先在「设置 → Git 凭证」配 Token；可指定分支。大仓库 clone 可能 1–2 分钟。
+**Git 工作区**：输入框接受 HTTPS 地址，也会把粘贴的 `git clone` 命令、`git@host:group/repo.git` 和端口缺省 / 22 的 `ssh://git@host/group/repo.git` 规范化为 HTTPS；转换后使用「设置 → Git 凭证」里的 Access Token。非默认 SSH 端口、SSH 别名主机、不完整路径和非法主机不会转换，需填写 HTTPS。私有库先在「设置 → Git 凭证」配 Token；可指定分支。大仓库 clone 可能 1–2 分钟。
 
-## LOCAL 本地模式
+本地桌面 shell 会按客户端实际平台执行：macOS / Linux 使用 `bash --norc --noprofile`，Windows 使用 `powershell.exe -NoProfile -NonInteractive`。LOCAL 会话提示词会显示对应的命令宿主；命令语法应按该宿主书写。
 
-仅 Electron：选本机目录，工具在电脑上执行。浏览器不支持。详见 [electron.md](electron.md)。
 
 ## 输入与多模态
 
