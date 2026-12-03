@@ -87,6 +87,7 @@ Object.defineProperty(globalThis, 'window', {
 
 const { useStreamWS } = await import('./useStreamWS')
 const { useSessionStore } = await import('../stores/session')
+const { useBrowserLiveStore } = await import('../stores/browserLive')
 const { useChat } = await import('./useChat')
 const { api } = await import('../api')
 
@@ -131,6 +132,37 @@ describe('useStreamWS round progress text', () => {
     const assistant = useSessionStore().getMessages('9')?.find(message => message.role === 'assistant')
     expect(assistant?.content).toBe(text)
     expect(assistant?.segments?.filter(segment => segment.type === 'text')).toHaveLength(1)
+  })
+})
+
+describe('useStreamWS browser-live 上行', () => {
+  it('Web 端把协作输入和画质控制送入已认证 WS', async () => {
+    const { connect } = useStreamWS()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+
+    const browserLive = useBrowserLiveStore()
+    browserLive.inputBrowser(42, {
+      targetId: 'target-1',
+      events: [{ type: 'insertText', text: 'hello' }],
+    })
+    browserLive.sendQuality({ quality: 3, fps: 12 }, 42)
+
+    expect(sockets[0].sent.filter(message => message.type === 'browser_live_input')).toEqual([
+      {
+        type: 'browser_live_input',
+        sessionId: 42,
+        data: { targetId: 'target-1', events: [{ type: 'insertText', text: 'hello' }] },
+      },
+    ])
+    expect(sockets[0].sent.filter(message => message.type === 'browser_live_quality')).toEqual([
+      {
+        type: 'browser_live_quality',
+        sessionId: 42,
+        data: { quality: 3, fps: 12 },
+      },
+    ])
   })
 })
 

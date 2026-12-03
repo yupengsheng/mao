@@ -251,14 +251,14 @@ CLI：`mao http-tool list|enabled|stats|create|update|delete|set-enabled|test`�
   - 公司 SSO（0.0.111）：启用开关、校验域名白名单、宿主 Origin 白名单、Access 有效期、校验超时；白名单支持换行或逗号输入，宿主 Origin 可填精确 HTTP/HTTPS Origin（支持 HTTP、localhost、IP 与非默认端口）、`https://*.example.com`（仅 HTTPS，任意层级子域、不含根域、端口严格匹配）或 `*`（所有来源）。以 `auth.companySso.config` 完整快照保存，新换票即时生效，取消 SSO 环境变量。业务系统仍用 `MaoChat.init` 的 `auth.checkUrl` 指定接口地址，详见 [SSO 配置](config.md#公司-ssoweb-embed-sdk)。
   - ECP 飞书登录、LDAP 认证、飞书 OAuth 登录（0.0.82 起由环境变量迁入）
   - 集成配置（0.0.298）：浮窗助手 Agent（`embed.agentId`，留空回落系统默认 Agent，见下文「浮窗助手」）
-- **文件与存储**：上传（存储方式 local/OSS、访问前缀、单文件大小上限）、阿里云 OSS 对象存储与 STS 临时凭证
+- **文件与存储**：上传（存储方式 local/OSS、访问前缀、单文件大小上限）、阿里云 OSS 对象存储与 STS 临时凭证；已废弃的 `oss.sts.*` 历史设置不再在系统设置页面显示，数据库历史行保留供兼容读取，勿重新添加到管理后台配置。
 - **Agent 引擎**：Agent 运行（0.0.88 迁入，线程池与 WS 超时重启生效）、LLM 超时与重试、上下文压缩（Harness 调参 0.0.89 迁入，保存后重启后端生效）
 - **模型任务**（各功能的默认模型，留空则跟随会话/系统默认）：会话（`session.titleModelId` 标题生成）、代码（`git.commitMessageModelId` Git 提交信息）、记忆（`memory.extractionModelId` 记忆自动抽取）
 - **工具与终端**：网络工具（Tavily / TinyFish 搜索实现切换与各自 API Key，0.0.83 新增双实现）、网页抓取、Shell 会话、云端终端、审批（审批模型与 Jev 前置决策；「测试连接」用当前表单探测 Jev 端点与 API Key，可未保存）、自定义 HTTP 工具（`tools.http.privateAllowlist` 内网放行 CIDR 清单，见 [http-tool.md](http-tool.md)）、Shell 环境变量（系统级变量与总开关 `shell.envVars.enabled`，变量 CRUD 见 [env.md](env.md)）
 - **通知与消息**：任务通知（0.0.88 迁入，即时生效）、微信（`weixin.agentId` / `weixin.modelId` 微信通道 Agent 与模型）
 - **平台与运维**：菜单可见性（`admin.menu.hidden`，部署级隐藏不用的功能菜单；隐藏不影响访问权限，「系统设置」不可隐藏，详见下文）、分享（匿名分享链接开关）、审计（日志保留天数，后台每小时据此自动清理）、用量（LLM 调用流水保留天数、会话活动保留天数，均默认 180 天、最低 90 天，后台每小时据此自动清理）、运行环境（工作区与 Skill 目录只读展示；容器模式额外展示运行时镜像、依赖指纹、最近预检与在线容器连接健康状态，不主动触发预检）、容器管理（Docker 模式下列出在册容器和未在册残留容器，展示用户名称与 Agent 名称，支持按关键词、运行状态、在册状态和忙碌状态筛选及客户端分页；可单个重建 / 删除或按筛选结果批量处理，权限 `container:manage`）
 
-读写需 `settings:read` / `settings:write` 权限；页面顶部的搜索框支持按配置名称、key、说明或选项搜索，选中结果会跳到对应控件并短暂高亮（SSO / ECP 等 JSON 配置可定位到具体子字段）。左侧目录按上述分两级展示（默认折叠为分组标题行，点击分组或滚动到该组内容时自动展开），可快速跳转分组；滚动右侧配置时目录固定不跟随页面滚走。CLI：`mao settings list|set`（见 [settings.md](settings.md)）。
+读写需 `settings:read` / `settings:write` 权限；页面顶部的搜索框支持按配置名称、key、说明或选项搜索，选中结果会跳到对应控件并短暂高亮（SSO / ECP 等 JSON 配置可定位到具体子字段）。已废弃的 `oss.sts.*` 行即使仍存在于数据库，也不会进入页面搜索、分类卡片或通用表单未保存检查。左侧目录按上述分两级展示（默认折叠为分组标题行，点击分组或滚动到该组内容时自动展开），可快速跳转分组；滚动右侧配置时目录固定不跟随页面滚走。CLI：`mao settings list|set`（见 [settings.md](settings.md)）。
 
 ### 菜单可见性
 

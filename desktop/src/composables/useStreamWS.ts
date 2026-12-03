@@ -15,7 +15,7 @@ import { notifyInboxSystemUpdate, setupDesktopNotifyBridge } from './useInboxSys
 import { ensureDesktopShellBridgeFromWs } from './useDesktopShell'
 import { resolveFileChangeWorkspace } from '../utils/file-change-workspace'
 import { getToolInputPreview } from '../utils/toolDisplay'
-import { decodeBrowserFrameBinary } from '@mao/contracts'
+import { decodeBrowserFrameBinary, type BrowserQualityControl, type BrowserQualityLevel } from '@mao/contracts'
 import {
   clearApprovalVoted,
   clearLocallyReleased,
@@ -175,6 +175,14 @@ const messageSavedCallbacks = new Map<string, MessageSavedCallback>()
 let skillSyncListenerRegistered = false
 /** Web 端停止通道（store.stopBrowser → WS 帧）注入只注册一次 */
 let browserLiveWebStopRegistered = false
+/** Electron CLOUD 输入 relay 监听只注册一次 */
+let browserLiveInputRelayRegistered = false
+/** Web 端输入直发通道只注册一次 */
+let browserLiveWebInputRegistered = false
+/** Electron CLOUD 画质 relay 监听只注册一次 */
+let browserLiveQualityRelayRegistered = false
+/** Web 端画质直发通道只注册一次 */
+let browserLiveWebQualityRegistered = false
 /** Electron 观看意图 relay 监听只注册一次 */
 let browserLiveWatchRelayRegistered = false
 /** 观看意图直发通道只注册一次 */
@@ -253,6 +261,55 @@ export function useStreamWS() {
     browserLiveWebStopRegistered = true
     useBrowserLiveStore().setStopRequester((sessionId: number) => {
       void sendReliable({ type: 'browser_live_stop', sessionId })
+    })
+  }
+
+  // 协作输入（技术方案 2026-11-27 §7.3）：普通 send 不排队不重试——输入丢了就丢了。
+  // Electron CLOUD：主进程把输入转请本 renderer 发 WS 帧（与 stop-relay 同范式）。
+  if (!browserLiveInputRelayRegistered && isElectronClient()) {
+    browserLiveInputRelayRegistered = true
+    ;(window as any).electronAPI?.browserLive?.onInputRelay?.((payload: {
+      sessionId: number
+      payload: { targetId: string | null; events: unknown[] }
+    }) => {
+      if (payload?.sessionId != null) {
+        send({ type: 'browser_live_input', sessionId: payload.sessionId, data: payload.payload })
+      }
+    })
+  }
+
+  // Web 端：注入输入通道让 store.inputBrowser 直接发 WS 帧。
+  if (!browserLiveWebInputRegistered && !isElectronClient()) {
+    browserLiveWebInputRegistered = true
+    useBrowserLiveStore().setInputRequester((sessionId: number, data: { targetId: string | null; events: unknown[] }) => {
+      send({ type: 'browser_live_input', sessionId, data })
+    })
+  }
+
+  // 画质/帧率控制（常开协作方案 2026-11-28）：低频控制帧，普通 send（不排队不重试，
+  // 丢了等下一次档位变化重报）。Electron CLOUD：主进程把 control 转请本 renderer 发 WS 帧。
+  if (!browserLiveQualityRelayRegistered && isElectronClient()) {
+    browserLiveQualityRelayRegistered = true
+    ;(window as any).electronAPI?.browserLive?.onQualityRelay?.((payload: { sessionId: number; level: BrowserQualityLevel }) => {
+      if (payload?.sessionId != null) {
+        send({ type: 'browser_live_quality', sessionId: payload.sessionId, data: { level: payload.level } })
+      }
+    })
+    ;(window as any).electronAPI?.browserLive?.onQualityControlRelay?.((payload: {
+      sessionId: number
+      data: BrowserQualityControl
+    }) => {
+      if (payload?.sessionId != null && payload?.data != null) {
+        send({ type: 'browser_live_quality', sessionId: payload.sessionId, data: payload.data })
+      }
+    })
+  }
+
+  // Web 端：注入画质控制通道让 store.sendQuality 直接发 WS 帧。
+  if (!browserLiveWebQualityRegistered && !isElectronClient()) {
+    browserLiveWebQualityRegistered = true
+    useBrowserLiveStore().setQualityRequester((sessionId: number, control: BrowserQualityControl) => {
+      send({ type: 'browser_live_quality', sessionId, data: control })
     })
   }
 

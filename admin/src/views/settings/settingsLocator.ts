@@ -41,6 +41,16 @@ export interface SearchHit {
 
 const RESULT_LIMIT_DEFAULT = 8
 
+/**
+ * 已从设置页撤下的废弃 key。库行保留供回溯，运行时不再读取。
+ * 按前缀匹配，避免同族 key 漏进分类卡片或搜索。
+ */
+const RETIRED_SETTING_PREFIXES = ['oss.sts.']
+
+export function isRetiredSettingKey(key: string): boolean {
+  return RETIRED_SETTING_PREFIXES.some((prefix) => key.startsWith(prefix))
+}
+
 function compact(value: string): string {
   return value.toLowerCase().replace(/[\s._\-·/\\（）()：:，,、]+/g, '')
 }
@@ -176,7 +186,7 @@ export function buildSettingsLocatorFields(args: {
     })
   }
   for (const row of args.rows) {
-    if (args.coveredKeys.has(row.settingKey)) continue
+    if (args.coveredKeys.has(row.settingKey) || isRetiredSettingKey(row.settingKey)) continue
     const category = row.category || '未分类'
     const description = (row.description ?? '').trim()
     fields.push({
