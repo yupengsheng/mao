@@ -47,6 +47,14 @@ export const APPROVAL_MODEL_ID_KEY = 'approval.modelId';
 export const MEMORY_EXTRACTION_MODEL_ID_KEY = 'memory.extractionModelId';
 /** 哨兵轮询记录保留天数（V148，默认 90）。 */
 export const SIGNAL_CHECK_RETENTION_DAYS_KEY = 'signal.checkRetentionDays';
+/** 审计日志保留天数（V048，默认 180）。 */
+export const AUDIT_RETENTION_DAYS_KEY = 'audit.retentionDays';
+/** LLM 调用流水保留天数（V182，默认 180，最低 90 以覆盖管理后台 90 天分析窗口）。 */
+export const USAGE_LLM_CALL_RETENTION_DAYS_KEY = 'usage.llmCallRetentionDays';
+export const USAGE_LLM_CALL_MIN_RETENTION_DAYS = 90;
+/** 会话活动（运行轨迹工具明细）保留天数（V183，默认 180，最低 90 以覆盖管理后台 90 天分析窗口）。 */
+export const USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY = 'usage.sessionActivityRetentionDays';
+export const USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS = 90;
 /** 浏览器直播录制开关（V202，默认关）：开=sidecar 采集侧把每场直播帧序列落盘为回放。 */
 export const BROWSER_LIVE_RECORD_ENABLED_KEY = 'browserLive.recordEnabled';
 /** 浏览器直播回放本地保留天数（V202，默认 7；0=不按天清理本地，也不自动归档）。 */
@@ -430,7 +438,7 @@ export class SystemSettingService {
       if (setting.editable == null || setting.editable !== 1) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, `该配置仅展示，不支持在后台修改: ${item.key}`);
       }
-      rows.push({ setting, next: await this.resolveNextValue(setting, item.value) });
+      rows.push({ setting, next: await this.resolveNextValue(setting, item.value, true) });
     }
     if (rows.some(({ setting }) => NOTIFY_EMAIL_KEYS.includes(setting.settingKey))) {
       await this.validateEmailSmtpGroup(new Map(rows.map(({ setting, next }) => [setting.settingKey, next])));
@@ -438,6 +446,7 @@ export class SystemSettingService {
     if (rows.some(({ setting }) => this.isBrowserReplayArchiveGroupKey(setting.settingKey))) {
       await this.validateBrowserReplayArchiveGroup(new Map(rows.map(({ setting, next }) => [setting.settingKey, next])));
     }
+    await this.validateBatchInteractiveLogin(rows);
     return this.settingRepo.transaction(async (tx) => {
       const result: SystemSetting[] = [];
       for (const { setting, next } of rows) {
@@ -950,18 +959,45 @@ export class SystemSettingService {
     return setting?.isSecret === 1 ? this.decryptSecret(stored) : stored;
   }
 
-  private async resolveNextValue(setting: SystemSetting, value: string | null | undefined): Promise<string | null> {
+  private async validateBatchInteractiveLogin(rows: Array<{ setting: SystemSetting; next: string | null }>): Promise<void> {
+    const loginKeys = new Set([PASSWORD_LOGIN_ENABLED_KEY, FEISHU_ENABLED_KEY, FEISHU_APP_ID_KEY, ECP_CONFIG_KEY]);
+    if (!rows.some(({ setting }) => loginKeys.has(setting.settingKey))) return;
+    const pending = new Map(rows.map(({ setting, next }) => [setting.settingKey, next]));
+    const ecp = pending.has(ECP_CONFIG_KEY)
+      ? this.parseEcpConfig(pending.get(ECP_CONFIG_KEY))
+      : await this.getEcpConfig();
+    await this.assertInteractiveLoginRemains({
+      password: pending.has(PASSWORD_LOGIN_ENABLED_KEY)
+        ? isEnabledFlag(pending.get(PASSWORD_LOGIN_ENABLED_KEY))
+        : undefined,
+      feishuEnabled: pending.has(FEISHU_ENABLED_KEY)
+        ? isEnabledFlag(pending.get(FEISHU_ENABLED_KEY))
+        : undefined,
+      feishuAppId: pending.has(FEISHU_APP_ID_KEY) ? pending.get(FEISHU_APP_ID_KEY) ?? '' : undefined,
+      ecpEnabled: ecp.enabled,
+      ecpAppCode: ecp.appCode,
+      ecpBaseUrl: ecp.baseUrl,
+    });
+  }
+
+  private async resolveNextValue(
+    setting: SystemSetting,
+    value: string | null | undefined,
+    skipInteractiveLoginCheck = false,
+  ): Promise<string | null> {
     if (setting.settingKey === COMPANY_SSO_CONFIG_KEY) {
       const { requireHttps: _requireHttps, ...config } = this.parseCompanySsoConfig(value);
       return JSON.stringify(config);
     }
     if (setting.settingKey === ECP_CONFIG_KEY) {
       const config = this.parseEcpConfig(value);
-      await this.assertInteractiveLoginRemains({
-        ecpEnabled: config.enabled,
-        ecpAppCode: config.appCode,
-        ecpBaseUrl: config.baseUrl,
-      });
+      if (!skipInteractiveLoginCheck) {
+        await this.assertInteractiveLoginRemains({
+          ecpEnabled: config.enabled,
+          ecpAppCode: config.appCode,
+          ecpBaseUrl: config.baseUrl,
+        });
+      }
       return JSON.stringify(config);
     }
     if (setting.isSecret === 1) {
@@ -971,14 +1007,14 @@ export class SystemSettingService {
       if (value === SECRET_MASK) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '不能提交掩码值，请输入新值或留空');
       }
-      await this.validateValue(setting.settingKey, value);
+      await this.validateValue(setting.settingKey, value, skipInteractiveLoginCheck);
       if (value === '') {
         return '';
       }
       return this.encryptSecret(value);
     }
     const normalized = value != null ? value : '';
-    await this.validateValue(setting.settingKey, normalized);
+    await this.validateValue(setting.settingKey, normalized, skipInteractiveLoginCheck);
     return normalized;
   }
 
@@ -1047,6 +1083,29 @@ export class SystemSettingService {
         setting.value = runtimeValues[setting.settingKey];
       }
     }
+  }
+
+  /** 审计日志保留天数（audit.retentionDays，V048；默认 180）。 */
+  async getAuditRetentionDays(): Promise<number> {
+    const raw = await this.getOpt(AUDIT_RETENTION_DAYS_KEY);
+    const n = raw == null ? NaN : Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : 180;
+  }
+
+  /** LLM 调用流水保留天数（usage.llmCallRetentionDays，V182；默认 180，最低 90）。 */
+  async getLlmCallRetentionDays(): Promise<number> {
+    const raw = await this.getOpt(USAGE_LLM_CALL_RETENTION_DAYS_KEY);
+    const n = raw == null ? NaN : Number(raw);
+    if (!Number.isInteger(n) || n <= 0) return 180;
+    return Math.max(USAGE_LLM_CALL_MIN_RETENTION_DAYS, n);
+  }
+
+  /** 会话活动保留天数（usage.sessionActivityRetentionDays，V183；默认 180，最低 90）。 */
+  async getSessionActivityRetentionDays(): Promise<number> {
+    const raw = await this.getOpt(USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY);
+    const n = raw == null ? NaN : Number(raw);
+    if (!Number.isInteger(n) || n <= 0) return 180;
+    return Math.max(USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS, n);
   }
 
   async getOpenApiCallLogRetentionDays(): Promise<number> {
@@ -1161,7 +1220,11 @@ export class SystemSettingService {
     }
   }
 
-  private async validateValue(key: string, value: string | null | undefined): Promise<void> {
+  private async validateValue(
+    key: string,
+    value: string | null | undefined,
+    skipInteractiveLoginCheck = false,
+  ): Promise<void> {
     if (key === ADMIN_MENU_HIDDEN_KEY) {
       this.validateAdminMenuHidden(value);
       return;
@@ -1170,15 +1233,15 @@ export class SystemSettingService {
       if (!/^(true|false)$/i.test((value ?? '').trim())) {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '账号密码登录开关必须为 true 或 false');
       }
-      if (/^false$/i.test(value!.trim())) {
+      if (!skipInteractiveLoginCheck && /^false$/i.test(value!.trim())) {
         await this.assertInteractiveLoginRemains({ password: false });
       }
       return;
     }
-    if (key === FEISHU_ENABLED_KEY && /^(false|0)$/i.test((value ?? '').trim())) {
+    if (key === FEISHU_ENABLED_KEY && !skipInteractiveLoginCheck && /^(false|0)$/i.test((value ?? '').trim())) {
       await this.assertInteractiveLoginRemains({ feishuEnabled: false });
     }
-    if (key === FEISHU_APP_ID_KEY) {
+    if (key === FEISHU_APP_ID_KEY && !skipInteractiveLoginCheck) {
       await this.assertInteractiveLoginRemains({ feishuAppId: value ?? '' });
     }
     if (key === WEIXIN_AGENT_ID_KEY || key === EMBED_AGENT_ID_KEY) {
@@ -1221,6 +1284,12 @@ export class SystemSettingService {
     }
     if (key === BROWSER_REPLAY_ARCHIVE_PROVIDER_KEY && !isArchiveProvider(value!)) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '归档存储仅支持 oss / cos / obs');
+    }
+    if (key === USAGE_LLM_CALL_RETENTION_DAYS_KEY && Number(value) < USAGE_LLM_CALL_MIN_RETENTION_DAYS) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, 'LLM 调用流水保留天数不能少于 90 天');
+    }
+    if (key === USAGE_SESSION_ACTIVITY_RETENTION_DAYS_KEY && Number(value) < USAGE_SESSION_ACTIVITY_MIN_RETENTION_DAYS) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '会话活动保留天数不能少于 90 天');
     }
     if (key.endsWith('Days') || key.endsWith('Size') || key.endsWith('SizeMb')
       || key.endsWith('TimeoutMs') || key.endsWith('DelayMs')

@@ -33,6 +33,10 @@ function makeService() {
     selectMatchingSessions: vi.fn(async () => [{ sessionId: 11, hitCount: 1, maxScore: 1 }]),
     countMatchingSessions: vi.fn(async () => 1),
     selectByIds: vi.fn(async () => [{ id: 11, title: 't', sessionType: 'NORMAL', agentId: 9, updatedAt: '2026-01-01 00:00:00' }]),
+    selectUserSearchSessions: vi.fn(async () => ({
+      sessions: [{ sessionId: 11, title: 't', sessionType: 'NORMAL', parentSessionId: null, updatedAt: '2026-01-01 00:00:00', phase: 'IDLE', status: 'ACTIVE', agentId: 9 }],
+      candidateLimitReached: false,
+    })),
     markPhaseIfIn: vi.fn(async () => 1),
   };
   const messageRepo = {
@@ -54,6 +58,8 @@ function makeService() {
     selectRangeThrough: vi.fn(async () => []),
     selectToolMessagesByCallIds: vi.fn(async () => []),
     selectMessagesForSearch: vi.fn(async () => []),
+    selectSessionIdsByContentLike: vi.fn(async () => [11]),
+    selectUserSearchHits: vi.fn(async () => [{ messageId: 1, sessionId: 11, role: 'USER', content: 'hello world keyword', createdAt: '2026-01-02 00:00:00' }]),
     selectHitMessages: vi.fn(async () => [{ messageId: 1, sessionId: 11, role: 'USER', content: 'hello world keyword', createdAt: null, score: 1 }]),
     selectFirstMatchingMessages: vi.fn(async () => []),
     selectLastUserMessage: vi.fn(async () => null),
@@ -259,10 +265,13 @@ describe('SessionService extra', () => {
     sessionRepo.list.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 20 }]).mockResolvedValueOnce([]);
     await service.listSubagentSessionsWithSideTasks(1, 7);
     sessionRepo.selectPage.mockResolvedValue({ records: [], total: 0 });
-    await service.listSessionsForAdmin(1, 10, 7, 9, 'CLOUD', 'RUNNING,IDLE', 'kw', 'ACTIVE');
+    await service.listSessionsForAdmin(
+      1, 10, 7, 9, 'CLOUD', 'RUNNING,IDLE', 'kw', 'ACTIVE', null, null, null, null,
+      { dateFrom: '2026-01-01', dateTo: '2026-01-07' },
+    );
     await service.listSessionsForAdmin(1, 10, null, null, null, 'IDLE', null, null);
 
-    const hits = await service.searchMessages(7, 'keyword');
+    const hits = await service.searchMessages(7, 'keyword', { dateFrom: '2026-01-01', dateTo: '2026-01-07' });
     expect(hits.items[0].hits[0].snippet).toBeTruthy();
     await expect(service.searchMessages(7, '')).rejects.toBeInstanceOf(BusinessException);
     expect(service.extractVisibleText(null)).toBeNull();

@@ -378,7 +378,7 @@ describe('SystemSettingService', () => {
 
   it('updateValidatesStorageModeEnum', async () => {
     vi.mocked(mapper.findByKey).mockResolvedValue(setting('upload.storageMode', '集成配置', 1));
-    await expect(service().update('upload.storageMode', 's3')).rejects.toThrow(/local 或 oss/);
+    await expect(service().update('upload.storageMode', 's3')).rejects.toThrow(/local \/ oss \/ cos \/ obs/);
   });
 
   it('updateValidatesWebSearchProviderEnum', async () => {

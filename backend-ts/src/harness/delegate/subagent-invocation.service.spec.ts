@@ -7,6 +7,11 @@ function sqlText(value: unknown): string {
   return typeof value === 'string' ? value : String((value as { sql?: unknown })?.sql ?? '');
 }
 
+function sqlValues(value: unknown): unknown[] {
+  const values = (value as { values?: unknown[] })?.values;
+  return Array.isArray(values) ? values : [];
+}
+
 function setup(child: Session | null = {
   id: 42, parentSessionId: 10, sessionType: 'SUBAGENT', phase: 'COMPLETED',
 }) {
@@ -34,8 +39,9 @@ describe('SubagentInvocationService 运行身份继承（§5.8）', () => {
     expect(result.child.lastRuntimeUserId).toBe(67);
     const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
-    const [sql, params] = insert!;
-    const sqlString = sqlText(sql);
+    const [statement] = insert!;
+    const sqlString = sqlText(statement);
+    const params = sqlValues(statement);
     const cols = sqlString.slice(sqlString.indexOf('(') + 1, sqlString.indexOf(')')).split(', ').map((c) => c.replace(/`/g, ''));
     // 列名与值按位对齐：漏字段/串位都会在这里暴露。
     expect(params[cols.indexOf('last_runtime_user_id')]).toBe(67);
@@ -86,7 +92,9 @@ describe('SubagentInvocationService 执行设备继承', () => {
     expect(result.child.targetDeviceName).toBe('父会话桌面端');
     const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
-    const [sql, params] = insert!;
+    const [statement] = insert!;
+    const sql = sqlText(statement);
+    const params = sqlValues(statement);
     const cols = sql.slice(sql.indexOf('(') + 1, sql.indexOf(')')).split(', ').map((c: string) => c.replace(/`/g, ''));
     expect(params[cols.indexOf('target_device_id')]).toBe('dev-parent');
     expect(params[cols.indexOf('target_device_name')]).toBe('父会话桌面端');
@@ -101,7 +109,9 @@ describe('SubagentInvocationService 执行设备继承', () => {
     expect(result.child.targetDeviceName).toBe(empty);
     const insert = connection.execute.mock.calls.find(([sql]) => sqlText(sql).startsWith('INSERT INTO `session`'));
     expect(insert).toBeTruthy();
-    const [sql, params] = insert!;
+    const [statement] = insert!;
+    const sql = sqlText(statement);
+    const params = sqlValues(statement);
     const cols = sql.slice(sql.indexOf('(') + 1, sql.indexOf(')')).split(', ').map((c: string) => c.replace(/`/g, ''));
     for (const col of ['target_device_id', 'target_device_name']) {
       // undefined 可省略写入；显式 null 必须原样写入，不得生成默认设备。
@@ -116,15 +126,19 @@ describe('SubagentInvocationService followup todos', () => {
     const { connection, service } = setup();
     const result = await service.createFollowupWithOptions(parent, 42, 'reviewer', '再审查', 'tc-2', notice);
     expect(result?.execution.invocationType).toBe('FOLLOWUP');
-    expect(connection.query).toHaveBeenCalledWith(expect.stringContaining('FOR UPDATE'), [42]);
-    expect(connection.execute).toHaveBeenCalledWith(clearSql, [42]);
-    expect(connection.execute.mock.calls.filter(([sql]) => sql === clearSql)).toHaveLength(1);
+    expect(connection.query).toHaveBeenCalledWith(
+      expect.objectContaining({ sql: expect.stringContaining('FOR UPDATE'), values: [42] }),
+    );
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ sql: clearSql, values: [42] }),
+    );
+    expect(connection.execute.mock.calls.filter(([statement]) => sqlText(statement) === clearSql)).toHaveLength(1);
     expect(connection.commit).toHaveBeenCalledOnce();
     expect(connection.rollback).not.toHaveBeenCalled();
     expect(connection.execute.mock.invocationCallOrder[0]).toBeGreaterThan(connection.beginTransaction.mock.invocationCallOrder[0]);
     expect(connection.commit.mock.invocationCallOrder[0]).toBeGreaterThan(connection.execute.mock.invocationCallOrder.at(-1)!);
     // 不删除历史消息/执行记录，纠偏提示与新用户消息仍正常写入。
-    const inserts = connection.execute.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO `message`'));
+    const inserts = connection.execute.mock.calls.filter(([statement]) => sqlText(statement).startsWith('INSERT INTO `message`'));
     expect(inserts).toHaveLength(notice ? 2 : 1);
   });
 
@@ -146,12 +160,14 @@ describe('SubagentInvocationService followup todos', () => {
 
   it('rolls back todo cleanup when creating the execution fails', async () => {
     const { connection, service } = setup();
-    connection.execute.mockImplementation(async (sql: string) => {
-      if (sql.startsWith('INSERT INTO `subagent_execution`')) throw new Error('insert failed');
+    connection.execute.mockImplementation(async (statement: unknown) => {
+      if (sqlText(statement).startsWith('INSERT INTO `subagent_execution`')) throw new Error('insert failed');
       return [{ affectedRows: 1, insertId: 9001 }];
     });
     await expect(service.createFollowup(parent, 42, 'reviewer', '再审查', 'tc-2')).rejects.toThrow('insert failed');
-    expect(connection.execute).toHaveBeenCalledWith(clearSql, [42]);
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ sql: clearSql, values: [42] }),
+    );
     expect(connection.rollback).toHaveBeenCalledOnce();
     expect(connection.commit).not.toHaveBeenCalled();
     expect(connection.release).toHaveBeenCalledOnce();
@@ -162,7 +178,9 @@ describe('SubagentInvocationService followup todos', () => {
     connection.execute.mockRejectedValueOnce(new Error('cleanup failed'));
     await expect(service.createFollowup(parent, 42, 'reviewer', '再审查', 'tc-2')).rejects.toThrow('cleanup failed');
     expect(connection.execute).toHaveBeenCalledTimes(1);
-    expect(connection.execute).toHaveBeenCalledWith(clearSql, [42]);
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ sql: clearSql, values: [42] }),
+    );
     expect(connection.rollback).toHaveBeenCalledOnce();
     expect(connection.commit).not.toHaveBeenCalled();
   });

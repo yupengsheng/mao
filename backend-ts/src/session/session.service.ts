@@ -54,12 +54,14 @@ import type {
   AgentLookup,
   AgentRef,
   ContextAnchor,
+  LlmModelLookup,
   FileChange,
   Message,
   MessagePage,
   MessageSearchGroup,
   MessageSearchHit,
   MessageSearchResult,
+  LocalWorkspaceSummaryRow,
   Session,
   SessionGroupBucket,
   SessionGroupPage,
@@ -104,35 +106,108 @@ export interface AdminSessionListOptions {
 export class SessionService {
   static readonly SEARCH_RESULT_LIMIT = SEARCH_RESULT_LIMIT;
 
+  private readonly sessionRepo: SessionRepository;
+  private readonly messageRepo: MessageRepository;
+  private readonly fileChangeRepo: FileChangeRepository;
+  private readonly agentLookup: AgentLookup;
+  private readonly modelLookup: LlmModelLookup | null;
+  private readonly pathSandbox: PathSandbox;
+  private readonly environmentInfoProvider: EnvironmentInfoProvider;
+  private readonly gitOperationService: GitOperationService;
+  private readonly sessionCompactionService: SessionCompactionService;
+  private readonly sessionCompactionEventService: SessionCompactionEventService;
+  private readonly todoRepo?: SessionTodoRepository;
+  private readonly cleanupRuntimeDir?: (userId: number, sessionId: number) => void;
+  private readonly closeSessionTerminals?: (sessionId: number) => void;
+  private readonly onSessionDeleted?: (sessionId: number) => Promise<void> | void;
+  private readonly deleteSessionApprovalRules?: (sessionId: number) => Promise<void>;
+  private readonly beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>;
+  private readonly experienceMount?: ExperienceMountService | null;
+  private readonly clearSessionMcpSnapshot?: (sessionId: number) => void;
+  private readonly searchLimiter: SearchConcurrencyLimiter;
+
   constructor(
-    private readonly sessionRepo: SessionRepository,
-    private readonly messageRepo: MessageRepository,
-    private readonly fileChangeRepo: FileChangeRepository,
-    private readonly agentLookup: AgentLookup,
-    private readonly pathSandbox: PathSandbox,
-    private readonly environmentInfoProvider: EnvironmentInfoProvider,
-    _userCommandService: UserCommandLookup,
-    private readonly gitOperationService: GitOperationService,
-    private readonly sessionCompactionService: SessionCompactionService,
-    private readonly sessionCompactionEventService: SessionCompactionEventService,
-    private readonly todoRepo?: SessionTodoRepository,
-    /** 会话删除时清理 runtime 目录（含上传的 incoming 文件）的回调，可选。 */
-    private readonly cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
-    /** 会话删除时关闭其全部云端终端的回调，可选。 */
-    private readonly closeSessionTerminals?: (sessionId: number) => void,
-    /** 会话删除后清理绑定资源（如定时任务）。失败只记日志，不回滚已删除的会话。 */
-    private readonly onSessionDeleted?: (sessionId: number) => Promise<void> | void,
-    /** 会话删除时物理删其会话级审批放行规则（V135 级联）。 */
-    private readonly deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
-    /** 会话删除事务内先 fence 归档索引，阻止后台任务在软删后继续写入。 */
-    private readonly beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
-    /** 团队经验库挂载（技术方案 2026-10-24 §3.3）：CLOUD 会话创建时同步 团队经验 符号链接。可选注入。 */
-    private readonly experienceMount?: ExperienceMountService | null,
-    /** 会话提升后清理旧边路会话的 CLOUD MCP 内存快照；失败只记日志。 */
-    private readonly clearSessionMcpSnapshot?: (sessionId: number) => void,
-    /** 搜索并发闸门；测试可注入更小上限验证快速失败。 */
-    private readonly searchLimiter: SearchConcurrencyLimiter = new SearchConcurrencyLimiter(),
-  ) {}
+    sessionRepo: SessionRepository,
+    messageRepo: MessageRepository,
+    fileChangeRepo: FileChangeRepository,
+    agentLookup: AgentLookup,
+    pathSandbox: PathSandbox,
+    environmentInfoProvider: EnvironmentInfoProvider,
+    userCommandService: UserCommandLookup,
+    gitOperationService: GitOperationService,
+    sessionCompactionService: SessionCompactionService,
+    sessionCompactionEventService: SessionCompactionEventService,
+    todoRepo?: SessionTodoRepository,
+    cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    closeSessionTerminals?: (sessionId: number) => void,
+    onSessionDeleted?: (sessionId: number) => Promise<void> | void,
+    deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
+    beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
+    experienceMount?: ExperienceMountService | null,
+    clearSessionMcpSnapshot?: (sessionId: number) => void,
+    searchLimiter?: SearchConcurrencyLimiter,
+  );
+  constructor(
+    sessionRepo: SessionRepository,
+    messageRepo: MessageRepository,
+    fileChangeRepo: FileChangeRepository,
+    agentLookup: AgentLookup,
+    modelLookup: LlmModelLookup,
+    pathSandbox: PathSandbox,
+    environmentInfoProvider: EnvironmentInfoProvider,
+    userCommandService: UserCommandLookup,
+    gitOperationService: GitOperationService,
+    sessionCompactionService: SessionCompactionService,
+    sessionCompactionEventService: SessionCompactionEventService,
+    todoRepo?: SessionTodoRepository,
+    cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    closeSessionTerminals?: (sessionId: number) => void,
+    onSessionDeleted?: (sessionId: number) => Promise<void> | void,
+    deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
+    beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
+    experienceMount?: ExperienceMountService | null,
+    clearSessionMcpSnapshot?: (sessionId: number) => void,
+    searchLimiter?: SearchConcurrencyLimiter,
+  );
+  constructor(
+    sessionRepo: SessionRepository,
+    messageRepo: MessageRepository,
+    fileChangeRepo: FileChangeRepository,
+    agentLookup: AgentLookup,
+    modelOrPath: LlmModelLookup | PathSandbox,
+    pathOrEnvironment: PathSandbox | EnvironmentInfoProvider,
+    environmentOrCommand: EnvironmentInfoProvider | UserCommandLookup,
+    commandOrGit: UserCommandLookup | GitOperationService,
+    gitOrCompaction: GitOperationService | SessionCompactionService,
+    compactionOrEvent: SessionCompactionService | SessionCompactionEventService,
+    eventOrTodo: SessionCompactionEventService | SessionTodoRepository | undefined,
+    ...rest: unknown[]
+  ) {
+    this.sessionRepo = sessionRepo;
+    this.messageRepo = messageRepo;
+    this.fileChangeRepo = fileChangeRepo;
+    this.agentLookup = agentLookup;
+    const hasModelLookup = typeof (modelOrPath as LlmModelLookup).findDefault === 'function';
+    const values = hasModelLookup
+      ? [pathOrEnvironment, environmentOrCommand, commandOrGit, gitOrCompaction, compactionOrEvent, eventOrTodo, ...rest]
+      : [modelOrPath, pathOrEnvironment, environmentOrCommand, commandOrGit, gitOrCompaction, compactionOrEvent, ...rest];
+    this.modelLookup = hasModelLookup ? modelOrPath as LlmModelLookup : null;
+    this.pathSandbox = values[0] as PathSandbox;
+    this.environmentInfoProvider = values[1] as EnvironmentInfoProvider;
+    this.gitOperationService = values[3] as GitOperationService;
+    this.sessionCompactionService = values[4] as SessionCompactionService;
+    this.sessionCompactionEventService = values[5] as SessionCompactionEventService;
+    this.todoRepo = values[6] as SessionTodoRepository | undefined;
+    this.cleanupRuntimeDir = values[7] as ((userId: number, sessionId: number) => void) | undefined;
+    this.closeSessionTerminals = values[8] as ((sessionId: number) => void) | undefined;
+    this.onSessionDeleted = values[9] as ((sessionId: number) => Promise<void> | void) | undefined;
+    this.deleteSessionApprovalRules = values[10] as ((sessionId: number) => Promise<void>) | undefined;
+    this.beforeSessionDeleted = values[11] as ((sessionId: number, tx: Db) => Promise<void>) | undefined;
+    this.experienceMount = values[12] as ExperienceMountService | null | undefined;
+    this.clearSessionMcpSnapshot = values[13] as ((sessionId: number) => void) | undefined;
+    this.searchLimiter = (values[14] as SearchConcurrencyLimiter | undefined) ?? new SearchConcurrencyLimiter();
+  }
+
 
   /** 同一会话的 context token / manifest 写入按调用顺序串行，避免并发 UPDATE 把旧快照写回去。 */
   private readonly contextTokenWrites = new Map<number, Promise<void>>();
@@ -159,6 +234,8 @@ export class SessionService {
     source?: SessionSource | null,
     targetDeviceId?: string | null,
     targetDeviceName?: string | null,
+    /** HTTP 客户端入口才启用模型可选性校验；内部通道保留配置模型的能力。 */
+    opts?: { enforceClientModel?: boolean },
   ): Promise<Session> {
     let resolvedAgentId = parseEntityId(agentId);
     if (resolvedAgentId == null) {
@@ -170,6 +247,10 @@ export class SessionService {
     }
     if (agent.enabled === 0) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '该 Agent 已停用');
+    }
+    const resolvedModelId = parseEntityId(modelId);
+    if (resolvedModelId != null && opts?.enforceClientModel === true) {
+      await this.assertModelSelectableByClient(resolvedModelId, agent.defaultModelId);
     }
 
     const resolvedExecutionMode = executionMode != null ? executionMode : 'CLOUD';
@@ -194,7 +275,7 @@ export class SessionService {
       platform: platform ?? null,
       shellPath: shellPath ?? null,
       osVersion: osVersion ?? null,
-      modelId: parseEntityId(modelId),
+      modelId: resolvedModelId,
       phase: 'IDLE',
       elapsedMs: 0,
       sessionType: 'NORMAL',
@@ -352,6 +433,10 @@ export class SessionService {
   async listSessions(userId: number, keyword?: string | null, status?: string | null): Promise<Session[]> {
     const { whereSql, params } = this.baseSessionListQuery(userId, keyword, status);
     return this.sessionRepo.list(whereSql, params, 'ORDER BY updated_at DESC, id DESC');
+  }
+
+  async listLocalWorkspaceSummaries(userId: number): Promise<LocalWorkspaceSummaryRow[]> {
+    return this.sessionRepo.listLocalWorkspaceSummaries(userId);
   }
 
   async listSessionGroups(userId: number, keyword: string | null | undefined, status: string | null | undefined, previewLimit: number): Promise<SessionGroupBucket[]> {
@@ -771,8 +856,16 @@ export class SessionService {
         console.error(`Failed to delete approval rules for session ${id}`, e);
       }
     }
-    await this.sessionCompactionService.deleteBySessionId(id);
-    await this.sessionCompactionEventService.deleteBySessionId(id);
+    try {
+      await this.sessionCompactionService.deleteBySessionId(id);
+    } catch (e) {
+      console.error(`Failed to delete compaction for session ${id}`, e);
+    }
+    try {
+      await this.sessionCompactionEventService.deleteBySessionId(id);
+    } catch (e) {
+      console.error(`Failed to delete compaction events for session ${id}`, e);
+    }
     await this.messageRepo.logicalDeleteBySession(id);
     // 文件变更行含 before/after 快照（MEDIUMTEXT），会话删除后不再可达；失败不阻断删除。
     try {
@@ -1670,6 +1763,10 @@ export class SessionService {
    * 无条件写会把终态覆盖回 RESUMING，而已完成的会话随后会被孤儿巡检重新执行一遍。
    * 返回是否真的标记成功。
    */
+  async markPhaseIfIn(sessionId: number, phase: string, expected: string[]): Promise<boolean> {
+    return (await this.sessionRepo.markPhaseIfIn(sessionId, phase, expected)) > 0;
+  }
+
   async markInterruptedIfActive(sessionId: number): Promise<boolean> {
     const affected = await this.sessionRepo.markPhaseIfIn(sessionId, 'RESUMING', ['RUNNING', 'RESUMING']);
     return affected > 0;
@@ -1758,8 +1855,20 @@ export class SessionService {
   }
 
   async updateModelId(sessionId: number, modelId: number): Promise<void> {
-    await this.getSession(sessionId);
+    const session = await this.getSession(sessionId);
+    const agent = session.agentId != null ? await this.agentLookup.findById(session.agentId) : null;
+    await this.assertModelSelectableByClient(modelId, agent?.defaultModelId);
     await this.sessionRepo.updateFields(sessionId, { modelId });
+  }
+
+  async assertModelSelectableByClient(modelId: number, agentDefaultModelId: number | null | undefined): Promise<void> {
+    if (this.modelLookup == null) return;
+    const model = await this.modelLookup.findById(modelId);
+    if (model == null) throw new BusinessException(ErrorCode.MODEL_NOT_FOUND);
+    if (model.status !== 1) throw new BusinessException(ErrorCode.PARAM_INVALID, '该模型已停用');
+    if (model.clientVisible === 0 && model.id !== agentDefaultModelId) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '该模型不对客户端开放');
+    }
   }
 
   /** 会话绑定 Agent 的目标校验（切换 / 重开共用）：存在 + 启用 + 客户端可选，口径与新建会话一致。 */

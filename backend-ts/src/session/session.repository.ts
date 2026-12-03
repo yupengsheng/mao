@@ -16,7 +16,7 @@ import {
 import type { MessageSearchScope } from './message-search.js';
 import type { SessionSource as ContractSessionSource } from '@mao/contracts';
 import { ACTIVE_PHASE_SQL_LIST } from './util/session-group-key.js';
-import type { FileChange, Message, Session, SessionGroupPage } from './types.js';
+import type { FileChange, LocalWorkspaceSummaryRow, Message, Session, SessionGroupPage } from './types.js';
 
 // 来源语义（事实标签，非授权依据）：
 // - 'web'：浏览器访问（桌面 / Web / 移动浏览器曾共用；本期起桌面壳自报 desktop、安卓壳自报
@@ -141,6 +141,13 @@ export interface SessionListFilter {
   userId: number;
   agentId?: number | null;
   source?: SessionSource | null;
+}
+
+export interface ChannelSessionBrief {
+  id: number;
+  title: string | null;
+  phase: string | null;
+  updatedAt: string | null;
 }
 
 export class SessionRepository {
@@ -792,8 +799,78 @@ export class SessionRepository {
     return map;
   }
 
+  async listRecentChannelSessionBriefs(
+    userId: number,
+    source: ContractSessionSource,
+    limit: number,
+    excludeProjectKeyPrefixes: string[] = [],
+  ): Promise<ChannelSessionBrief[]> {
+    const params: unknown[] = [userId, source];
+    let prefixSql = '';
+    for (const prefix of excludeProjectKeyPrefixes) {
+      if (prefix === '') continue;
+      prefixSql += ' AND project_key NOT LIKE ?';
+      params.push(`${escapeLike(prefix)}%`);
+    }
+    params.push(limit);
+    return this.db.query<ChannelSessionBrief>(
+      `SELECT id, title, phase, updated_at AS updatedAt
+       FROM \`session\`
+       WHERE user_id = ? AND source = ? AND session_type = 'NORMAL'
+         AND (status IS NULL OR status <> 'ARCHIVED') AND ${notDeleted()}
+         ${prefixSql}
+       ORDER BY updated_at DESC, id DESC
+       LIMIT ?`,
+      params,
+    );
+  }
+
+
+  async listLocalWorkspaceSummaries(userId: number): Promise<LocalWorkspaceSummaryRow[]> {
+    const localScope = `user_id = ? AND execution_mode = 'LOCAL' AND session_type = 'NORMAL'
+         AND workspace IS NOT NULL AND workspace <> '' AND deleted = 0
+         AND source NOT IN ('embed', 'signal')`;
+    return this.db.query<LocalWorkspaceSummaryRow>(
+      `SELECT agg.workspace,
+              agg.sessionCount,
+              agg.activeSessions,
+              agg.archivedSessions,
+              agg.lastActiveAt,
+              rep.target_device_id AS targetDeviceId,
+              rep.target_device_name AS targetDeviceName,
+              rep.platform AS platform,
+              rep.shell_path AS shellPath,
+              rep.os_version AS osVersion,
+              rep.is_git AS isGit
+       FROM (
+         SELECT workspace,
+                COUNT(*) AS sessionCount,
+                SUM(CASE WHEN status <> 'ARCHIVED' THEN 1 ELSE 0 END) AS activeSessions,
+                SUM(CASE WHEN status = 'ARCHIVED' THEN 1 ELSE 0 END) AS archivedSessions,
+                MAX(updated_at) AS lastActiveAt
+         FROM \`session\`
+         WHERE ${localScope}
+         GROUP BY workspace
+       ) agg
+       JOIN (
+         SELECT workspace, target_device_id, target_device_name, platform, shell_path, os_version, is_git
+         FROM (
+           SELECT workspace, target_device_id, target_device_name, platform, shell_path, os_version, is_git,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY workspace
+                    ORDER BY (target_device_id IS NULL) ASC, updated_at DESC, id DESC
+                  ) AS rn
+           FROM \`session\`
+           WHERE ${localScope}
+         ) t
+         WHERE t.rn = 1
+       ) rep ON rep.workspace = agg.workspace
+       ORDER BY agg.lastActiveAt DESC, agg.workspace ASC`,
+      [userId, userId],
+    );
+  }
+
   /**
-   * 用户在指定工作区（精确或前缀命中）是否已有未删除会话（技术方案 2026-11-02）：
    * 群聊通道工作区的「参与」判定——本人有会话（含归档）落在该目录才算受管，
    * 未参与的群目录不出现在总览、也不能作为自建会话的工作区。
    */

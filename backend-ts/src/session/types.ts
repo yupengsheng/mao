@@ -38,6 +38,8 @@ export interface Session {
   targetDeviceId?: string | null;
   /** 执行端设备名快照（hostname，创建或认领时写入）。 */
   targetDeviceName?: string | null;
+  /** LOCAL 绑定设备的终端主机可用性快照；未绑定 / 离线时缺省。 */
+  terminalHost?: string | null;
   runtimeStatusJson?: string | null;
   deleted?: number;
   createdAt?: string | null;
@@ -232,6 +234,8 @@ export interface LlmModelRef {
   contextWindowTokens?: number | null;
   supportsVision?: number | null;
   isDefault?: number | null;
+  /** 0-仅管理端可见；缺省或 1 为客户端可选。 */
+  clientVisible?: number | null;
   status?: number | null;
 }
 
@@ -301,6 +305,20 @@ export interface SessionTreeSignalPublisher {
   publish(sessionId: number): void;
   /** 从任一节点沿父链上溯到根主会话并发布聚合信号（链断不发） */
   publishAtRoot(fromSessionId: number): void;
+}
+
+export interface LocalWorkspaceSummaryRow {
+  workspace: string;
+  sessionCount: number;
+  activeSessions: number;
+  archivedSessions: number;
+  lastActiveAt: string | null;
+  targetDeviceId: string | null;
+  targetDeviceName: string | null;
+  platform: string | null;
+  shellPath: string | null;
+  osVersion: string | null;
+  isGit: number | null;
 }
 
 export interface SessionGroupBucket {

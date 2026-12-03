@@ -32,6 +32,7 @@ import type {
   LlmModelLookup,
   Session,
   SessionTreeSignalPublisher,
+  LocalWorkspaceSummaryRow,
 } from './types.js';
 import { emptyApprovalRegistry, emptyQuestionRegistry, noopTreePublisher } from './types.js';
 import {
@@ -79,6 +80,7 @@ export interface SessionRouteDeps {
    * 不把 WS registry 塞进 HTTP 层；缺省为 null。
    */
   getExecutorClientType?: (userId: number, deviceId: string) => string | null;
+  getTerminalHost?: (userId: number, deviceId: string) => string | null;
   /** 任务域二期的等待查询；缺失或数据库异常时只回退内存 Registry 计数。 */
   executionWaitRepository?: ExecutionWaitQueryStore | null;
 }
@@ -135,6 +137,28 @@ function normalizeTargetDeviceName(value: unknown): string | null {
     throw new BusinessException(ErrorCode.PARAM_INVALID, 'targetDeviceName 超长（≤128）');
   }
   return trimmed;
+}
+
+export interface LocalWorkspaceSummaryVO {
+  workspace: string;
+  name: string;
+  sessionCount: number;
+  activeSessions: number;
+  archivedSessions: number;
+  lastActiveAt: string | null;
+  targetDeviceId: string | null;
+  targetDeviceName: string | null;
+  targetDeviceOnline: boolean | null;
+  executorClientType: 'electron' | 'cli' | null;
+  platform: string | null;
+  shell: string | null;
+  osVersion: string | null;
+  isGit: boolean | null;
+}
+
+function workspaceTailName(workspace: string): string {
+  const parts = workspace.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts[parts.length - 1] || workspace;
 }
 
 export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDeps): void {
@@ -202,6 +226,12 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         const type = readExecutor(ownerId, deviceId);
         vo.executorClientType = type === 'electron' || type === 'cli' ? type : null;
       }
+      const readHost = deps.getTerminalHost;
+      if (readHost == null || deviceId == null || deviceId === '' || ownerId == null || vo.targetDeviceOnline !== true) {
+        vo.terminalHost = null;
+      } else {
+        vo.terminalHost = readHost(ownerId, deviceId);
+      }
     });
     const mainIds = sessions.map((s) => s.id!).filter((id) => id != null);
     // tree* 首刷口径与 WS 信号 / recursive 列表一致：聚合并发树下的全部后代边路任务。
@@ -268,6 +298,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       body.permissionLevel, body.isGit, body.platform, body.shell, body.osVersion,
       parseEntityId(body.modelId), body.cloudProjectKey, body.workspaceMode, body.gitCloneUrl, body.gitBranch,
       body.source as SessionSource | null, targetDeviceId, targetDeviceName,
+      { enforceClientModel: true },
     );
     const vos = await enrichSessions([session]);
     return sendOk(reply, vos[0]);
@@ -295,6 +326,37 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
     }
     return sendOk(reply, projects);
+  });
+
+  app.get('/v1/sessions/local-workspaces', async (request, reply) => {
+    const userId = requireUserId(request);
+    const rows = await sessionService.listLocalWorkspaceSummaries(userId);
+    const hasDeviceConnection = deps.hasDeviceConnection;
+    const readExecutor = deps.getExecutorClientType;
+    const vos: LocalWorkspaceSummaryVO[] = rows.map((row: LocalWorkspaceSummaryRow) => {
+      const deviceId = row.targetDeviceId != null && row.targetDeviceId !== '' ? row.targetDeviceId : null;
+      const online = hasDeviceConnection != null && deviceId != null
+        ? hasDeviceConnection(userId, deviceId)
+        : null;
+      const type = readExecutor != null && deviceId != null ? readExecutor(userId, deviceId) : null;
+      return {
+        workspace: row.workspace,
+        name: workspaceTailName(row.workspace),
+        sessionCount: Number(row.sessionCount),
+        activeSessions: Number(row.activeSessions),
+        archivedSessions: Number(row.archivedSessions),
+        lastActiveAt: row.lastActiveAt,
+        targetDeviceId: deviceId,
+        targetDeviceName: row.targetDeviceName,
+        targetDeviceOnline: online,
+        executorClientType: type === 'electron' || type === 'cli' ? type : null,
+        platform: row.platform,
+        shell: row.shellPath,
+        osVersion: row.osVersion,
+        isGit: row.isGit == null ? null : Number(row.isGit) === 1,
+      };
+    });
+    return sendOk(reply, vos);
   });
 
   app.get('/v1/sessions/groups', async (request, reply) => {
@@ -472,10 +534,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     if (body.projectKey != null) await sessionService.updateProjectKey(id, body.projectKey);
     if (body.permissionLevel != null) await sessionService.updatePermissionLevel(id, body.permissionLevel);
     if (body.memoryInjectionDisabled != null) await sessionService.updateMemoryInjectionDisabled(id, body.memoryInjectionDisabled);
-    const modelId = parseEntityId(body.modelId);
-    if (modelId != null) await sessionService.updateModelId(id, modelId);
     const agentId = parseEntityId(body.agentId);
     if (agentId != null) await sessionService.updateSessionAgent(id, agentId);
+    const modelId = parseEntityId(body.modelId);
+    if (modelId != null) await sessionService.updateModelId(id, modelId);
     const updated = await sessionService.getSession(id);
     const vos = await enrichSessions([updated]);
     return sendOk(reply, vos[0]);
