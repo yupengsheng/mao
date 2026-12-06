@@ -16,7 +16,13 @@ export class OpenApiCallLogCleanup {
 
   start(): void {
     this.stopped = false;
-    this.timer = setInterval(() => { void this.cleanupOnce(); }, CLEANUP_INTERVAL_MS);
+    this.timer = setInterval(() => {
+      // 定时器回调是 fire-and-forget：清理 SQL 遇到 DB 瞬断时，无人接收的
+      // rejection 会被 Node 当成未处理拒绝处理，直接终止后端。
+      void this.cleanupOnce().catch((error) => {
+        console.error('OpenAPI 调用日志清理失败（保留进程，等待下轮重试）', error);
+      });
+    }, CLEANUP_INTERVAL_MS);
   }
 
   stop(): void {

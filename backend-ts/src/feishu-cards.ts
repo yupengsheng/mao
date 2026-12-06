@@ -26,6 +26,7 @@ import {
 import { parseSqlTimeMs } from './app-utils.js';
 import { randomUUID } from 'node:crypto';
 import { channelBindLink } from './channel-bind/bind-flow.js';
+import { ECP_BIND_LINK_TTL_MS, bindLinkExpiresAt } from './channel-bind/pending-binding-policy.js';
 
 // ========== 排队卡片 ==========
 
@@ -298,7 +299,7 @@ export function createSendUnauthorizedCardHelper(deps: SendUnauthorizedCardDeps)
     const feishuEnabled = await feishu.isEnabled();
     const siteBaseUrl = (await getSiteBaseUrl?.() ?? '').trim();
     const passwordOn = !ecpEnabled && !feishuEnabled && (await passwordEnabled?.() ?? false) && siteBaseUrl !== '';
-    let auth: { authUrl: string; state: string } | null = null;
+    let auth: { authUrl: string; state: string; ttlMs?: number } | null = null;
     try {
       auth = await startFeishuChannelAuthLink({
         ecpEnabled,
@@ -325,6 +326,7 @@ export function createSendUnauthorizedCardHelper(deps: SendUnauthorizedCardDeps)
         messageId: inboundMessageId,
         event,
         bindingMethod: passwordOn ? 'PASSWORD' : 'OAUTH',
+        expiresAt: new Date(Date.now() + (auth.ttlMs ?? ECP_BIND_LINK_TTL_MS)),
       }),
       auth.state,
     );
@@ -407,7 +409,7 @@ export function createRenewAuthLinkHelper(deps: RenewAuthLinkDeps) {
     if (passwordOn && pending.event.chatType === 'group') {
       return { ok: false, message: '当前登录方式已切换，请私聊机器人获取绑定卡片' };
     }
-    let link: { authUrl: string; state: string } | null = null;
+    let link: { authUrl: string; state: string; ttlMs?: number } | null = null;
     try {
       link = await startFeishuChannelAuthLink({
         ecpEnabled,
@@ -436,6 +438,7 @@ export function createRenewAuthLinkHelper(deps: RenewAuthLinkDeps) {
       event: pending.event,
       bindingMethod: passwordOn ? 'PASSWORD' : 'OAUTH',
       cardMessageId: params.cardMessageId,
+      expiresAt: new Date(Date.now() + (link.ttlMs ?? ECP_BIND_LINK_TTL_MS)),
     });
     await pendingBindingMessages.setCardMessageId(link.state, params.cardMessageId);
     await pendingBindingMessages.failOthersForCard(params.cardMessageId, link.state);
@@ -479,6 +482,7 @@ export function createUnauthorizedTextHelper(deps: UnauthorizedTextDeps) {
         event,
         bindingMethod: 'PASSWORD',
         status: 'SENT',
+        expiresAt: bindLinkExpiresAt(Date.now(), 'password'),
       }),
       state,
     );

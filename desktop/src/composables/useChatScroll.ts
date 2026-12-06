@@ -35,6 +35,9 @@ const SCROLL_UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home'])
 export function useChatScroll(container: Ref<HTMLElement | undefined>, options: {
   loadOlder: () => Promise<boolean>
   canLoadOlder: () => boolean
+  /** 搜索定位窗口：滚到底部时继续加载命中位置之后的轮次 */
+  loadNewer?: () => Promise<boolean>
+  canLoadNewer?: () => boolean
 }) {
   const userScrolledUp = ref(false)
   let generation = 0
@@ -42,6 +45,7 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
   let activateSerial = 0
   let restoring = false
   let loading = false
+  let loadingNewer = false
   let programmatic = false
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -270,11 +274,51 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
     lastGestureAt = performance.now()
   }
 
+  /** 视口下方不足一屏时就补后续轮次，避免滚到截断处才看到空档 */
+  function needsNewer(el: HTMLElement): boolean {
+    return distanceFromBottom(el) < Math.max(NEAR_BOTTOM, el.clientHeight)
+  }
+
+  // 一次手势或定位最多自动再补几页，避免长会话在打开时把后面全部拉完
+  const NEWER_FILL_PAGES = 4
+  let newerChain = 0
+
+  function requestNewer(fromUser = false) {
+    if (loadingNewer || disposed || !options.loadNewer || !options.canLoadNewer?.()) return
+    const el = container.value
+    if (!el || el.clientHeight <= 0 || !needsNewer(el)) return
+    if (!fromUser && newerChain >= NEWER_FILL_PAGES) return
+    if (fromUser) newerChain = 0
+    else newerChain += 1
+    const anchorTop = el.scrollTop
+    loadingNewer = true
+    void options.loadNewer().then(async (loaded) => {
+      loadingNewer = false
+      if (disposed || loaded !== true) return
+      await nextTick()
+      const node = container.value
+      // 新轮次接在列表末尾。浏览器的滚动锚定会把已经贴着旧底部的视口粘到新底部，
+      // 看起来就像往下滑一下直接跳到最新。阅读历史时拉回加载前的位置。
+      if (node && userScrolledUp.value && node.scrollTop > anchorTop + 1) {
+        programmatic = true
+        node.scrollTop = anchorTop
+        syncBaseline(node)
+        requestAnimationFrame(() => {
+          if (!disposed) programmatic = false
+        })
+      }
+      requestNewer(false)
+    }).catch(() => {
+      loadingNewer = false
+    })
+  }
+
   function handleWheel(event: WheelEvent) {
     // 双指缩放（ctrl+wheel）不是滚动，不能被当成上滑
     if (event.ctrlKey) return
     markGesture()
     if (event.deltaY < 0) stopFollowing()
+    else if (event.deltaY > 0) requestNewer(true)
   }
 
   let touchY: number | undefined
@@ -308,6 +352,9 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
     if (target?.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
     markGesture()
     if (SCROLL_UP_KEYS.has(event.key)) stopFollowing()
+    else if (event.key === 'ArrowDown' || event.key === 'PageDown' || event.key === 'End' || event.key === ' ' || event.key === 'Spacebar') {
+      requestNewer(true)
+    }
   }
 
   function handleScroll() {
@@ -328,19 +375,25 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
     // 只有手势窗口内的 scroll 才允许改变跟随状态；窗口外一律视为布局产物
     if (performance.now() - lastGestureAt <= GESTURE_WINDOW_MS) {
       const contentShrank = lastScrollHeight >= 0 && el.scrollHeight < lastScrollHeight - 2
+      const contentGrew = lastScrollHeight >= 0 && el.scrollHeight > lastScrollHeight + 2
       if (lastScrollTop < 0) {
         // 无基准（容器重建 / 首帧）：按距底推断
         if (distanceFromBottom(el) >= NEAR_BOTTOM) stopFollowing()
       } else if (contentShrank) {
         // 内容塌陷（REST 回填 / roundLimit 截断）时浏览器会把 scrollTop 向下钳制，
         // 产生假的「位置上移」——必须先于方向判定排除，不能据此关闭跟随。
-        if (userScrolledUp.value && distanceFromBottom(el) < NEAR_BOTTOM) userScrolledUp.value = false
+        if (userScrolledUp.value && distanceFromBottom(el) < NEAR_BOTTOM && !options.canLoadNewer?.()) {
+          userScrolledUp.value = false
+        }
       } else if (el.scrollTop < lastScrollTop - SCROLL_UP_TOLERANCE) {
         // 位置真的上移了（滚动条拖拽 / 键盘翻页），即便流式输出同时在撑高内容也要停止跟随
         stopFollowing()
-      } else if (distanceFromBottom(el) < NEAR_BOTTOM) {
+      } else if (!contentGrew && distanceFromBottom(el) < NEAR_BOTTOM && !options.canLoadNewer?.()) {
+        // 内容是刚接上的后续轮次时，距底变小不代表用户滑到了最新，不能据此恢复跟随
         userScrolledUp.value = false
       }
+      // 后面还有未加载的轮次：离底部还有一屏就补上，并且不恢复跟随
+      if (options.canLoadNewer?.() && needsNewer(el)) requestNewer(true)
     }
     syncBaseline(el)
     noteVisiblePosition(el)
@@ -449,7 +502,7 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
     cancelScheduledFollow()
   }
 
-  return { userScrolledUp, scrollToBottom, resumeFollow, restoreAfterActivate, cancelRestoreAfterActivate, pauseFollow: stopFollowing, scrollToMessage, beginRestore, completeRestore,
+  return { userScrolledUp, scrollToBottom, resumeFollow, restoreAfterActivate, cancelRestoreAfterActivate, pauseFollow: stopFollowing, prefetchNewer: () => requestNewer(true), scrollToMessage, beginRestore, completeRestore,
     handleMarkdownRendered, handleWheel, handleTouchStart, handleTouchMove, handlePointerDown, handleKeyDown, handleScroll,
     cancelRestore, resetScrollBaseline, scheduleFollow, dispose }
 }

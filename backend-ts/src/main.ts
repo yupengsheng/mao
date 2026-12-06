@@ -8,8 +8,11 @@ import { loadConfig } from './config/app-config.js';
 import { loadTrustedProxyAddresses } from './config/trusted-proxy.js';
 import { createMaoApp } from './create-app.js';
 import { fastifyLoggerOptions, installStructuredConsole, StructuredNestLogger } from './common/structured-logger.js';
+import { installProcessSafetyNet } from './common/process-safety-net.js';
 
 installStructuredConsole();
+// 必须在 bootstrap 之前安装：启动阶段的 DB 连接、迁移等失败不能直接掀翻进程。
+installProcessSafetyNet();
 
 async function bootstrap(): Promise<void> {
   const cfg = loadConfig();

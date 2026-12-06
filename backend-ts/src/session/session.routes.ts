@@ -602,13 +602,18 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const roundLimit = queryOptInt(request, 'roundLimit') ?? 5;
     const beforeMessageId = queryOptInt(request, 'beforeMessageId') ?? null;
     const aroundMessageId = queryOptInt(request, 'aroundMessageId') ?? null;
-    const page = await sessionService.getMessagesByRounds(id, roundLimit, beforeMessageId, { aroundMessageId });
+    const afterMessageId = queryOptInt(request, 'afterMessageId') ?? null;
+    if (afterMessageId != null && (beforeMessageId != null || aroundMessageId != null)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, 'afterMessageId 不能与 beforeMessageId / aroundMessageId 同时使用');
+    }
+    const page = await sessionService.getMessagesByRounds(id, roundLimit, beforeMessageId, { aroundMessageId, afterMessageId });
     const changesByMsg = await sessionService.getFileChangesByMessageIds(id, page.messages.map((m) => m.id!));
     const vo: {
       messages: ReturnType<typeof toMessageVOList>;
       hasMore: boolean;
       nextBeforeMessageId: number | null;
       hasNewer?: boolean;
+      nextAfterMessageId?: number | null;
       compactionEvents?: ReturnType<typeof toCompactionEventVO>[];
       progressNotes?: ReturnType<typeof toProgressNoteVO>[];
     } = {
@@ -616,10 +621,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       hasMore: page.hasMore,
       nextBeforeMessageId: page.nextBeforeMessageId,
     };
-    if (aroundMessageId != null) {
+    if (aroundMessageId != null || afterMessageId != null) {
       vo.hasNewer = page.hasNewer === true;
+      vo.nextAfterMessageId = page.nextAfterMessageId ?? null;
     }
-    if (beforeMessageId == null && aroundMessageId == null) {
+    if (beforeMessageId == null && aroundMessageId == null && afterMessageId == null) {
       vo.compactionEvents = (await deps.sessionCompactionEventService.listBySessionId(id)).map(toCompactionEventVO);
       vo.progressNotes = (await deps.activityService.listProgressNotes(id)).reverse().map(toProgressNoteVO);
     }

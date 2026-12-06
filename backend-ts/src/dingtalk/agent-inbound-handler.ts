@@ -9,6 +9,7 @@ import { isInboundFileMessage, isNewSessionCommand } from './event-normalizer.js
 import { toWorkspaceRelative } from '../common/workspace-path.js';
 import { mapWithConcurrency } from '../common/concurrency.js';
 import { isActivePhase } from '../session/util/session-group-key.js';
+import { PENDING_BINDING_STATE_METADATA_KEY } from '../channel-bind/pending-binding-policy.js';
 import { INBOUND_IMAGE_COMPRESS_CONCURRENCY, PromptImageResizer } from '../harness/tool/prompt-image-resizer.js';
 import type { LeaseHandle } from '../task/execution-lease.service.js';
 import type {
@@ -344,7 +345,12 @@ export class AgentDingtalkInboundHandler implements DingtalkInboundHandler {
       lease = begun.lease;
       await this.options.sessionService.updatePhase?.(sessionId, 'RUNNING');
       phaseStarted = true;
-      const metadata = queueRow != null ? JSON.stringify({ dingtalkQueueId: queueRow.id }) : null;
+      const metadataParts: Record<string, unknown> = {};
+      if (queueRow != null) metadataParts.dingtalkQueueId = queueRow.id;
+      if (context.pendingBindingState != null && context.pendingBindingState !== '') {
+        metadataParts[PENDING_BINDING_STATE_METADATA_KEY] = context.pendingBindingState;
+      }
+      const metadata = Object.keys(metadataParts).length > 0 ? JSON.stringify(metadataParts) : null;
       let saved: number | void;
       try {
         saved = await this.options.sessionService.saveUserMessage(sessionId, built.persisted, metadata);

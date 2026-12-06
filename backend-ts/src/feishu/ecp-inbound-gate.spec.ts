@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ECP_BIND_LINK_TTL_MS, PASSWORD_BIND_LINK_TTL_MS } from '../channel-bind/pending-binding-policy.js';
 import {
   completeFeishuPendingAfterEcp,
   FEISHU_ECP_IDENTITY_MISMATCH_TEXT,
@@ -47,7 +48,7 @@ describe('startFeishuChannelAuthLink', () => {
       startEcp,
       startFeishu,
     });
-    expect(link).toEqual({ authUrl: 'https://ecp', state: 'e' });
+    expect(link).toEqual({ authUrl: 'https://ecp', state: 'e', ttlMs: ECP_BIND_LINK_TTL_MS });
     expect(startFeishu).not.toHaveBeenCalled();
   });
 
@@ -59,6 +60,24 @@ describe('startFeishuChannelAuthLink', () => {
       startFeishu: async () => ({ authUrl: 'https://mao', state: 'f' }),
     });
     expect(link?.state).toBe('f');
+    expect(link?.ttlMs).toBe(ECP_BIND_LINK_TTL_MS);
+  });
+
+  it('tags password bind links with the password TTL so pending rows expire accordingly', async () => {
+    const link = await startFeishuChannelAuthLink({
+      ecpEnabled: false,
+      feishuEnabled: false,
+      passwordEnabled: true,
+      getSiteBaseUrl: () => 'https://mao.example.com',
+      startEcp: async () => ({ authUrl: 'https://ecp', state: 'e' }),
+      startFeishu: async () => ({ authUrl: 'https://mao', state: 'f' }),
+      startPassword: () => ({ authUrl: 'https://mao.example.com/feishu/bind/st', state: 'st' }),
+    });
+    expect(link).toEqual({
+      authUrl: 'https://mao.example.com/feishu/bind/st',
+      state: 'st',
+      ttlMs: PASSWORD_BIND_LINK_TTL_MS,
+    });
   });
 
   it('returns null when neither login is enabled', async () => {

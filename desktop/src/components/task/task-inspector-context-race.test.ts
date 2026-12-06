@@ -64,6 +64,14 @@ vi.mock('../../composables/useStreamWS', () => ({
   useStreamWS: () => ({ compactNow: vi.fn(async () => true) }),
 }))
 vi.mock('../../utils/clipboard', () => ({ copyText: vi.fn(async () => true) }))
+// 边路任务列表替身：记录列表收到的 props 与溢出重算调用，用来验证检查器把
+// 「当前查看的边路会话 id」和计数正确接上，且页签切回任务时会重算渐隐。
+const sideTaskListMock = vi.hoisted(() => ({
+  lastProps: null as { listMode?: string; activeId?: number | string | null } | null,
+  overflowHintCalls: 0,
+  taskCount: 0,
+}))
+
 const gitMock = vi.hoisted(() => ({
   requestReady: true,
   loading: false,
@@ -172,7 +180,27 @@ vi.mock('./TodoChecklist.vue', () => ({
     },
   },
 }))
-vi.mock('./SideTaskList.vue', () => ({ default: { render: () => null } }))
+vi.mock('./SideTaskList.vue', async () => {
+  const { defineComponent: def } = await import('vue')
+  return {
+    default: def({
+      name: 'SideTaskListStub',
+      props: {
+        tasks: { type: Array, default: () => [] },
+        listMode: { type: String, default: 'standard' },
+        activeId: { type: [Number, String], default: null },
+      },
+      setup(props, { expose }) {
+        expose({ updateOverflowHint: () => { sideTaskListMock.overflowHintCalls++ } })
+        return () => {
+          sideTaskListMock.lastProps = { listMode: props.listMode, activeId: props.activeId }
+          sideTaskListMock.taskCount = (props.tasks as unknown[]).length
+          return null
+        }
+      },
+    }),
+  }
+})
 vi.mock('./SubagentList.vue', () => ({
   default: {
     setup(_: unknown, { expose }: { expose: (exposed: { updateOverflowHint: () => void }) => void }) {
@@ -292,6 +320,7 @@ function mountInspector(
     workspaceMode?: string
     gitCloneUrl?: string
     sessionId?: string
+    sideTasks?: Array<Record<string, unknown>>
   } = {},
 ) {
   const sid = ref('11')
@@ -323,6 +352,7 @@ function mountInspector(
       agentName: opts.agentName,
       gitProvider: opts.gitProvider ?? null,
       viewType: opts.viewType,
+      sideTasks: opts.sideTasks,
       onOpenTrace: (emittedSid: string) => { traceOpens.value++; traceOpens.sid = emittedSid },
     } as never),
   })
@@ -359,6 +389,7 @@ function mountInspector(
     sid, memoryIds, traceOpens,
     clickContextBadge: () => clickWhere(el => subtreeText(el).includes('上下文'), 'context badge'),
     clickGitTab: () => clickWhere(el => subtreeText(el).trim() === 'Git', 'Git tab'),
+    clickWorkspaceTab: () => clickWhere(el => subtreeText(el).trim() === '任务', 'workspace tab'),
     clickGitRetry: () => clickWhere(el => String(el.props.class ?? '').includes('git-retry'), 'Git retry'),
     clickEnvVars: () => clickWhere(el => subtreeText(el).trim() === '环境变量', 'env vars entry'),
     clickStatusBadge: (label = '已完成') => clickWhere(el => subtreeText(el).includes(label), 'status badge'),
@@ -386,6 +417,9 @@ beforeEach(() => {
   gitMock.loadingRef = null
   gitMock.errorRef = null
   gitMock.statusProvider = null
+  sideTaskListMock.lastProps = null
+  sideTaskListMock.overflowHintCalls = 0
+  sideTaskListMock.taskCount = 0
 })
 
 describe('TaskInspector Git 仓库识别错误态', () => {
@@ -621,6 +655,47 @@ describe('TaskInspector 环境变量入口：工作区区块的行式按钮（0.
 })
 
 
+
+describe('TaskInspector 边路任务区块：计数与选中态（0.1.x）', () => {
+  const sideTasks = [
+    { id: 31, title: '边路 A', phase: 'COMPLETED' },
+    { id: 32, title: '边路 B', phase: 'RUNNING' },
+  ]
+
+  it('标题旁显示边路任务计数，side_task 视图把当前会话 id 作为 active-id 传给列表', async () => {
+    const m = mountInspector([], { viewType: 'side_task', sideTasks })
+    await flush()
+
+    expect(sideTaskListMock.taskCount).toBe(2)
+    expect(m.pageText()).toContain('边路任务2')
+    // 当前中心区查看的就是这条边路会话：列表据此高亮选中行
+    expect(sideTaskListMock.lastProps?.activeId).toBe(11)
+  })
+
+  it('主会话 / 子代理视图不给选中态，避免误高亮同 id 的边路任务', async () => {
+    for (const viewType of ['chat', 'subagent'] as const) {
+      const m = mountInspector([], { viewType, sideTasks })
+      await flush()
+      expect(m.pageText()).toContain('边路任务')
+      expect(sideTaskListMock.lastProps?.activeId).toBeNull()
+    }
+  })
+
+  it('切到 Git 页签再切回任务，重算边路任务列表的滚动渐隐', async () => {
+    gitMock.requestReady = false
+    gitMock.loading = true
+    const m = mountInspector([], { sideTasks, gitProvider: {} })
+    await flush()
+
+    sideTaskListMock.overflowHintCalls = 0
+    m.clickGitTab()
+    await flush()
+    m.clickWorkspaceTab()
+    await flush()
+
+    expect(sideTaskListMock.overflowHintCalls).toBeGreaterThan(0)
+  })
+})
 
 describe('TaskInspector 新建会话占位', () => {
   it('状态为空闲、上下文为 0%，智能体和工作区跟随当前选择，且都不可点进轨迹或抽屉', async () => {

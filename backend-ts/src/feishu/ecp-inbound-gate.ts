@@ -1,10 +1,13 @@
 import { isUsableEcpSession } from '../auth/ecp-session.repository.js';
+import { ECP_BIND_LINK_TTL_MS, PASSWORD_BIND_LINK_TTL_MS } from '../channel-bind/pending-binding-policy.js';
 import type { FeishuChatType, FeishuNormalizedMessage } from './types.js';
 import type { FeishuPendingBindingMessage } from './pending-binding.repository.js';
 
 export interface FeishuChannelAuthLink {
   authUrl: string;
   state: string;
+  /** 绑定链接有效期（ms）：由登录档位决定，落 pending 行时写入 expires_at。 */
+  ttlMs?: number;
 }
 
 export interface FeishuUnauthorizedGuide {
@@ -26,12 +29,16 @@ export async function startFeishuChannelAuthLink(options: {
   startFeishu: () => Promise<FeishuChannelAuthLink>;
   startPassword?: () => Promise<FeishuChannelAuthLink> | FeishuChannelAuthLink;
 }): Promise<FeishuChannelAuthLink | null> {
-  if (options.ecpEnabled) return options.startEcp();
-  if (options.feishuEnabled) return options.startFeishu();
+  if (options.ecpEnabled) return withLinkTtl(await options.startEcp(), ECP_BIND_LINK_TTL_MS);
+  if (options.feishuEnabled) return withLinkTtl(await options.startFeishu(), ECP_BIND_LINK_TTL_MS);
   if (options.passwordEnabled && options.startPassword != null && (options.getSiteBaseUrl?.() ?? '').trim() !== '') {
-    return options.startPassword();
+    return withLinkTtl(await options.startPassword(), PASSWORD_BIND_LINK_TTL_MS);
   }
   return null;
+}
+
+function withLinkTtl(link: FeishuChannelAuthLink, ttlMs: number): FeishuChannelAuthLink {
+  return { ...link, ttlMs: link.ttlMs ?? ttlMs };
 }
 
 export function withFeishuAuthLink(body: string, link: string, action: '登录' | '绑定'): string {

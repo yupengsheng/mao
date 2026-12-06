@@ -1079,6 +1079,25 @@ export class MessageRepository {
   }
 
   /**
+   * 轮次起点，严格晚于 afterId，按 id 升序。向后翻页用：多取 1 条判断后面是否还有轮次。
+   */
+  selectUserStartsAfter(
+    sessionId: number,
+    afterId: number,
+    limit: number,
+    maxMessageId?: number | null,
+    excludeSourceSessionId?: number | null,
+  ): Promise<Message[]> {
+    const cap = maxMessageId == null ? '' : ' AND id <= ?';
+    const capParams = maxMessageId == null ? [] : [maxMessageId];
+    const src = sourceExcludeSql(excludeSourceSessionId);
+    return this.db.query<Message>(
+      `SELECT * FROM \`message\` WHERE session_id = ? AND ${notDeleted()} AND role = 'USER' AND id > ?${cap}${src.sql} ORDER BY id ASC LIMIT ?`,
+      [sessionId, afterId, ...capParams, ...src.params, limit],
+    );
+  }
+
+  /**
    * 会话全部现存用户消息的时钟戳（run 轨迹用）：一条查询供翻页外的全局判定复用——
    * run 时间窗上界（下一条更新的用户消息 created_at）、编辑重发的「编辑前」切点、
    * 以及第一页的「未归属」边界，都不按页各查一遍。

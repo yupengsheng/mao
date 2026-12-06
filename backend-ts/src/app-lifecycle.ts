@@ -14,7 +14,7 @@ import { OutboundDeliveryCleanup } from './openapi/outbound-delivery.cleanup.js'
 import { InboxCleanupScheduler } from './inbox/inbox.cleanup.js';
 import { ScheduledTaskRunCleanupScheduler } from './schedule/run-cleanup.js';
 import { EcpRenewScheduler } from './auth/ecp-renew.scheduler.js';
-import { replayFeishuPendingMessage } from './feishu/pending-replay.js';
+import type { PendingBindingRecoveryStats } from './channel-bind/pending-binding-recovery.js';
 import { RuntimeCleanupScheduler } from './harness/runtime/runtime-cleanup-scheduler.js';
 import { SubagentExecutionRecoveryService } from './harness/delegate/subagent-execution-recovery.service.js';
 import { SubagentRecoveryCoordinator } from './harness/delegate/subagent-recovery-coordinator.js';
@@ -241,37 +241,21 @@ export function assembleLifecycle(deps: LifecycleDeps): LifecycleResult {
   d.weixinMonitor.start();
   d.feishuMonitor.start();
   d.dingtalk.start();
-  void d.pendingBindingMessages.listRecoverable().then(async (pending: any[]) => {
-    for (const message of pending) {
-      if (ctx.pendingBindingProcessor == null) return;
-      const claimed = await d.pendingBindingMessages.claim(message.state);
-      if (claimed == null) continue;
-      if (claimed.replayedAt != null) {
-        await d.pendingBindingMessages.complete(claimed.state).catch((error: unknown) => {
-          console.error(`恢复飞书待绑定消息终态写入失败, state=${claimed.state}`, error);
-        });
-        continue;
-      }
-      let replayFinished = false;
-      let replayMarked = false;
-      try {
-        await replayFeishuPendingMessage(ctx.pendingBindingProcessor, claimed);
-        replayFinished = true;
-        await d.pendingBindingMessages.markReplayed(claimed.state);
-        replayMarked = true;
-        await d.pendingBindingMessages.complete(claimed.state);
-      } catch (error) {
-        if (replayFinished) {
-          // 原消息已执行，不能释放为 SENT；失败时置 FAILED，避免恢复扫描再次执行。
-          if (!replayMarked) await d.pendingBindingMessages.failClaimed(claimed.state).catch(() => undefined);
-          else await d.pendingBindingMessages.complete(claimed.state).catch(() => undefined);
-        } else {
-          await d.pendingBindingMessages.release(claimed.state).catch(() => undefined);
+  // 待绑定消息：只救「补投中断」（CLAIMED 卡住 / 已绑定但补投丢失），
+  // 不再在重启时给未绑定用户重发绑定卡，也不重跑超期消息。
+  const feishuPendingRecovery = d.feishuPendingRecovery;
+  if (feishuPendingRecovery != null) {
+    feishuPendingRecovery.startPeriodic();
+    void feishuPendingRecovery.runOnce()
+      .then((stats: PendingBindingRecoveryStats) => {
+        if (stats.replayed + stats.completed + stats.released + stats.expired + stats.deleted + stats.failed > 0) {
+          console.info(`飞书待绑定消息恢复: replayed=${stats.replayed} completed=${stats.completed} released=${stats.released} expired=${stats.expired} deleted=${stats.deleted} failed=${stats.failed}`);
         }
-        console.error(`恢复飞书待绑定消息失败, state=${claimed.state}`, error);
-      }
-    }
-  }).catch((error: unknown) => console.error('恢复飞书待绑定消息列表失败', error));
+      })
+      .catch((error: unknown) => console.error('恢复飞书待绑定消息失败', error));
+  }
+  void Promise.resolve(d.dingtalk?.recoverPendingBindings?.())
+    .catch((error: unknown) => console.error('恢复钉钉待绑定消息失败', error));
   d.shellManager.startCleanup();
   d.terminalManager.startCleanup();
   const runtimeCleanup = new RuntimeCleanupScheduler(

@@ -633,3 +633,88 @@ describe('内容塌陷（折叠执行步骤）', () => {
     expect(s.userScrolledUp.value).toBe(true)
   })
 })
+
+describe('历史定位窗口向后翻页', () => {
+  function setupNewer(height: number, viewport: number) {
+    let top = 0
+    const el = {
+      get scrollHeight() { return height },
+      set scrollHeight(value: number) { height = value },
+      get clientHeight() { return viewport },
+      get scrollTop() { return top },
+      set scrollTop(value: number) { top = Math.max(0, Math.min(value, Math.max(0, height - viewport))) },
+    }
+    const loadNewer = vi.fn<() => Promise<boolean>>().mockResolvedValue(true)
+    const scroll = useChatScroll(shallowRef(el as HTMLElement), {
+      loadOlder: vi.fn<() => Promise<boolean>>().mockResolvedValue(false),
+      canLoadOlder: () => false,
+      loadNewer,
+      canLoadNewer: () => true,
+    })
+    return { el, loadNewer, ...scroll }
+  }
+
+  /** 推进 requestNewer 的 promise 链（loadNewer → nextTick → 递归补页） */
+  async function flushNewerChain(rounds = 40) {
+    for (let i = 0; i < rounds; i++) await Promise.resolve()
+  }
+
+  it('滚到底部加载后续轮次，并且不恢复跟随', async () => {
+    const s = setupNewer(2000, 500)
+    s.loadNewer.mockImplementation(async () => false)
+    s.handleWheel({ deltaY: -1 } as WheelEvent)
+    s.el.scrollTop = 1500
+    s.handleScroll()
+    await flushNewerChain()
+    expect(s.loadNewer).toHaveBeenCalledOnce()
+    expect(s.userScrolledUp.value).toBe(true)
+  })
+
+  it('内容不满一屏时向下滚轮也会加载后续轮次', async () => {
+    const s = setupNewer(200, 500)
+    s.loadNewer.mockImplementation(async () => false)
+    s.handleWheel({ deltaY: 1 } as WheelEvent)
+    await flushNewerChain()
+    expect(s.loadNewer).toHaveBeenCalledOnce()
+  })
+
+  it('视口下方不足一屏时连续补页，达到上限后停止', async () => {
+    const s = setupNewer(200, 500)
+    s.prefetchNewer()
+    await flushNewerChain()
+    expect(s.loadNewer).toHaveBeenCalledTimes(5)
+  })
+
+  it('阅读历史时补页不把视口粘到新底部', async () => {
+    const s = setupNewer(2000, 500)
+    s.handleWheel({ deltaY: -1 } as WheelEvent)
+    // 浏览器滚动锚定会把贴底的视口粘到追加内容的底部
+    s.loadNewer.mockImplementationOnce(async () => {
+      s.el.scrollHeight = 3000
+      s.el.scrollTop = 2500
+      return true
+    })
+    s.el.scrollTop = 1300
+    s.handleScroll()
+    await flushNewerChain()
+    expect(s.loadNewer).toHaveBeenCalled()
+    expect(s.el.scrollTop).toBe(1300)
+    expect(s.userScrolledUp.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(20)
+  })
+
+  it('正在跟随时补页不回拉视口', async () => {
+    const s = setupNewer(2000, 500)
+    // 贴底附近（视口下方不足一屏）才值得预取
+    s.el.scrollTop = 1200
+    s.loadNewer.mockImplementationOnce(async () => {
+      s.el.scrollHeight = 3000
+      s.el.scrollTop = 2500
+      return false
+    })
+    s.prefetchNewer()
+    await flushNewerChain()
+    expect(s.el.scrollTop).toBe(2500)
+    expect(s.userScrolledUp.value).toBe(false)
+  })
+})

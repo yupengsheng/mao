@@ -128,91 +128,123 @@
 
       <div v-if="showWorkspaceSection" class="inspector-section">
         <h4 class="section-title">工作区</h4>
-        <div v-if="workspace || executionMode === 'CLOUD' || isNewTask" class="task-workspace-row">
-          <el-icon class="workspace-icon"><FolderOpened /></el-icon>
-          <span
-            class="workspace-path-wrap"
-            @mouseenter="workspaceHovered = true"
-            @mouseleave="workspaceHovered = false"
-          >
-            <span class="workspace-path">{{ workspaceLabel }}</span>
-            <button
-              v-if="executionMode !== 'CLOUD' && workspace"
-              class="workspace-copy-btn"
-              :class="{ visible: workspaceHovered }"
-              @click="copyWorkspace"
-              title="复制路径"
+        <div class="workspace-rows">
+          <div v-if="workspace || executionMode === 'CLOUD' || isNewTask" class="task-workspace-row workspace-info-row">
+            <el-icon class="workspace-icon"><FolderOpened /></el-icon>
+            <span
+              class="workspace-path-wrap"
+              @mouseenter="workspaceHovered = true"
+              @mouseleave="workspaceHovered = false"
             >
-              <el-icon :size="12"><DocumentCopy /></el-icon>
-            </button>
-          </span>
-        </div>
-        <div v-if="showEnvVarsEntry" class="task-workspace-row env-vars-row">
-          <el-icon class="workspace-icon"><Setting /></el-icon>
-          <button class="env-vars-entry" type="button" @click="envDrawerVisible = true">环境变量</button>
-        </div>
-        <div
-          v-if="gitSummaryVisible"
-          class="task-workspace-row git-summary-row"
-          role="button"
-          tabindex="0"
-          title="打开 Git 管理器"
-          @click="openGitManager"
-          @keydown.enter="openGitManager"
-        >
-          <el-icon class="workspace-icon"><Share /></el-icon>
-          <span class="git-summary">
-            <template v-if="multiRepoMode">
-              <template v-if="changedRepos.length > 0">
-                <button
-                  v-for="repo in changedRepos"
-                  :key="repo.path"
-                  class="git-repo-item"
-                  :title="`查看 ${repo.name} 的变更`"
-                  @click.stop="handleRepoClick(repo.path)"
-                >
-                  <span class="git-repo-name">{{ repo.name }}</span>
-                  <span class="git-repo-meta">
-                    <span class="git-repo-branch">{{ repo.branch || 'HEAD' }}</span>
-                    <span class="git-stat git-repo-stat">
-                      <span class="git-add">+{{ repo.insertions }}</span>
-                      <span class="git-del">-{{ repo.deletions }}</span>
+              <span class="workspace-path" :class="{ 'is-cloud': executionMode === 'CLOUD' }">{{ workspaceLabel }}</span>
+              <button
+                v-if="executionMode !== 'CLOUD' && workspace"
+                type="button"
+                class="workspace-copy-btn"
+                :class="{ visible: workspaceHovered }"
+                @click="copyWorkspace"
+                title="复制路径"
+                aria-label="复制路径"
+              >
+                <el-icon :size="12"><DocumentCopy /></el-icon>
+              </button>
+            </span>
+          </div>
+          <button
+            v-if="showEnvVarsEntry"
+            type="button"
+            class="task-workspace-row workspace-action-row env-vars-row env-vars-entry"
+            @click="envDrawerVisible = true"
+          >
+            <el-icon class="workspace-icon"><Setting /></el-icon>
+            <span class="workspace-action-label">环境变量</span>
+            <svg class="workspace-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M4.5 3L7.5 6L4.5 9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div
+            v-if="gitSummaryVisible"
+            class="task-workspace-row workspace-action-row git-summary-row"
+            :class="{ 'is-multi-list': multiRepoMode && changedRepos.length > 0 }"
+            role="button"
+            tabindex="0"
+            title="打开 Git 管理器"
+            @click="openGitManager"
+            @keydown.enter="openGitManager"
+          >
+            <el-icon class="workspace-icon"><Share /></el-icon>
+            <span class="git-summary">
+              <template v-if="multiRepoMode">
+                <template v-if="changedRepos.length > 0">
+                  <button
+                    v-for="repo in changedRepos"
+                    :key="repo.path"
+                    class="git-repo-item"
+                    :title="`查看 ${repo.name} 的变更`"
+                    @click.stop="handleRepoClick(repo.path)"
+                  >
+                    <span class="git-repo-name">{{ repo.name }}</span>
+                    <span class="git-repo-meta">
+                      <span class="git-repo-branch">{{ repo.branch || 'HEAD' }}</span>
+                      <span class="git-stat git-repo-stat">
+                        <span class="git-add">+{{ repo.insertions }}</span>
+                        <span class="git-del">-{{ repo.deletions }}</span>
+                      </span>
                     </span>
+                  </button>
+                </template>
+                <span v-else-if="reposLoading" class="git-muted">检测 Git…</span>
+                <span v-else-if="unavailableRepos.length > 0" class="git-muted">{{ repos.length }} 个仓库 · {{ unavailableRepos.length }} 个不可用</span>
+                <span v-else class="git-clean">{{ repos.length }} 个仓库 · 全部干净</span>
+                <span v-if="unavailableRepos.length > 0 && changedRepos.length > 0" class="git-unavailable-note">{{ unavailableRepos.length }} 个仓库状态不可用</span>
+              </template>
+              <template v-else>
+                <template v-if="gitStatus?.isGit">
+                  <span class="git-branch">{{ gitStatus.branch || 'HEAD' }}</span>
+                  <span v-if="gitStatus.changedFileCount === 0" class="git-clean">工作区干净</span>
+                  <span v-else class="git-stat">
+                    <span class="git-add">+{{ gitStatus.insertions }}</span>
+                    <span class="git-del">-{{ gitStatus.deletions }}</span>
                   </span>
-                </button>
+                </template>
+                <span v-else-if="gitLoading" class="git-muted">检测 Git…</span>
+                <span v-else-if="gitError || reposError" class="git-muted">Git 状态不可用</span>
               </template>
-              <span v-else-if="reposLoading" class="git-muted">检测 Git…</span>
-              <span v-else-if="unavailableRepos.length > 0" class="git-muted">{{ repos.length }} 个仓库 · {{ unavailableRepos.length }} 个不可用</span>
-              <span v-else class="git-clean">{{ repos.length }} 个仓库 · 全部干净</span>
-              <span v-if="unavailableRepos.length > 0 && changedRepos.length > 0" class="git-unavailable-note">{{ unavailableRepos.length }} 个仓库状态不可用</span>
-            </template>
-            <template v-else>
-              <template v-if="gitStatus?.isGit">
-                <span class="git-branch">{{ gitStatus.branch || 'HEAD' }}</span>
-                <span v-if="gitStatus.changedFileCount === 0" class="git-clean">工作区干净</span>
-                <span v-else class="git-stat">
-                  <span class="git-add">+{{ gitStatus.insertions }}</span>
-                  <span class="git-del">-{{ gitStatus.deletions }}</span>
-                </span>
-              </template>
-              <span v-else-if="gitLoading" class="git-muted">检测 Git…</span>
-              <span v-else-if="gitError || reposError" class="git-muted">Git 状态不可用</span>
-            </template>
-          </span>
+            </span>
+            <svg
+              v-if="!(multiRepoMode && changedRepos.length > 0)"
+              class="workspace-chevron"
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M4.5 3L7.5 6L4.5 9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
         </div>
       </div>
 
       <div class="inspector-section">
-        <h4 class="section-title">进度</h4>
+        <div class="section-header">
+          <h4 class="section-title">进度</h4>
+          <span v-if="todoProgressSummary" class="section-count">{{ todoProgressSummary }}</span>
+        </div>
         <!-- 按会话重建，切换任务 / 边路任务 / 子代理时重置列表滚动位置 -->
         <TodoChecklist ref="todoChecklist" :key="sessionId" :todos="todos" />
       </div>
 
       <div class="inspector-section">
-        <h4 class="section-title">边路任务</h4>
+        <div class="section-header">
+          <h4 class="section-title">边路任务</h4>
+          <span v-if="sideTasks && sideTasks.length > 0" class="section-count">{{ sideTasks.length }}</span>
+        </div>
         <SideTaskList
+          ref="sideTaskList"
           :tasks="sideTasks"
           :list-mode="listMode"
+          :active-id="activeSideTaskId"
           @open-side-task="handleOpenSideTask"
           @edit-title="handleEditSideTaskTitle"
           @delete-side-task="handleDeleteSideTask"
@@ -505,8 +537,25 @@ const inspectorActiveTab = ref<'workspace' | 'filetree' | 'git'>('workspace')
 const contextDrawerOpen = ref(false)
 /** 进度列表的自动跟随入口（页签切回任务时重算，见下方 watch）。 */
 const todoChecklist = ref<{ revealFocus: () => void } | null>(null)
+/** 边路任务列表的溢出渐隐重算入口（页签切回任务时重算）。 */
+const sideTaskList = ref<{ updateOverflowHint: () => void } | null>(null)
 /** 子代理列表的溢出渐隐重算入口（页签切回任务时重算）。 */
 const subagentList = ref<{ updateOverflowHint: () => void } | null>(null)
+
+/** 进度标题旁摘要：与边路任务 / 子代理同款计数风格 */
+const todoProgressSummary = computed(() => {
+  const list = props.todos
+  if (!list || list.length === 0) return ''
+  const done = list.filter(t => t.status === 'completed').length
+  return done === list.length ? `${done}/${list.length} 已完成` : `${done}/${list.length}`
+})
+
+/** 当前中心区正在查看的边路任务会话 ID（仅 side_task 视图有效，供边路任务列表高亮选中态）。 */
+const activeSideTaskId = computed<number | null>(() => {
+  if (props.viewType !== 'side_task' || !props.sessionId) return null
+  const n = Number(props.sessionId)
+  return Number.isFinite(n) ? n : null
+})
 
 /** 当前中心区正在查看的子代理会话 ID（仅 subagent 视图有效，供子代理列表高亮选中态）。 */
 const activeSubagentId = computed<number | null>(() => {
@@ -824,6 +873,7 @@ watch(inspectorActiveTab, (tab) => {
     // 文件 / Git 页签隐藏期间列表尺寸为 0，切回任务页签时重新跟随当前任务并重算渐隐。
     void nextTick(() => {
       todoChecklist.value?.revealFocus()
+      sideTaskList.value?.updateOverflowHint()
       subagentList.value?.updateOverflowHint()
     })
   }
@@ -1324,33 +1374,99 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   flex-wrap: wrap;
 }
 
+.workspace-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .task-workspace-row {
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
+  align-items: center;
+  gap: 7px;
   min-width: 0;
-  margin-bottom: 8px;
+}
+
+.workspace-info-row {
+  align-items: flex-start;
+  padding: 4px 2px;
+}
+
+.workspace-info-row .workspace-icon {
+  margin-top: 2px;
+}
+
+/* 行式入口（环境变量 / Git 摘要）：整行可点，hover 给可点反馈 */
+.workspace-action-row {
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  margin-inline: -6px;
+  padding: 5px 8px;
+  border-radius: var(--aw-radius-sm);
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.workspace-action-row:hover {
+  background: var(--aw-surface-hover);
+}
+
+.workspace-action-row.is-multi-list {
+  align-items: flex-start;
+}
+
+.workspace-action-row.is-multi-list .workspace-icon {
+  margin-top: 2px;
 }
 
 .task-workspace-row .workspace-icon {
   color: var(--aw-ink-muted-48);
   flex-shrink: 0;
-  transform: translateY(1px);
+}
+
+.workspace-action-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: var(--aw-text-caption);
+  line-height: 18px;
+  color: var(--aw-ink);
+}
+
+.workspace-chevron {
+  flex-shrink: 0;
+  color: var(--aw-ink-muted-40);
+  transition: color 0.15s, transform 0.15s;
+}
+
+.workspace-action-row:hover .workspace-chevron {
+  color: var(--aw-ink-muted-64);
+  transform: translateX(1px);
 }
 
 .workspace-path-wrap {
   position: relative;
   display: inline;
+  min-width: 0;
   line-height: 18px;
 }
 
 .task-workspace-row .workspace-path {
   color: var(--aw-ink);
   font-family: var(--aw-font-mono);
-  font-size: var(--aw-text-caption);
+  font-size: 13px;
   /* 与同区块的 Git 摘要 / 环境变量入口同基准（全局 1.47≈20.6px 会让四行文字两种行高） */
   line-height: 18px;
   word-break: break-all;
+}
+
+/* 云端项目 / 通道名称多为中文与标识混排，用正文字体更柔和自然 */
+.task-workspace-row .workspace-path.is-cloud {
+  font-family: inherit;
+  font-size: var(--aw-text-caption);
+  letter-spacing: var(--aw-tracking-body);
 }
 
 .git-summary {
@@ -1364,19 +1480,10 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   line-height: 18px;
 }
 
-/* 摘要行是中央 Git 管理器 Tab 的入口：整行可点（键盘 enter 同效），hover 给可点反馈 */
-.git-summary-row {
-  cursor: pointer;
-  border-radius: var(--aw-radius-xs);
-  transition: background 0.15s;
-}
-
-.git-summary-row:hover {
-  background: var(--aw-canvas-parchment);
-}
-
-.git-summary-row:focus-visible {
-  outline: 1px solid var(--aw-primary);
+/* 摘要行是中央 Git 管理器 Tab 的入口：动作样式复用 .workspace-action-row，这里只补键盘焦点 */
+.git-summary-row:focus-visible,
+.env-vars-entry:focus-visible {
+  outline: 1px solid var(--aw-accent);
   outline-offset: -1px;
 }
 
@@ -1600,25 +1707,9 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   color: var(--aw-primary);
 }
 
-/* 工作区「环境变量」入口：与路径 / Git 摘要同区块的行式按钮，沿用 caption 字号与主色 hover */
-.env-vars-row {
-  align-items: center;
-}
-
+/* 工作区「环境变量」整行入口按钮：只重置 button 默认样式，视觉全复用 .workspace-action-row */
 .env-vars-entry {
-  border: none;
-  background: transparent;
-  padding: 0;
-  font-size: var(--aw-text-caption);
-  font-family: inherit;
-  line-height: 18px;
-  color: var(--aw-ink);
-  cursor: pointer;
-  transition: color 0.15s;
-}
-
-.env-vars-entry:hover {
-  color: var(--aw-primary);
+  appearance: none;
 }
 
 .phase-badge {
@@ -1755,10 +1846,6 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 [data-theme="dark"] .workspace-copy-btn:hover {
   background: rgba(255, 255, 255, 0.06);
   color: var(--aw-primary);
-}
-
-[data-theme="dark"] .git-summary-row:hover {
-  background: rgba(255, 255, 255, 0.04);
 }
 
 [data-theme="dark"] .phase-badge-action:hover {

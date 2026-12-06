@@ -7,6 +7,7 @@ import { CompositeAgentEventListener } from '../harness/core/composite-agent-eve
 import { NoopAgentEventListener } from '../harness/core/agent-event-listener.js';
 import { FeishuCardProgressListener, countCompletedAgentRounds, type FeishuCardProgress } from './card-progress-listener.js';
 import { inboundFileItems, isInboundAttachmentOnly } from './event-normalizer.js';
+import { PENDING_BINDING_STATE_METADATA_KEY } from './pending-binding.repository.js';
 import { toWorkspaceRelative } from '../common/workspace-path.js';
 import { mapWithConcurrency } from '../common/concurrency.js';
 import { isActivePhase } from '../session/util/session-group-key.js';
@@ -818,7 +819,12 @@ export class AgentFeishuInboundHandler implements FeishuInboundHandler {
       lease = begun.lease;
       await this.options.sessionService.updatePhase?.(sessionId, 'RUNNING');
       phaseStarted = true;
-      const metadata = queueRow != null ? JSON.stringify({ [AgentFeishuInboundHandler.QUEUE_METADATA_KEY]: queueRow.id }) : null;
+      const metadataParts: Record<string, unknown> = {};
+      if (queueRow != null) metadataParts[AgentFeishuInboundHandler.QUEUE_METADATA_KEY] = queueRow.id;
+      if (context.pendingBindingState != null && context.pendingBindingState !== '') {
+        metadataParts[PENDING_BINDING_STATE_METADATA_KEY] = context.pendingBindingState;
+      }
+      const metadata = Object.keys(metadataParts).length > 0 ? JSON.stringify(metadataParts) : null;
       const messageForEcho = message;
       try {
         await this.options.sessionService.saveUserMessage(sessionId, message, metadata);

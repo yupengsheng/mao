@@ -6,7 +6,8 @@ import { sendJson } from '../common/http-error.js';
 import { ok } from '../common/result.js';
 import { parseSqlTimeMs } from '../app-utils.js';
 import type { JwtService } from '../crypto/jwt.service.js';
-import { bindOutcomeToResult, completePendingAfterBind, feishuUnionIdOf, PASSWORD_BIND_LINK_TTL_MS } from '../channel-bind/bind-flow.js';
+import { bindOutcomeToResult, completePendingAfterBind, feishuUnionIdOf } from '../channel-bind/bind-flow.js';
+import { isLinkExpired } from '../channel-bind/pending-binding-policy.js';
 import type { FeishuBindingRepository } from './binding.repository.js';
 import type { FeishuAuthService } from '../auth/feishu-auth.service.js';
 import type { FeishuPendingBindingMessage, MysqlFeishuPendingBindingRepository } from './pending-binding.repository.js';
@@ -48,16 +49,16 @@ export function registerFeishuPendingBindingRoutes(app: FastifyInstance, deps: F
     const state = String((request.query as { state?: string } | undefined)?.state ?? '').trim();
     if (state === '') throw new BusinessException(ErrorCode.PARAM_INVALID, FEISHU_PENDING_INVALID_TEXT);
     const row = await pending.findByState(state);
-    const createdAtMs = parseSqlTimeMs(row?.createdAt ?? null);
-    if (row == null || row.bindingMethod !== 'PASSWORD' || createdAtMs == null || Date.now() - createdAtMs > PASSWORD_BIND_LINK_TTL_MS) {
+    if (row == null || row.bindingMethod !== 'PASSWORD' || isLinkExpired(row)) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, FEISHU_PENDING_INVALID_TEXT);
     }
     const user = await currentUser(userId);
     if (user?.disabled) throw new BusinessException(ErrorCode.PARAM_INVALID, FEISHU_DISABLED_TEXT);
+    const expiresAtMs = parseSqlTimeMs(row.expiresAt);
     return sendJson(reply, 200, ok({
       senderName: row.event.senderName ?? null,
       chatType: row.event.chatType,
-      expiresAt: new Date(createdAtMs + PASSWORD_BIND_LINK_TTL_MS).toISOString(),
+      expiresAt: expiresAtMs == null ? null : new Date(expiresAtMs).toISOString(),
       currentUser: user == null ? null : { id: userId, username: user.username },
       willRebind: (await deps.repository.getStatus(userId)).bound,
     }));
@@ -69,8 +70,7 @@ export function registerFeishuPendingBindingRoutes(app: FastifyInstance, deps: F
     if (state === '') throw new BusinessException(ErrorCode.PARAM_INVALID, FEISHU_PENDING_INVALID_TEXT);
     const row = await pending.findByState(state);
     const senderName = row?.event.senderName ?? null;
-    const createdAtMs = parseSqlTimeMs(row?.createdAt ?? null);
-    if (row == null || row.bindingMethod !== 'PASSWORD' || createdAtMs == null || Date.now() - createdAtMs > PASSWORD_BIND_LINK_TTL_MS) {
+    if (row == null || row.bindingMethod !== 'PASSWORD' || isLinkExpired(row)) {
       return sendJson(reply, 200, ok({ status: 'failed', message: FEISHU_PENDING_INVALID_TEXT, senderName }));
     }
     const user = await currentUser(userId);

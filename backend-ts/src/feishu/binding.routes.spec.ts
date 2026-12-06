@@ -13,17 +13,17 @@ function sqlLocal(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function row(createdAt = sqlLocal(Date.now() - 60_000)): FeishuPendingBindingMessage & { createdAt: string } {
+function row(expiresAt = sqlLocal(Date.now() + 5 * 60_000)): FeishuPendingBindingMessage {
   return {
-    id: 1, state: 'st-1', appId: 3, messageId: 'om-in', cardMessageId: null, status: 'SENT', bindingMethod: 'PASSWORD', createdAt,
+    id: 1, state: 'st-1', appId: 3, messageId: 'om-in', cardMessageId: null, status: 'SENT', bindingMethod: 'PASSWORD', expiresAt,
     event: {
       eventId: 'evt', messageId: 'om-in', chatId: null, chatType: 'p2p', senderId: 'ou-1', senderUnionId: 'on-1',
       senderType: 'user', messageType: 'text', text: 'hello', mentions: [], isBotMentioned: false, content: {}, rawEvent: {}, senderName: '张三',
     },
-  } as FeishuPendingBindingMessage & { createdAt: string };
+  } as FeishuPendingBindingMessage;
 }
 
-function setup(options: { pending?: FeishuPendingBindingMessage & { createdAt: string } | null; existingOwner?: number | null; replayFails?: boolean; disabled?: boolean } = {}) {
+function setup(options: { pending?: FeishuPendingBindingMessage | null; existingOwner?: number | null; replayFails?: boolean; disabled?: boolean } = {}) {
   const pendingRow = options.pending === undefined ? row() : options.pending;
   const pending = {
     findByState: vi.fn(async () => pendingRow),
@@ -73,7 +73,7 @@ describe('飞书密码绑定路由', () => {
     expect(complete.json().data.status).toBe('failed');
   });
   it('拒绝过期或不存在的 state，并且未登录返回 401', async () => {
-    const stale = setup({ pending: row(sqlLocal(Date.now() - 16 * 60_000)) });
+    const stale = setup({ pending: row(sqlLocal(Date.now() - 60_000)) });
     const expired = await stale.app.inject({ method: 'GET', url: '/v1/feishu/binding/pending?state=st-1', headers: stale.auth });
     expect(expired.json().code).not.toBe(0);
     expect(stale.pending.claim).not.toHaveBeenCalled();

@@ -56,6 +56,7 @@ describe('createRenewAuthLinkHelper', () => {
       event: expect.objectContaining({ senderId: 'ou_1' }),
       bindingMethod: 'OAUTH',
       cardMessageId: 'cm_1',
+      expiresAt: expect.any(Date),
     });
     expect(pendingBindingMessages.setCardMessageId).toHaveBeenCalledWith('s2', 'cm_1');
   });

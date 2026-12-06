@@ -1,5 +1,12 @@
 import type { Db } from '../db/db.js';
 import type { FeishuNormalizedMessage } from './types.js';
+import {
+  PENDING_BINDING_STATE_METADATA_KEY,
+  PENDING_CLAIM_STALE_MS,
+  PENDING_RECOVER_GRACE_MS,
+} from '../channel-bind/pending-binding-policy.js';
+
+export { PENDING_BINDING_STATE_METADATA_KEY };
 
 export type FeishuPendingBindingMethod = 'OAUTH' | 'PASSWORD';
 
@@ -13,12 +20,47 @@ export interface FeishuPendingBindingMessage {
   bindingMethod?: FeishuPendingBindingMethod;
   replayedAt?: string | Date | null;
   status?: string;
+  /** 绑定链接/卡片有效期（落库时写入，过期后不再参与 claim/恢复）。 */
+  expiresAt?: string | null;
+  updatedAt?: string | null;
+}
+
+/** 新建行必须显式给出有效期（由登录档位决定）。 */
+export type FeishuPendingBindingInsertRow = Omit<FeishuPendingBindingMessage, 'expiresAt'> & { expiresAt: Date };
+
+/** Db 把列名映射成 camelCase；旧代码里两种写法都兜过，这里统一一处。 */
+function pick<T>(row: Record<string, unknown>, camel: string, snake: string): T | undefined {
+  const value = row[camel] ?? row[snake];
+  return value == null ? undefined : (value as T);
+}
+
+function mapRow(row: Record<string, unknown>): FeishuPendingBindingMessage {
+  const bindingMethod = pick<string>(row, 'bindingMethod', 'binding_method');
+  const replayedAt = pick<string | Date>(row, 'replayedAt', 'replayed_at');
+  const expiresAt = pick<string | Date>(row, 'expiresAt', 'expires_at');
+  const updatedAt = pick<string | Date>(row, 'updatedAt', 'updated_at');
+  const messageId = pick<string>(row, 'messageId', 'message_id');
+  const cardMessageId = pick<string>(row, 'cardMessageId', 'card_message_id');
+  const appId = pick<number>(row, 'appId', 'app_id');
+  return {
+    id: Number(row.id),
+    state: String(row.state),
+    appId: Number(appId),
+    messageId: String(messageId),
+    cardMessageId: cardMessageId == null ? null : String(cardMessageId),
+    event: JSON.parse(String(row.eventJson ?? row.event_json)) as FeishuNormalizedMessage,
+    bindingMethod: bindingMethod == null ? 'OAUTH' : bindingMethod as FeishuPendingBindingMethod,
+    replayedAt: replayedAt ?? null,
+    status: String(row.status),
+    expiresAt: expiresAt == null ? null : String(expiresAt),
+    updatedAt: updatedAt == null ? null : String(updatedAt),
+  };
 }
 
 export class MysqlFeishuPendingBindingRepository {
   constructor(private readonly db: Db) {}
 
-  async insert(row: FeishuPendingBindingMessage): Promise<void> {
+  async insert(row: FeishuPendingBindingInsertRow): Promise<void> {
     await this.db.insert('feishu_pending_binding_message', {
       state: row.state,
       appId: row.appId,
@@ -27,6 +69,7 @@ export class MysqlFeishuPendingBindingRepository {
       eventJson: JSON.stringify(row.event),
       bindingMethod: row.bindingMethod ?? 'OAUTH',
       status: row.status ?? 'PENDING',
+      expiresAt: row.expiresAt,
     });
   }
 
@@ -73,25 +116,58 @@ export class MysqlFeishuPendingBindingRepository {
     );
   }
 
-  async listRecoverable(): Promise<FeishuPendingBindingMessage[]> {
+  /**
+   * 恢复候选：SENT 且在「有效期 + 救援窗口」内，或 CLAIMED 卡住超过 stale 阈值。
+   * 未绑定的 SENT 行不在这里排除——由 policy 判定后决定 replay/release/skip。
+   */
+  async listForRecovery(nowMs: number): Promise<FeishuPendingBindingMessage[]> {
     const rows = await this.db.query<Record<string, unknown>>(
-      "SELECT * FROM feishu_pending_binding_message WHERE status = 'SENT' OR (status = 'CLAIMED' AND updated_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE))",
+      `SELECT * FROM feishu_pending_binding_message
+       WHERE (status = 'SENT' AND expires_at > ?)
+          OR (status = 'CLAIMED' AND updated_at < ?)
+       ORDER BY id`,
+      [new Date(nowMs - PENDING_RECOVER_GRACE_MS), new Date(nowMs - PENDING_CLAIM_STALE_MS)],
     );
-    return rows.map((row) => ({
-      id: Number(row.id), state: String(row.state), appId: Number(row.appId), messageId: String(row.messageId),
-      cardMessageId: row.cardMessageId == null ? null : String(row.cardMessageId),
-      event: JSON.parse(String(row.eventJson)) as FeishuNormalizedMessage,
-      bindingMethod: row.bindingMethod == null
-        ? (row.binding_method == null ? 'OAUTH' : String(row.binding_method) as FeishuPendingBindingMethod)
-        : String(row.bindingMethod) as FeishuPendingBindingMethod,
-      replayedAt: row.replayedAt == null ? (row.replayed_at == null ? null : String(row.replayed_at)) : row.replayedAt as string | Date,
-      status: String(row.status),
-    }));
+    return rows.map(mapRow);
+  }
+
+  /** 过期回收：PENDING/SENT 超过「有效期 + 救援窗口」，或 CLAIMED 卡住且已超期。 */
+  async expireOverdue(nowMs: number): Promise<number> {
+    const result = await this.db.execute(
+      `UPDATE feishu_pending_binding_message SET status = 'EXPIRED'
+       WHERE expires_at < ?
+         AND (status IN ('PENDING', 'SENT') OR (status = 'CLAIMED' AND updated_at < ?))`,
+      [new Date(nowMs - PENDING_RECOVER_GRACE_MS), new Date(nowMs - PENDING_CLAIM_STALE_MS)],
+    );
+    return Number(result.affectedRows ?? 0);
+  }
+
+  /** 终态旧行清理（分批，避免长事务）。 */
+  async deleteTerminalOlderThan(cutoffMs: number): Promise<number> {
+    const result = await this.db.execute(
+      `DELETE FROM feishu_pending_binding_message
+       WHERE status IN ('COMPLETED', 'FAILED', 'EXPIRED') AND updated_at < ?
+       LIMIT 5000`,
+      [new Date(cutoffMs)],
+    );
+    return Number(result.affectedRows ?? 0);
+  }
+
+  /** 补投是否已落库（幂等标记命中返回消息 id），用于恢复时不重复执行。 */
+  async findReplayedMessageId(state: string): Promise<number | null> {
+    const row = await this.db.queryOne<{ id: number }>(
+      `SELECT id FROM message
+       WHERE deleted = 0
+         AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.${PENDING_BINDING_STATE_METADATA_KEY}')) = ?
+       ORDER BY id DESC LIMIT 1`,
+      [state],
+    );
+    return row == null ? null : Number(row.id);
   }
 
   /**
    * 作废同一张卡片上的其它待完成绑定记录（「重新获取链接」用）。
-   * 卡片被换过多次链接时，旧状态对应的行必须失败，否则重启恢复会把同一条消息重复重放。
+   * 卡片被换过多次链接时，旧状态对应的行必须失败，否则恢复会把同一条消息重复重放。
    */
   async failOthersForCard(cardMessageId: string, keepState: string): Promise<void> {
     await this.db.execute(
@@ -109,65 +185,37 @@ export class MysqlFeishuPendingBindingRepository {
       "SELECT * FROM feishu_pending_binding_message WHERE card_message_id = ? AND status = 'SENT' ORDER BY id DESC LIMIT 1",
       [cardMessageId],
     );
-    if (row == null) return null;
-    return {
-      id: Number(row.id), state: String(row.state), appId: Number(row.appId), messageId: String(row.messageId),
-      cardMessageId: row.cardMessageId == null ? null : String(row.cardMessageId),
-      event: JSON.parse(String(row.eventJson)) as FeishuNormalizedMessage,
-      bindingMethod: row.bindingMethod == null
-        ? (row.binding_method == null ? 'OAUTH' : String(row.binding_method) as FeishuPendingBindingMethod)
-        : String(row.bindingMethod) as FeishuPendingBindingMethod,
-      replayedAt: row.replayedAt == null ? (row.replayed_at == null ? null : String(row.replayed_at)) : row.replayedAt as string | Date,
-      status: String(row.status),
-    };
+    return row == null ? null : mapRow(row);
   }
 
   /**
-   * 按 state 读取尚未消费的密码绑定记录；预览不改变状态，消费仍由 claim 原子完成。
-   * 同时兼容 Db 的 camelCase 映射与原始 snake_case 返回值。
+   * 按 state 取待完成行（密码绑定预览 / complete 用）：只认 SENT，带 expiresAt 供严格 TTL 判断。
+   * 不消费状态；claim 才是原子消费点。
    */
-  async findByState(state: string): Promise<(FeishuPendingBindingMessage & { createdAt?: string | null }) | null> {
+  async findByState(state: string): Promise<FeishuPendingBindingMessage | null> {
     const row = await this.db.queryOne<Record<string, unknown>>(
       "SELECT * FROM feishu_pending_binding_message WHERE state = ? AND status = 'SENT' LIMIT 1",
       [state],
     );
-    if (row == null) return null;
-    return {
-      id: Number(row.id),
-      state: String(row.state),
-      appId: Number(row.appId),
-      messageId: String(row.messageId),
-      cardMessageId: row.cardMessageId == null ? null : String(row.cardMessageId),
-      event: JSON.parse(String(row.eventJson)) as FeishuNormalizedMessage,
-      bindingMethod: row.bindingMethod == null
-        ? (row.binding_method == null ? 'OAUTH' : String(row.binding_method) as FeishuPendingBindingMethod)
-        : String(row.bindingMethod) as FeishuPendingBindingMethod,
-      replayedAt: row.replayedAt == null ? (row.replayed_at == null ? null : String(row.replayed_at)) : row.replayedAt as string | Date,
-      status: String(row.status),
-      createdAt: row.createdAt == null ? (row.created_at == null ? null : String(row.created_at)) : String(row.createdAt),
-    };
+    return row == null ? null : mapRow(row);
   }
 
+  /** 认领：SENT（有效期 + 救援窗口内）或卡住的 CLAIMED，CAS 到 CLAIMED。 */
   async claim(state: string): Promise<FeishuPendingBindingMessage | null> {
+    const staleCutoff = new Date(Date.now() - PENDING_CLAIM_STALE_MS);
+    const graceStart = new Date(Date.now() - PENDING_RECOVER_GRACE_MS);
+    const condition = "(status = 'SENT' AND expires_at > ?) OR (status = 'CLAIMED' AND updated_at < ?)";
     const row = await this.db.queryOne<Record<string, unknown>>(
-      "SELECT * FROM feishu_pending_binding_message WHERE state = ? AND (status = 'SENT' OR (status = 'CLAIMED' AND updated_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE))) LIMIT 1",
-      [state],
+      `SELECT * FROM feishu_pending_binding_message WHERE state = ? AND (${condition}) LIMIT 1`,
+      [state, graceStart, staleCutoff],
     );
     if (row == null) return null;
     const result = await this.db.execute(
-      "UPDATE feishu_pending_binding_message SET status = 'CLAIMED' WHERE state = ? AND (status = 'SENT' OR (status = 'CLAIMED' AND updated_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 10 MINUTE)))", [state],
+      `UPDATE feishu_pending_binding_message SET status = 'CLAIMED' WHERE state = ? AND (${condition})`,
+      [state, graceStart, staleCutoff],
     );
     if (result.affectedRows !== 1) return null;
-    return {
-      id: Number(row.id), state: String(row.state), appId: Number(row.appId), messageId: String(row.messageId),
-      cardMessageId: row.cardMessageId == null ? null : String(row.cardMessageId),
-      event: JSON.parse(String(row.eventJson)) as FeishuNormalizedMessage,
-      bindingMethod: row.bindingMethod == null
-        ? (row.binding_method == null ? 'OAUTH' : String(row.binding_method) as FeishuPendingBindingMethod)
-        : String(row.bindingMethod) as FeishuPendingBindingMethod,
-      replayedAt: row.replayedAt == null ? (row.replayed_at == null ? null : String(row.replayed_at)) : row.replayedAt as string | Date,
-      status: 'CLAIMED',
-    };
+    return { ...mapRow(row), status: 'CLAIMED' };
   }
 
   /** 待绑定消息只对短时绑定链接有效，按更新时间分批删除历史行，避免启动时重放陈旧消息。 */
