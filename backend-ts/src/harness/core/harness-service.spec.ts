@@ -186,6 +186,18 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     syncToSession: vi.fn(async () => ({ failed: [] as string[] })),
     getUserSkillNames: vi.fn(() => ['mine']),
     getUserSkillDocuments: vi.fn(() => [{ name: 'mine', description: 'user skill' }]),
+    resolveSystemSkillNames: vi.fn(async (agent: { skillNames?: string | null; skills?: string | null }) => {
+      const raw = agent?.skillNames ?? agent?.skills;
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return Array.isArray(parsed)
+          ? parsed.filter((name): name is string => typeof name === 'string' && skillLoader.hasSkill(name))
+          : [];
+      } catch {
+        return [];
+      }
+    }),
     loadAgentServers: vi.fn(async () => []),
     getLocalSessionTools: vi.fn(() => []),
     connectForCloud: vi.fn(async () => ({ tools: [], warnings: [] })),
@@ -507,6 +519,7 @@ describe('HarnessService.buildContext and execute', () => {
       syncToSession: vi.fn(async () => undefined),
       getUserSkillNames: vi.fn(() => []),
       getUserSkillDocuments: vi.fn(() => []),
+      resolveSystemSkillNames: vi.fn(async () => [] as string[]),
       loadAgentServers: vi.fn(async () => [{ id: 5, name: 'fs', description: '文件系统' }]),
       getLocalSessionTools: vi.fn(() => []),
       getLocalConnectionErrors: vi.fn(() => []),
@@ -546,6 +559,7 @@ describe('HarnessService.buildContext and execute', () => {
       syncToSession: vi.fn(async () => undefined),
       getUserSkillNames: vi.fn(() => []),
       getUserSkillDocuments: vi.fn(() => []),
+      resolveSystemSkillNames: vi.fn(async () => [] as string[]),
       loadAgentServers: vi.fn(async () => []),
       getLocalSessionTools: vi.fn(() => []),
       getLocalConnectionErrors: vi.fn(() => []),
@@ -572,6 +586,7 @@ describe('HarnessService.buildContext and execute', () => {
       syncToSession: vi.fn(async () => undefined),
       getUserSkillNames: vi.fn(() => []),
       getUserSkillDocuments: vi.fn(() => []),
+      resolveSystemSkillNames: vi.fn(async () => [] as string[]),
       loadAgentServers: vi.fn(async () => [{ id: 5, name: 'fs', description: '' }]),
       getLocalSessionTools: vi.fn(() => []),
       getLocalConnectionErrors: vi.fn(() => [{ serverId: 5, serverName: 'fs', reason: '连接超时' }]),

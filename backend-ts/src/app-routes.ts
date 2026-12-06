@@ -8,6 +8,7 @@ import type { EcpAuthService } from './auth/ecp-auth.service.js';
 import type { UserService } from './user/user.service.js';
 import type { MysqlUserRepository } from './user/user.repository.js';
 import type { PermissionService } from './permission/permission.service.js';
+import type { RoleSkillGrantService } from './permission/role-skill-grant.service.js';
 import type { GitCredentialService } from './user/git-credential.service.js';
 import type { EnvVariableService } from './env/env-variable.service.js';
 import type { SessionRepository } from './session/session.repository.js';
@@ -240,6 +241,7 @@ export interface RouteDeps {
   commandRepo: MysqlUserCommandRepository;
   skillLoader: SkillLoader;
   skillSync: SkillSyncService;
+  roleSkillGrantService: RoleSkillGrantService;
 
   // preference
   weixinPref: UserWeixinPreferenceService;
@@ -384,7 +386,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     mcpValidator,
     modelService,
     settingService, activateContainerRuntime, runtimeModeResolver, containerHostsResolver, containerAutoUpgradeResolver, containerOps,
-    commandService, commandRepo, skillLoader, skillSync,
+    commandService, commandRepo, skillLoader, skillSync, roleSkillGrantService,
     weixinPref, taskPanelPref,
     restToolService,
     auditService,
@@ -454,7 +456,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
         runtimeModeOf: () => runtimeModeResolver.resolve(),
       });
     }
-    registerPermissionRoutes(api, permissionService);
+    registerPermissionRoutes(api, permissionService, roleSkillGrantService);
     registerGitCredentialRoutes(api, gitCredentials);
     registerAdminGitCredentialRoutes(api, { gitCredentialService: gitCredentials, permissionService });
     registerSystemGitCredentialRoutes(api, {
@@ -684,6 +686,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
         listOptions: async () => (await agentRepo.selectList(null, true)).map((a) => ({ id: a.id!, name: a.name })),
       } as never,
       permissionService,
+      roleSkillGrants: roleSkillGrantService,
       userLookup: {
         findByIds: async (ids: number[]) => (await userRepo.findByIds(ids)).map((u) => ({
           id: u.id!,

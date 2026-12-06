@@ -40,6 +40,8 @@ import {
   MysqlUserRoleRepository,
 } from './permission/permission.repository.js';
 import { PermissionService } from './permission/permission.service.js';
+import { RoleSkillGrantRepository } from './permission/role-skill-grant.repository.js';
+import { RoleSkillGrantService } from './permission/role-skill-grant.service.js';
 import { MysqlAgentExperienceRepository, MysqlAgentRepository, MysqlAgentSuggestedQuestionRepository } from './agent/agent.repository.js';
 import { AgentExperienceService } from './agent/agent-experience.service.js';
 import { AgentSuggestedQuestionService } from './agent/agent-suggested-question.service.js';
@@ -458,8 +460,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const modelRepo = new MysqlLlmModelRepository(db);
   // 团队共享目录条目（无外键，Agent 逻辑删除时由服务层级联清理）
   const sharedAgentEntryRepo = new SharedAgentEntryRepository(db);
+  const roleSkillGrantCleaner: { deleteByAgentId?: (agentId: number) => Promise<void> } = {};
   const agentService = new AgentService(agentRepo, experienceService, suggestedQuestionService, modelRepo, {
     deleteByAgentId: (agentId) => sharedAgentEntryRepo.deleteByAgentId(agentId),
+  }, {
+    deleteByAgentId: (agentId) => roleSkillGrantCleaner.deleteByAgentId?.(agentId) ?? Promise.resolve(),
   });
   const llmCallService = new LlmCallService(
     new LlmCallRepository(db),
@@ -720,7 +725,18 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     getConfig: () => settingService.getEcpConfig(),
   });
   const skillViewService = new SkillViewService(cfg.app.harness.skillViewsDir);
-  const skillSync = new SkillSyncService(skillLoader, pathSandbox, runtimeResolver, userSkillsDir, skillViewService);
+  const roleSkillGrantRepo = new RoleSkillGrantRepository(db);
+  roleSkillGrantCleaner.deleteByAgentId = (id) => roleSkillGrantRepo.deleteByAgentId(id);
+  const roleSkillGrantService = new RoleSkillGrantService(
+    roleSkillGrantRepo,
+    userRoleRepo,
+    roleRepo,
+    agentRepo,
+    skillLoader,
+  );
+  const skillSync = new SkillSyncService(
+    skillLoader, pathSandbox, runtimeResolver, userSkillsDir, skillViewService, roleSkillGrantService,
+  );
   const userSkillService = new UserSkillService(userSkillsDir, skillLoader);
   const skillDocService = new SkillDocService(skillLoader);
   // 资产分发闭环 P3：mao-skill-bundle v1 导出/导入
@@ -1167,7 +1183,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     mcpValidator, httpToolValidator,
     modelService,
     settingService, activateContainerRuntime, runtimeModeResolver, containerHostsResolver, containerAutoUpgradeResolver, containerOps: containerRegistry,
-    commandService, commandRepo, skillLoader, skillSync,
+    commandService, commandRepo, skillLoader, skillSync, roleSkillGrantService,
     weixinPref, taskPanelPref, onboardingPrefRepo,
     restToolService,
     auditService,

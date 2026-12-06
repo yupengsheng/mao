@@ -186,3 +186,40 @@ describe('useEditorTagPanels auto completion', () => {
     await vi.waitFor(() => expect(panels.commandPanelVisible.value).toBe(true))
   })
 })
+
+describe('useEditorTagPanels agent scoped quick commands', () => {
+  it('斜杠菜单按输入框所属 Agent 过滤，Agent 变了会重拉；没有 Agent 时不带参数', async () => {
+    vi.mocked(api.get).mockResolvedValue({ data: { skills: [{ type: 'skill', name: 'from-4', description: '' }], commands: [] } })
+    const agentId = ref<string | null>('4')
+    editor = makeEditor()
+    const panels = useEditorTagPanels({
+      editorRef: shallowRef(editor),
+      quickCommandPanelRef: ref<EditorPanelHandle | undefined>(handle()),
+      fileReferencePanelRef: ref<EditorPanelHandle | undefined>(handle()),
+      getContext: () => ({ executionMode: 'CLOUD', sessionId: 's1' }),
+      slashTriggers: ['/'],
+      getAgentId: () => agentId.value,
+    })
+    typeText(editor, '/')
+    panels.handleEditorUpdate()
+    await vi.waitFor(() => expect(panels.quickCommands.value.skills[0]?.name).toBe('from-4'))
+    expect(api.get).toHaveBeenCalledWith('/quick-commands', { params: { agentId: '4' } })
+
+    vi.mocked(api.get).mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/quick-commands' ? { skills: [], commands: [] } : { skills: [], commands: [] } }))
+    agentId.value = '9'
+    typeText(editor, '/git')
+    panels.handleEditorUpdate()
+    // 换 Agent 时旧名单先清掉，避免显示上一个 Agent 的技能
+    expect(panels.quickCommands.value.skills).toEqual([])
+    await vi.waitFor(() => expect(api.get).toHaveBeenCalledWith('/quick-commands', { params: { agentId: '9' } }))
+
+    agentId.value = null
+    typeText(editor, '/')
+    panels.handleEditorUpdate()
+    await vi.waitFor(() => {
+      const calls = vi.mocked(api.get).mock.calls.filter(([url]) => url === '/quick-commands')
+      expect(calls.some((call) => call.length === 1)).toBe(true)
+    })
+  })
+})

@@ -41,8 +41,9 @@
         <el-card>
           <template #header>
             <div class="card-header">
-              <span>权限分配</span>
+              <span>{{ currentRole ? `${currentRole.name}（${currentRole.code}）` : '角色配置' }}</span>
               <el-button
+                v-if="rightTab === 'permissions'"
                 :type="dirtyPermissions ? 'primary' : 'default'"
                 :disabled="!currentRole || !canWrite"
                 :loading="savingPermissions"
@@ -50,11 +51,21 @@
               >
                 保存权限{{ dirtyPermissions ? '*' : '' }}
               </el-button>
+              <el-button
+                v-else
+                :type="dirtySkills ? 'primary' : 'default'"
+                :disabled="!canSaveSkills"
+                :loading="savingSkills"
+                @click="saveSkills"
+              >
+                保存技能{{ dirtySkills ? '*' : '' }}
+              </el-button>
             </div>
           </template>
 
           <el-empty v-if="!currentRole" description="请选择左侧角色" />
-          <div v-else>
+          <el-tabs v-else v-model="rightTab" :before-leave="beforeRightTabLeave">
+            <el-tab-pane label="权限" name="permissions">
             <div class="role-title">
               <strong>{{ currentRole.name }}</strong>
               <el-tag size="small">{{ currentRole.code }}</el-tag>
@@ -103,7 +114,72 @@
               description="未找到匹配权限"
               :image-size="48"
             />
-          </div>
+            </el-tab-pane>
+            <el-tab-pane label="技能" name="skills">
+              <p class="skill-hint">这里追加的是岗位专属系统技能，会叠在 Agent 表单里的共用技能之上。ADMIN、USER 这类人人都有的角色不要配岗位技能，否则等于全员可见。</p>
+              <div v-if="canWrite && canSaveSkills" class="skill-toolbar">
+                <el-button
+                  type="danger"
+                  link
+                  :disabled="selectedSkillGrants.length === 0"
+                  @click="removeSelectedSkillGrants"
+                >移除所选{{ selectedSkillGrants.length ? `（${selectedSkillGrants.length}）` : '' }}</el-button>
+              </div>
+              <el-table
+                ref="skillTableRef"
+                :data="skillGrants"
+                v-loading="loadingSkills"
+                size="small"
+                empty-text="尚未追加技能"
+                :row-key="grantKey"
+                @selection-change="onSkillSelectionChange"
+              >
+                <el-table-column v-if="canWrite" type="selection" width="42" />
+                <el-table-column prop="skillName" label="技能" min-width="140" />
+                <el-table-column label="范围" min-width="160">
+                  <template #default="{ row }">{{ agentLabel(row.agentId) }}</template>
+                </el-table-column>
+                <el-table-column label="" width="70">
+                  <template #default="{ $index }">
+                    <el-button v-if="canWrite" type="danger" link size="small" @click="removeSkillGrant($index)">移除</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-if="canWrite && canSaveSkills" class="skill-add">
+                <el-select
+                  v-model="draftSkillName"
+                  filterable
+                  :filter-method="onSkillFilter"
+                  :no-data-text="skillFilterQuery.trim() ? '无匹配数据' : '无数据'"
+                  placeholder="选择技能"
+                  style="width: 180px"
+                  @visible-change="onSkillSelectVisible"
+                >
+                  <el-option v-for="skill in filteredSkillOptions" :key="skill.name" :label="skill.name" :value="skill.name" />
+                </el-select>
+                <el-select
+                  :model-value="draftAgentIds"
+                  multiple
+                  filterable
+                  collapse-tags
+                  collapse-tags-tooltip
+                  placeholder="选择 Agent，可多选"
+                  style="width: 240px"
+                  @update:model-value="onDraftAgentsChange"
+                  @visible-change="onAgentSelectVisible"
+                >
+                  <el-option :value="0" label="全部 Agent" />
+                  <el-option
+                    v-for="agent in agentOptions"
+                    :key="agent.id"
+                    :label="agent.enabled ? agent.name : `${agent.name}（已停用）`"
+                    :value="agent.id"
+                  />
+                </el-select>
+                <el-button @click="addSkillGrant">添加</el-button>
+              </div>
+            </el-tab-pane>
+          </el-tabs>
         </el-card>
       </el-col>
     </el-row>
@@ -131,7 +207,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch, onActivated, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, reactive, ref, watch, onActivated, onMounted, onUnmounted } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -139,6 +215,13 @@ import { api } from '../../api'
 import { useAuthStore } from '../../stores/auth'
 import ResponsiveDialog from '../../components/ResponsiveDialog.vue'
 import RoleMemberDialog from './RoleMemberDialog.vue'
+import {
+  addSkillGrants,
+  grantKey,
+  reconcileAgentSelection,
+  removeSkillGrants,
+  type SkillGrant,
+} from './roleSkillGrantEdit'
 
 interface Role {
   id: number
@@ -159,11 +242,27 @@ interface Permission {
 const loading = ref(false)
 const savingRole = ref(false)
 const savingPermissions = ref(false)
+const savingSkills = ref(false)
+const loadingSkills = ref(false)
 const deletingRoleId = ref<number | null>(null)
 const roles = ref<Role[]>([])
 const permissions = ref<Permission[]>([])
 const currentRole = ref<Role | null>(null)
 const dirtyPermissions = ref(false)
+const dirtySkills = ref(false)
+const skillGrantsReady = ref(false)
+const skillGrantsRoleId = ref<number | null>(null)
+const rightTab = ref<'permissions' | 'skills'>('permissions')
+const skillGrants = ref<SkillGrant[]>([])
+const skillOptions = ref<{ name: string }[]>([])
+const agentOptions = ref<{ id: number; name: string; enabled: boolean }[]>([])
+const draftSkillName = ref('')
+const draftAgentIds = ref<number[]>([])
+const selectedSkillGrants = ref<SkillGrant[]>([])
+const skillTableRef = ref<{ clearSelection: () => void } | null>(null)
+const skillFilterQuery = ref('')
+let skillLoadSeq = 0
+let skillOptionsSeq = 0
 const dialogVisible = ref(false)
 const dialogMode = ref<'create' | 'edit'>('create')
 const roleFormRef = ref<FormInstance>()
@@ -171,6 +270,13 @@ const memberDialogVisible = ref(false)
 const memberRole = ref<Role | null>(null)
 const authStore = useAuthStore()
 const canWrite = computed(() => authStore.hasPermission('role:write'))
+const canSaveSkills = computed(() =>
+  !!currentRole.value
+  && canWrite.value
+  && skillGrantsReady.value
+  && skillGrantsRoleId.value === currentRole.value.id
+  && !loadingSkills.value,
+)
 const roleForm = reactive({
   id: 0,
   name: '',
@@ -308,10 +414,189 @@ async function fetchAll() {
   }
 }
 
-function selectRole(role: Role) {
+function resetSkillDraft() {
+  draftSkillName.value = ''
+  draftAgentIds.value = []
+  skillFilterQuery.value = ''
+}
+
+function selectRole(role: Role, opts: { permissions?: boolean; skills?: boolean } = {}) {
+  const reloadPermissions = opts.permissions !== false
+  const reloadSkills = opts.skills !== false
+  // 底部技能和 Agent 多选是当前角色还没点「添加」的草稿，换角色不能带到下一个。
+  const roleChanged = currentRole.value?.id !== role.id
   currentRole.value = role
-  selectedPermissionIds.value = [...(role.permissionIds || [])]
-  dirtyPermissions.value = false
+  if (roleChanged) resetSkillDraft()
+  if (reloadPermissions) {
+    selectedPermissionIds.value = [...(role.permissionIds || [])]
+    dirtyPermissions.value = false
+  }
+  if (reloadSkills) {
+    dirtySkills.value = false
+    skillGrants.value = []
+    skillGrantsReady.value = false
+    skillGrantsRoleId.value = null
+    void loadSkillGrants(role.id)
+  }
+}
+
+function agentLabel(agentId: number): string {
+  if (agentId === 0) return '全部 Agent'
+  const agent = agentOptions.value.find((item) => item.id === agentId)
+  if (!agent) return `Agent #${agentId}`
+  return agent.enabled ? agent.name : `${agent.name}（已停用）`
+}
+
+function markSkillsDirty() {
+  dirtySkills.value = true
+}
+
+function onDraftAgentsChange(value: number[]) {
+  draftAgentIds.value = reconcileAgentSelection(draftAgentIds.value, value)
+}
+
+function onSkillSelectionChange(rows: SkillGrant[]) {
+  selectedSkillGrants.value = rows
+}
+
+function clearSkillSelection() {
+  selectedSkillGrants.value = []
+  void nextTick(() => skillTableRef.value?.clearSelection())
+}
+
+function addSkillGrant() {
+  const skillName = draftSkillName.value.trim()
+  if (!skillName) {
+    ElMessage.warning('请选择技能')
+    return
+  }
+  if (draftAgentIds.value.length === 0) {
+    ElMessage.warning('请选择范围')
+    return
+  }
+  const result = addSkillGrants(skillGrants.value, skillName, draftAgentIds.value)
+  if (result.blocked) {
+    ElMessage.warning('同一技能不能同时授权给全部 Agent 和某个 Agent')
+    return
+  }
+  if (result.added === 0) {
+    ElMessage.warning('这些授权已经在列表里')
+    return
+  }
+  skillGrants.value = result.grants
+  draftSkillName.value = ''
+  markSkillsDirty()
+  if (result.skipped > 0) {
+    ElMessage.info(`已添加 ${result.added} 条，${result.skipped} 条已在列表里`)
+  }
+}
+
+function removeSkillGrant(index: number) {
+  const removed = skillGrants.value[index]
+  skillGrants.value = skillGrants.value.filter((_, i) => i !== index)
+  if (removed) {
+    selectedSkillGrants.value = selectedSkillGrants.value.filter((row) => grantKey(row) !== grantKey(removed))
+  }
+  markSkillsDirty()
+}
+
+function removeSelectedSkillGrants() {
+  if (selectedSkillGrants.value.length === 0) return
+  skillGrants.value = removeSkillGrants(skillGrants.value, selectedSkillGrants.value)
+  clearSkillSelection()
+  markSkillsDirty()
+}
+
+async function loadSkillGrants(roleId: number) {
+  const seq = ++skillLoadSeq
+  loadingSkills.value = true
+  try {
+    const { data } = await api.get(`/roles/${roleId}/skills`)
+    if (seq !== skillLoadSeq || currentRole.value?.id !== roleId || dirtySkills.value) return
+    skillGrants.value = (Array.isArray(data) ? data : []).map((row: SkillGrant) => ({
+      skillName: row.skillName,
+      agentId: Number(row.agentId) || 0,
+    }))
+    skillGrantsRoleId.value = roleId
+    skillGrantsReady.value = true
+    dirtySkills.value = false
+    clearSkillSelection()
+  } catch {
+    if (seq === skillLoadSeq && currentRole.value?.id === roleId) {
+      skillGrantsReady.value = false
+      skillGrantsRoleId.value = null
+    }
+  } finally {
+    if (seq === skillLoadSeq) loadingSkills.value = false
+  }
+}
+
+const filteredSkillOptions = computed(() => {
+  const query = skillFilterQuery.value.trim().toLowerCase()
+  if (!query) return skillOptions.value
+  return skillOptions.value.filter((skill) => skill.name.toLowerCase().includes(query))
+})
+
+function onSkillFilter(query: string) {
+  skillFilterQuery.value = query
+}
+
+/** 下拉打开时重拉目录。搜索词挂在本地，新技能回来后不用关掉下拉就能匹配到。 */
+function onSkillSelectVisible(visible: boolean) {
+  if (!visible) {
+    skillFilterQuery.value = ''
+    return
+  }
+  void loadSkillEditorOptions()
+}
+
+function onAgentSelectVisible(visible: boolean) {
+  if (visible) void loadSkillEditorOptions()
+}
+
+function refreshSkillCatalogIfEditing() {
+  if (rightTab.value === 'skills') void loadSkillEditorOptions()
+}
+
+async function loadSkillEditorOptions() {
+  const seq = ++skillOptionsSeq
+  try {
+    const [skills, agents] = await Promise.all([
+      api.get('/skill-docs'),
+      api.get('/agents', { params: { includeDisabled: true } }),
+    ])
+    if (seq !== skillOptionsSeq) return
+    skillOptions.value = (Array.isArray(skills.data) ? skills.data : [])
+      .filter((row: { name?: string }) => typeof row?.name === 'string' && row.name !== '')
+      .map((row: { name: string }) => ({ name: row.name }))
+    agentOptions.value = (Array.isArray(agents.data) ? agents.data : [])
+      .map((row: Record<string, unknown>) => ({
+        id: Number(row.id),
+        name: typeof row.name === 'string' ? row.name : '',
+        enabled: row.enabled !== false,
+      }))
+      .filter((agent) => Number.isInteger(agent.id) && agent.id > 0 && agent.name !== '')
+  } catch {
+    // 刷新失败保留上一次的选项。清空会让正在搜索的下拉变成「无匹配数据」。
+  }
+}
+
+async function saveSkills() {
+  const roleId = currentRole.value?.id
+  if (roleId == null || savingSkills.value || !canSaveSkills.value) return
+  savingSkills.value = true
+  try {
+    await api.put(`/roles/${roleId}/skills`, {
+      grants: skillGrants.value.map((grant) => ({ skillName: grant.skillName, agentId: grant.agentId })),
+    })
+    if (currentRole.value?.id !== roleId) return
+    ElMessage.success('技能授权已保存')
+    dirtySkills.value = false
+    skillGrantsRoleId.value = roleId
+    skillGrantsReady.value = true
+  } catch { /* 拦截器已提示失败 */ } finally {
+    savingSkills.value = false
+  }
 }
 
 /** 勾选变化置脏；row-click 切换角色时如有未保存修改先确认 */
@@ -320,12 +605,20 @@ function onPermissionChange(next: number[]) {
   dirtyPermissions.value = true
 }
 
-async function confirmDiscardUnsaved(): Promise<boolean> {
-  if (!dirtyPermissions.value) return true
+function unsavedParts(): string[] {
+  const parts: string[] = []
+  if (dirtyPermissions.value) parts.push('权限')
+  if (dirtySkills.value) parts.push('技能')
+  return parts
+}
+
+async function confirmDiscard(action: '切换' | '离开'): Promise<boolean> {
+  const parts = unsavedParts()
+  if (parts.length === 0) return true
   try {
-    await ElMessageBox.confirm('当前角色的权限修改尚未保存，切换后将丢失，确认切换吗？', '未保存的修改', {
-      confirmButtonText: '放弃修改并切换',
-      cancelButtonText: '留在当前角色',
+    await ElMessageBox.confirm(`当前角色的${parts.join('和')}修改尚未保存，${action}后将丢失，确认${action}吗？`, '未保存的修改', {
+      confirmButtonText: action === '切换' ? '放弃修改并切换' : '放弃修改并离开',
+      cancelButtonText: action === '切换' ? '留在当前角色' : '留在当前页',
       type: 'warning'
     })
     return true
@@ -334,10 +627,15 @@ async function confirmDiscardUnsaved(): Promise<boolean> {
   }
 }
 
+async function beforeRightTabLeave(): Promise<boolean> {
+  if (savingPermissions.value || savingSkills.value) return false
+  return confirmDiscard('切换')
+}
+
 async function handleRoleRowClick(role: Role) {
-  if (savingPermissions.value) return
+  if (savingPermissions.value || savingSkills.value) return
   if (role.id === currentRole.value?.id) return
-  if (!(await confirmDiscardUnsaved())) return
+  if (!(await confirmDiscard('切换'))) return
   selectRole(role)
 }
 
@@ -363,17 +661,22 @@ function handleViewMembers(role: Role) {
   memberDialogVisible.value = true
 }
 
+/**
+ * 重拉角色列表后按当前选中角色找回最新对象。
+ * 权限或技能有未保存修改时只替换标题对象，不清对应草稿状态。
+ */
+async function refreshRoles() {
+  await fetchAll()
+  const id = currentRole.value?.id
+  if (id == null) return
+  const updated = roles.value.find((r) => r.id === id)
+  if (!updated) return
+  selectRole(updated, { permissions: !dirtyPermissions.value, skills: !dirtySkills.value })
+}
+
 /** 弹窗内增删成员后：刷新角色列表的用户数，并同步弹窗拿到的角色对象。 */
 async function handleMembersChanged() {
-  const id = currentRole.value?.id
-  await fetchAll()
-  if (id != null) {
-    const updated = roles.value.find((r) => r.id === id)
-    if (updated) {
-      if (dirtyPermissions.value) currentRole.value = updated
-      else selectRole(updated)
-    }
-  }
+  await refreshRoles()
   if (memberRole.value) {
     const updated = roles.value.find((r) => r.id === memberRole.value!.id)
     if (updated) memberRole.value = updated
@@ -435,15 +738,13 @@ async function saveRole() {
       ElMessage.success('角色已更新')
     }
     const editedId = dialogMode.value === 'edit' ? roleForm.id : null
-    const preserveDirty = editedId != null && dirtyPermissions.value && currentRole.value?.id === editedId
     dialogVisible.value = false
     await fetchAll()
     if (editedId != null && currentRole.value?.id === editedId) {
       const updated = roles.value.find((role) => role.id === editedId)
       if (updated) {
-        // 权限勾选未保存时只刷新标题，避免 selectRole 清掉 dirty 状态
-        if (preserveDirty) currentRole.value = updated
-        else selectRole(updated)
+        // 权限 / 技能草稿未保存时只刷新标题，避免 selectRole 清掉 dirty 状态
+        selectRole(updated, { permissions: !dirtyPermissions.value, skills: !dirtySkills.value })
       }
     }
   } catch { /* 拦截器已提示失败，吞掉避免误报页面异常 */ } finally {
@@ -464,7 +765,7 @@ async function savePermissions() {
     const id = currentRole.value.id
     await fetchAll()
     const updated = roles.value.find(r => r.id === id)
-    if (updated) selectRole(updated)
+    if (updated) selectRole(updated, { permissions: true, skills: !dirtySkills.value })
   } catch { /* 拦截器已提示失败，吞掉避免误报页面异常 */ } finally {
     savingPermissions.value = false
   }
@@ -485,32 +786,22 @@ onActivated(async () => {
     const updated = roles.value.find((r) => r.id === id)
     if (updated) selectRole(updated)
   }
+  refreshSkillCatalogIfEditing()
 })
 
 onUnmounted(() => {
+  skillOptionsSeq++
   window.removeEventListener('beforeunload', handleBeforeUnload)
 })
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
-  if (!dirtyPermissions.value) return
+  if (unsavedParts().length === 0) return
   event.preventDefault()
   // Chrome 需要 returnValue 才会弹出确认
   event.returnValue = ''
 }
 
-onBeforeRouteLeave(async (_to, _from) => {
-  if (!dirtyPermissions.value) return true
-  try {
-    await ElMessageBox.confirm('当前角色的权限修改尚未保存，离开后将丢失，确认离开吗？', '未保存的修改', {
-      confirmButtonText: '放弃修改并离开',
-      cancelButtonText: '留在当前页',
-      type: 'warning'
-    })
-    return true
-  } catch {
-    return false
-  }
-})
+onBeforeRouteLeave(async () => confirmDiscard('离开'))
 
 </script>
 
@@ -518,6 +809,27 @@ onBeforeRouteLeave(async (_to, _from) => {
 .card-header {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+}
+
+.skill-hint {
+  margin: 0 0 12px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.skill-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  min-height: 24px;
+}
+
+.skill-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
   align-items: center;
 }
 

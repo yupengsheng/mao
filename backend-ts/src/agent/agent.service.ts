@@ -25,6 +25,8 @@ export class AgentService {
     private readonly modelLookup?: AgentModelLookup,
     /** 团队共享目录条目级联删除（Agent 逻辑删除时同步清条目；表无外键，服务层级联）。 */
     private readonly sharedEntryCleanup?: { deleteByAgentId(agentId: number): Promise<void> },
+    /** 删除 Agent 时摘掉限定到该 Agent 的角色技能授权。agent_id = 0 的行不删。 */
+    private readonly skillGrantCleaner?: { deleteByAgentId(agentId: number): Promise<void> },
   ) {}
 
   listAgents(
@@ -259,6 +261,7 @@ export class AgentService {
     await this.experienceService.deleteByAgentId(id);
     await this.suggestedQuestionService.deleteByAgentId(id);
     await this.sharedEntryCleanup?.deleteByAgentId(id);
+    await this.skillGrantCleaner?.deleteByAgentId(id);
     await this.agentRepo.deleteById(id);
   }
 

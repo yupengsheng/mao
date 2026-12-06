@@ -29,6 +29,11 @@ export interface EditorTagPanelsOptions {
   onEnter?: () => boolean | void
   onEscape?: () => void
   anchorEl?: () => HTMLElement | null
+  /**
+   * 这个输入框所属的 Agent。有值时斜杠菜单只列该 Agent 的系统技能；
+   * 空值不传 agentId，后端列出全部系统技能。Agent 变化后下次打开面板会重拉。
+   */
+  getAgentId?: () => string | number | null | undefined
 }
 
 export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
@@ -89,16 +94,58 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     }
   }
 
-  async function ensureCommandsLoaded() {
-    try {
-      const { data } = await api.get('/quick-commands')
-      quickCommands.value = data || { skills: [], commands: [] }
-    } catch {
-      // 请求失败由面板的空态承接，且必须记为已加载，避免每次输入重复请求。
-    } finally {
-      commandsLoaded.value = true
+  let loadedCommandAgentKey: string | null = null
+  let inflightCommandAgentKey: string | null = null
+  let inflightCommandLoad: Promise<boolean> | null = null
+  let commandLoadFailedKey: string | null = null
+  let commandLoadSeq = 0
+
+  function commandAgentKey(): string {
+    const raw = opts.getAgentId?.()
+    if (raw == null || String(raw).trim() === '') return ''
+    return String(raw)
+  }
+
+  function commandsStale(): boolean {
+    return loadedCommandAgentKey !== commandAgentKey()
+  }
+
+  function ensureCommandsLoaded(): Promise<boolean> {
+    const key = commandAgentKey()
+    if (loadedCommandAgentKey === key) return Promise.resolve(true)
+    if (inflightCommandLoad && inflightCommandAgentKey === key) return inflightCommandLoad
+    if (loadedCommandAgentKey != null) {
+      quickCommands.value = { skills: [], commands: [] }
+      loadedCommandAgentKey = null
+      commandsLoaded.value = false
     }
-    await ensureLocalSkillsLoaded()
+    const seq = ++commandLoadSeq
+    inflightCommandAgentKey = key
+    inflightCommandLoad = (async () => {
+      let ok = false
+      try {
+        const { data } = key
+          ? await api.get('/quick-commands', { params: { agentId: key } })
+          : await api.get('/quick-commands')
+        if (seq !== commandLoadSeq) return false
+        quickCommands.value = data || { skills: [], commands: [] }
+        loadedCommandAgentKey = key
+        commandLoadFailedKey = null
+        commandsLoaded.value = true
+        ok = true
+      } catch {
+        // 失败不把新 Agent 标成已加载，下次打开面板再试；旧名单已在请求前丢掉
+        if (seq === commandLoadSeq) commandLoadFailedKey = key
+      } finally {
+        if (seq === commandLoadSeq) {
+          inflightCommandLoad = null
+          inflightCommandAgentKey = null
+        }
+      }
+      if (ok) await ensureLocalSkillsLoaded()
+      return ok
+    })()
+    return inflightCommandLoad
   }
 
   function closePanel() {
@@ -106,6 +153,7 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     commandPanelFilter.value = ''
     slashRange.value = null
     panelAutoOpened.value = false
+    if (commandLoadFailedKey === commandAgentKey()) commandLoadFailedKey = null
   }
 
   function closeFilePanel() {
@@ -208,6 +256,8 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     }
     slashRange.value = { from: from - (before.length - trigger), to: from }
     commandPanelFilter.value = filter
+    const failedThisAgent = commandPanelVisible.value && commandLoadFailedKey === commandAgentKey()
+    if (commandsStale() && !failedThisAgent) ensureCommandsLoaded()
     if (!commandPanelVisible.value) {
       void ensureCommandsLoaded()
       commandPanelVisible.value = true
@@ -247,8 +297,10 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
   function detectAutoComplete() {
     const ed = opts.editorRef.value
     if (!ed || !autoComplete || (commandPanelVisible.value && !panelAutoOpened.value) || filePanelVisible.value) return
-    if (!commandsLoaded.value) {
-      void ensureCommandsLoaded().then(() => detectAutoComplete())
+    if ((!commandsLoaded.value || commandsStale()) && commandLoadFailedKey !== commandAgentKey()) {
+      void ensureCommandsLoaded().then((ok) => {
+        if (ok) detectAutoComplete()
+      })
       return
     }
     const { state } = ed.view
@@ -278,6 +330,7 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     slashRange.value = { from: from - word.length, to: from }
     commandPanelFilter.value = word
     panelAutoOpened.value = true
+    if (commandsStale()) ensureCommandsLoaded()
     if (!commandPanelVisible.value) {
       void ensureCommandsLoaded()
       commandPanelVisible.value = true

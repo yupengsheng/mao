@@ -226,6 +226,8 @@ const props = withDefaults(defineProps<{
   waitingForSave?: boolean
   /** 注册到「添加到聊天」的输入框 key：主会话默认 'chat'，边路任务传 tabId（如 'side:123'） */
   registerKey?: string
+  /** 斜杠菜单按这个 Agent 过滤系统技能。空则列出全部。 */
+  quickCommandAgentId?: string | number | null
   /** 草稿绑定键：主会话 's:{id}' / 新建任务 'new' / 边路任务 tabId；null 表示暂不绑定（加载过渡期） */
   draftKey?: string | null
   /** 会话处于 CANCELLED 终态时，输入框为空则显示绿色「继续」按钮（续跑语义同重试） */
@@ -256,6 +258,7 @@ const props = withDefaults(defineProps<{
   draftKey: null,
   canContinue: false,
   layout: 'docked',
+  quickCommandAgentId: null,
   // 视觉能力 tri-state：true=支持 / false=不支持 / undefined=未知（不拦截，交给后端校验）。
   // 必须显式声明，否则 Boolean 类型 props 未传时会被 Vue 强制为 false，导致发送被误拦截。
   modelSupportsVision: undefined,
@@ -584,6 +587,7 @@ const panels = useEditorTagPanels({
     sessionId: sessionStore.activeSessionId,
     cloudProjectKey: props.workspaceMode === 'existing' ? (props.cloudProjectKey ?? null) : null,
   }),
+  getAgentId: () => props.quickCommandAgentId,
   autoComplete: true,
   // 自动补全面板未浏览时 Enter 的行为保留主输入框原语义：触屏换行，桌面发送。
   onEnter: () => {
