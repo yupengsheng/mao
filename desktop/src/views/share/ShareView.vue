@@ -39,9 +39,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, provide, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import ChatRoundList from '../../components/chat/ChatRoundList.vue'
+import { READONLY_CHAT_LINKS_KEY } from '../../utils/chat-links'
 import { mapMessagesWithFileChanges } from '../../utils/chatMessage'
 import { mergeFileChangesByPath } from '../../utils/mergeFileChanges'
 import { apiBaseUrl } from '../../utils/sessionShare'
@@ -66,6 +67,14 @@ interface SharePayload {
 const SHARE_NOT_FOUND = 3041
 
 const route = useRoute()
+
+/**
+ * 分享页只读：消息里的站内链接不能写读者自己的中心区页签，也不能按读者会话工作区解析
+ * 他人内容；外链与页内锚点照常。分享页与 MessageBubble 之间隔着 ChatRoundList，
+ * 用注入传递，避免为只读语义逐层加 prop。
+ */
+provide(READONLY_CHAT_LINKS_KEY, true)
+
 const missing = ref(false)
 const payload = ref<SharePayload | null>(null)
 const messages = ref<ChatMessage[]>([])

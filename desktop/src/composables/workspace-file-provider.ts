@@ -1,6 +1,7 @@
 import { computed, type Ref } from 'vue'
 import { api } from '../api'
 import { getToken } from '../utils/auth-storage'
+import { authFetch } from '../utils/auth-fetch'
 import { resolveWorkspaceFilePath } from '../utils/workspace-path'
 
 export interface DirectoryEntry {
@@ -325,11 +326,8 @@ export function createCloudProvider(sessionId: string): WorkspaceFileProvider {
     },
     async previewFile(relativePath: string) {
       try {
-        const token = getToken()
         const url = `${API_BASE}/files/workspace-preview?sessionId=${numericSessionId}&path=${encodeURIComponent(relativePath)}`
-        const resp = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
+        const resp = await authFetch(url)
         if (!resp.ok) {
           return { error: await extractDownloadError(resp) }
         }
@@ -344,11 +342,8 @@ export function createCloudProvider(sessionId: string): WorkspaceFileProvider {
     },
     async readFileBytes(relativePath: string): Promise<ReadFileBytesResult> {
       try {
-        const token = getToken()
         const url = `${API_BASE}/files/workspace-download?sessionId=${numericSessionId}&path=${encodeURIComponent(relativePath)}`
-        const resp = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
+        const resp = await authFetch(url)
         if (!resp.ok) {
           return { error: await extractDownloadError(resp) }
         }
@@ -431,11 +426,8 @@ export function createProjectProvider(projectKey: string): WorkspaceFileProvider
     },
     async previewFile(relativePath: string) {
       try {
-        const token = getToken()
         const url = `${API_BASE}/files/project-preview?projectKey=${encodeURIComponent(projectKey)}&path=${encodeURIComponent(relativePath)}`
-        const resp = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
+        const resp = await authFetch(url)
         if (!resp.ok) {
           return { error: await extractDownloadError(resp) }
         }
@@ -541,11 +533,8 @@ export function createOwnedWorkspaceProvider(root: string): WorkspaceFileProvide
     },
     async previewFile(relativePath: string) {
       try {
-        const token = getToken()
         const url = `${API_BASE}/files/owned-preview?${identity}&path=${encodeURIComponent(relativePath)}`
-        const resp = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
+        const resp = await authFetch(url)
         if (!resp.ok) return { error: await extractDownloadError(resp) }
         const blob = await resp.blob()
         if (!blob || blob.size === 0) return { error: 'PDF 内容为空' }
@@ -556,11 +545,8 @@ export function createOwnedWorkspaceProvider(root: string): WorkspaceFileProvide
     },
     async readFileBytes(relativePath: string): Promise<ReadFileBytesResult> {
       try {
-        const token = getToken()
         const url = `${API_BASE}/files/owned-download?${identity}&path=${encodeURIComponent(relativePath)}`
-        const resp = await fetch(url, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-        })
+        const resp = await authFetch(url)
         if (!resp.ok) return { error: await extractDownloadError(resp) }
         const buffer = await resp.arrayBuffer()
         if (!buffer || buffer.byteLength === 0) return { error: '文件内容为空' }
@@ -587,9 +573,7 @@ async function downloadWorkspaceResource(
   const identity = identityQuery ?? `sessionId=${sessionId}`
   const url = `${API_BASE}${endpoint}?${identity}&path=${encodeURIComponent(relativePath)}${authQuery}`
   try {
-    const resp = await fetch(url, {
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    })
+    const resp = await authFetch(url)
     if (!resp.ok) {
       return { ok: false, error: await extractDownloadError(resp), url }
     }
@@ -616,12 +600,10 @@ async function downloadWorkspaceZip(
   body: Record<string, unknown>,
   suggestedName: string,
 ): Promise<DownloadResult> {
-  const token = getToken()
   try {
-    const resp = await fetch(`${API_BASE}${endpoint}`, {
+    const resp = await authFetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
       headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),

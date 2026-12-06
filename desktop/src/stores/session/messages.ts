@@ -61,6 +61,51 @@ function echoesPersistedReply(local: ChatMessage[], index: number, fetched: Chat
 }
 
 /**
+ * 本轮已落库的工具轮是流式气泡的前缀快照。
+ * 流式气泡按整次执行累积正文和工具；每个工具轮另落一条 ASSISTANT，正文只是该轮片段。
+ * 执行中重拉历史（preserve）会把这些快照和气泡接在同一轮里，同一段话和同一批工具各画一遍。
+ * 快照正文被气泡包含、工具 id 也全在气泡上，才算这份快照，可以拿掉。
+ * 工具有缺、正文对不上、或是后台子代理完成通知，都留着。
+ */
+function snapshotCoveredByLiveBubble(snapshot: ChatMessage, live: ChatMessage): boolean {
+  if (snapshot.role !== 'assistant' || getBackgroundCompletion(snapshot)) return false
+  const tools = snapshot.toolCalls ?? []
+  const liveIds = new Set((live.toolCalls ?? []).map(tool => tool.id).filter(id => id !== ''))
+  if (tools.some(tool => tool.id === '' || !liveIds.has(tool.id))) return false
+  const text = (snapshot.content ?? '').trim()
+  if (!text) return tools.length > 0
+  if (!(live.content ?? '').includes(text)) return false
+  const images = snapshot.images ?? []
+  if (images.length === 0) return true
+  const liveImages = new Set(live.images ?? [])
+  return images.every(image => liveImages.has(image))
+}
+
+/**
+ * 去掉本轮提问和流式气泡之间、已被气泡覆盖的落库快照。
+ * 没有本轮用户消息时不动：分不清上一轮，避免把更早的回复删掉。
+ * 返回原数组表示没有变化。
+ */
+function withoutCoveredLiveSnapshots(list: ChatMessage[], liveId: string): { messages: ChatMessage[]; droppedIds: string[] } {
+  const liveIndex = list.findIndex(message => String(message.id) === liveId)
+  if (liveIndex < 0) return { messages: list, droppedIds: [] }
+  let userBefore = -1
+  for (let i = liveIndex - 1; i >= 0; i--) {
+    if (list[i]!.role === 'user') { userBefore = i; break }
+  }
+  if (userBefore < 0) return { messages: list, droppedIds: [] }
+  const live = list[liveIndex]!
+  const droppedIds: string[] = []
+  const messages = list.filter((message, index) => {
+    if (index <= userBefore || index >= liveIndex) return true
+    if (!snapshotCoveredByLiveBubble(message, live)) return true
+    droppedIds.push(String(message.id))
+    return false
+  })
+  return droppedIds.length > 0 ? { messages, droppedIds } : { messages: list, droppedIds: [] }
+}
+
+/**
  * 派发该后台子代理的工具调用所在消息的下标（找不到返回 -1）。
  *
  * `spawn_subagent` / `subagent_followup` 的 result JSON 带 `child_session_id`，与完成通知
@@ -222,6 +267,47 @@ export function createMessageRuntimeModule(ctx: {
       if (nextHosts.size === 0) sessionProgressNoteHostIds.value.delete(sid)
       else sessionProgressNoteHostIds.value.set(sid, nextHosts)
     }
+  }
+
+  /**
+   * 拿掉本轮里已被流式气泡覆盖的落库快照。
+   * 这些快照若是播报锚点，历史通道会把实时播报收回；快照一旦删除，锚点不在列表里，
+   * 要把仍由本端收到的播报放回实时气泡，否则这段说明会跟着快照一起消失。
+   */
+  function omitCoveredLiveSnapshots(sessionId: string, liveId: string) {
+    const sid = String(sessionId)
+    const list = sessionMessages.value.get(sid) ?? []
+    const { messages, droppedIds } = withoutCoveredLiveSnapshots(list, liveId)
+    if (droppedIds.length === 0) return
+    sessionMessages.value.set(sid, messages)
+    restoreLiveNotesForDroppedAnchors(sid, droppedIds, liveId)
+  }
+
+  function restoreLiveNotesForDroppedAnchors(sessionId: string, droppedIds: string[], hostFallback?: string) {
+    if (droppedIds.length === 0) return
+    const sid = String(sessionId)
+    const notes = sessionProgressNotes.value.get(sid)
+    if (notes == null || notes.size === 0) return
+    const dropped = new Set(droppedIds)
+    const liveKeys = new Set(sessionLiveProgressNoteKeys.value.get(sid) ?? [])
+    const hosts = new Map(sessionProgressNoteHostIds.value.get(sid) ?? [])
+    const fallback = hostFallback ?? sessionExecutionHostId.get(sid)
+    let changed = false
+    for (const [key, note] of notes) {
+      if (note.anchorMsgId == null || !dropped.has(String(note.anchorMsgId))) continue
+      if (liveKeys.has(key)) continue
+      // 快照刚被删掉，锚点不可能再被历史接管；不管这条播报来自 WS 还是 REST 快照，
+      // 都要由当前流式气泡接管，否则它会跟着锚点一起从界面上消失。
+      const hostId = hosts.get(key) ?? fallback
+      if (hostId == null) continue
+      liveKeys.add(key)
+      hosts.set(key, hostId)
+      changed = true
+    }
+    if (!changed) return
+    sessionLiveProgressNoteKeys.value.set(sid, liveKeys)
+    sessionProgressNoteHostIds.value.set(sid, hosts)
+    sessionProgressNoteLive.value.set(sid, true)
   }
 
   /**
@@ -406,7 +492,13 @@ export function createMessageRuntimeModule(ctx: {
     }
     const prevStreamingId = streamingAssistantMessageIds.get(sid)
     const merged = [...earlier, ...fetched, ...tail]
-    sessionMessages.value.set(sid, merged.length > 0 ? merged : messages)
+    // 先拿掉本轮快照再认领播报：锚点消息若留在列表里，实时播报会让位给一条即将被去掉的快照。
+    const reconciled = prevStreamingId && tail.some(m => String(m.id) === prevStreamingId)
+      ? withoutCoveredLiveSnapshots(merged, prevStreamingId)
+      : { messages: merged, droppedIds: [] as string[] }
+    const nextMessages = reconciled.messages
+    sessionMessages.value.set(sid, nextMessages.length > 0 ? nextMessages : messages)
+    restoreLiveNotesForDroppedAnchors(sid, reconciled.droppedIds, prevStreamingId ?? undefined)
     pruneClaimedLiveProgressNotes(sid)
     if (prevStreamingId && tail.some(m => String(m.id) === prevStreamingId)) {
       streamingAssistantMessageIds.set(sid, prevStreamingId)
@@ -523,10 +615,9 @@ export function createMessageRuntimeModule(ctx: {
   /**
    * 插入非流式的助手消息（后台子代理完成通知等由服务端直接落库的消息）。
    *
-   * 与 addAssistantMessage 的区别：若尾部正是本轮正在流式输出的 tracked 气泡，
-   * 新消息必须插到它【之前】。否则 append 到尾部后，下一个 content_delta 会让
-   * ensureStreamingAssistantMessage 认不出尾部是自己的气泡而新建一个空占位，
-   * 把同一轮回复劈成「历史一段 + 新起一段」，时间线与回合分组都会错乱。
+   * 没有派发锚点时插在本轮流式气泡之前：通知不属于这一轮正在写的正文，不该沉到输出下面。
+   * 派发锚点落在流式气泡自身上时，通知会排到该气泡之后；ensureStreamingAssistantMessage
+   * 仍复用这条已登记的气泡，不会因此再新建一条，把同一次工具调用画两遍。
    *
    * 这正是后台子代理在主会话执行中完成时的真实时序：通知插入时主线还在流式输出。
    *
@@ -638,12 +729,22 @@ export function createMessageRuntimeModule(ctx: {
       }
     }
     const list = sessionMessages.value.get(sid) ?? []
-    const lastMsg = list[list.length - 1]
-    if (lastMsg?.role === 'assistant' && streamingAssistantMessageIds.get(sid) === String(lastMsg.id)) {
-      if (!lastMsg.toolCalls) lastMsg.toolCalls = []
-      if (!lastMsg.segments) lastMsg.segments = []
-      sessionExecutionHostId.set(sid, String(lastMsg.id))
-      return lastMsg
+    // 登记的气泡不一定还在最后一条。派发和等待在同一条气泡里时，完成通知按派发位置
+    // 插到它后面。只认尾部会新建一条空气泡，切回会话时订阅重放的 tool_call_start
+    // 落到新气泡上，同一次调用出现两份，直到刷新。后面有新的用户消息才是新一轮。
+    const liveId = streamingAssistantMessageIds.get(sid)
+    if (liveId) {
+      const liveIndex = list.findIndex(m => String(m.id) === liveId)
+      const existing = liveIndex >= 0 ? list[liveIndex] : undefined
+      const hasUserAfter = liveIndex >= 0 && list.slice(liveIndex + 1).some(m => m.role === 'user')
+      if (existing?.role === 'assistant' && !existing.interrupted && !hasUserAfter) {
+        if (!existing.toolCalls) existing.toolCalls = []
+        if (!existing.segments) existing.segments = []
+        sessionExecutionHostId.set(sid, String(existing.id))
+        // 设置页往返会重拉历史并把工具轮快照接回这条气泡前面。正文已经在气泡里，快照再画一遍。
+        omitCoveredLiveSnapshots(sid, String(existing.id))
+        return existing
+      }
     }
 
     const msg: ChatMessage = {

@@ -132,6 +132,8 @@
         </el-radio-group>
       </div>
 
+      <!-- composer-dock 只作定位锚：SessionIdCaption 用它 + :has() 吃掉卡片自带下边距 -->
+      <div class="composer-dock">
       <ChatInput
         ref="chatInputRef"
         :register-key="tabId"
@@ -155,6 +157,8 @@
         @update:model-id="handleModelSwitch"
         @update:permission-level="handleSidePermissionChange"
       />
+      <SessionIdCaption v-if="hasRealSession" :session-id="String(realSessionId)" />
+      </div>
     </div>
 
     <CommandEditDialog ref="commandEditDialogRef" />
@@ -177,6 +181,7 @@ import { collectLocalUnsyncedSkills } from '../../utils/localSkills'
 import { collectAgentsMdContent } from '../../utils/agentsMd'
 import { nowDateTime } from '../../utils/datetime'
 import { normalizeMessageRole } from '../../types/chat'
+import { shouldShowRunIndicator } from './runIndicator'
 import type { QuestionAnswer } from '../../types/chat'
 import { useToolApprovals } from '../../composables/useChat'
 import { loadDislikedIds } from '../../composables/useMessageFeedback'
@@ -193,6 +198,7 @@ import type { PendingUploadFile } from '../../composables/useChat'
 import type { SideTaskContextMode } from '../../types/file-browser'
 import ChatRoundList from './ChatRoundList.vue'
 import ChatInput from './ChatInput.vue'
+import SessionIdCaption from './SessionIdCaption.vue'
 import LocalTargetBanner from './LocalTargetBanner.vue'
 import QuestionPanel from './QuestionPanel.vue'
 import QueuePanel from './QueuePanel.vue'
@@ -577,20 +583,14 @@ const sideCompacting = computed(() => {
   return sessionStore.isSessionCompacting(String(realSessionId.value))
 })
 
+/** 执行中的唯一点：流式输出和工具间隙都画在列表底部。 */
 const showTypingIndicator = computed(() => {
-  if (!sending.value) return false
   const sid = hasRealSession.value ? String(realSessionId.value) : placeholderCacheKey.value
-  if (sessionStore.isSessionStreaming(sid)) return false
-  const msgs = displayMessages.value
-  const lastMsg = msgs[msgs.length - 1]
-  if (!lastMsg) return true
-  if (normalizeMessageRole(lastMsg.role ?? '') !== 'assistant') return true
-  const hasRunningTool = lastMsg.toolCalls?.some(
-    tc => tc.status === 'pending' || tc.status === 'running'
-  ) ?? false
-  if (hasRunningTool) return false
-  // 执行中但暂无流式输出/工具进行中 → 底部三点
-  return true
+  return shouldShowRunIndicator({
+    running: sending.value,
+    streaming: sessionStore.isSessionStreaming(sid),
+    messages: displayMessages.value,
+  })
 })
 
 /** 底部重试提示：仅当消息区无 assistant 消息承载重试条时显示（如边路首轮重试） */
@@ -1242,6 +1242,8 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
   padding-top: 16px;
   margin-bottom: 10px;
   scrollbar-width: none;
+  /* 往下补历史时不要把视口粘在新内容底部 */
+  overflow-anchor: none;
 }
 
 .messages::-webkit-scrollbar {
@@ -1250,7 +1252,6 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
 
 .input-area {
   flex-shrink: 0;
-  margin-bottom: 10px;
 }
 
 /* 与主会话 ChatPanel 的边路任务入口同款（窗口右下角） */

@@ -13,7 +13,10 @@
       <div
         ref="listEl"
         class="todo-list"
-        :class="{ 'has-more-below': hasMoreBelow }"
+        :class="{
+          'has-more-above': hasMoreAbove,
+          'has-more-below': hasMoreBelow
+        }"
         @scroll.passive="updateOverflowHint"
       >
         <div
@@ -45,6 +48,7 @@ const props = defineProps<{
 }>()
 
 const listEl = ref<HTMLElement | null>(null)
+const hasMoreAbove = ref(false)
 const hasMoreBelow = ref(false)
 
 const completedCount = computed(() =>
@@ -95,12 +99,18 @@ function revealFocus() {
 }
 
 /**
- * 滚动条隐藏后不再占侧栏宽度，改用底部渐隐表达「下面还有」；
- * 滚到底或内容本身不溢出时去掉渐隐。
+ * 滚动条隐藏后不再占侧栏宽度，改用顶部/底部双向渐隐表达「上方/下方还有」；
+ * 滚到顶或滚到底时对应边缘的渐隐自动消失，避免顶部文字被生硬截断。
  */
 function updateOverflowHint() {
   const el = listEl.value
-  hasMoreBelow.value = !!el && el.scrollHeight - el.scrollTop - el.clientHeight > 2
+  if (!el) {
+    hasMoreAbove.value = false
+    hasMoreBelow.value = false
+    return
+  }
+  hasMoreAbove.value = el.scrollTop > 2
+  hasMoreBelow.value = el.scrollHeight - el.scrollTop - el.clientHeight > 2
 }
 
 watch(focusIndex, () => nextTick(revealFocus))
@@ -156,10 +166,10 @@ defineExpose({ revealFocus })
   flex-direction: column;
   gap: 6px;
   /* 最多约 5 项（14px 字号 × 1.47 行高 + 上下 4px 内边距）：超出后列表内部滚动，
-     避免任务多时把右栏整体顶长、把边路任务/子代理挤到屏幕外 */
-  max-height: 172px;
+     避免任务多时把右栏整体顶长、把边路任务/子代理挤到屏幕外；
+     到顶/到底后自然衔接父级侧栏滚动 */
+  max-height: 176px;
   overflow-y: auto;
-  overscroll-behavior: contain;
   /* 侧栏本来就窄，滚动条不再占位：自定义 ::-webkit-scrollbar 会把 Android 的
      overlay 滚动条变成常驻占位条，直接吃掉任务名的可用宽度 */
   scrollbar-width: none;
@@ -169,10 +179,20 @@ defineExpose({ revealFocus })
   display: none;
 }
 
-/* 还能往下滚时底部渐隐，替代滚动条提示下方还有内容；滚到底自动消失 */
+/* 双向渐隐遮罩：上方或下方仍有内容时柔和渐隐，滚到边缘自动消失 */
+.todo-list.has-more-above {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 18px);
+  mask-image: linear-gradient(to bottom, transparent, #000 18px);
+}
+
 .todo-list.has-more-below {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent);
+}
+
+.todo-list.has-more-above.has-more-below {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 18px, #000 calc(100% - 18px), transparent);
 }
 
 .todo-item {

@@ -193,6 +193,8 @@
         @action="openBudgetDrawer"
       />
 
+      <!-- composer-dock 只作定位锚：SessionIdCaption 用它 + :has() 吃掉卡片自带下边距 -->
+      <div class="composer-dock">
       <ChatInput
         ref="chatInputRef"
         layout="docked"
@@ -232,6 +234,8 @@
         @update:git-clone-url="handleNewTaskGitCloneUrlChange"
         @update:git-branch="handleNewTaskGitBranchChange"
       />
+      <SessionIdCaption v-if="sessionId && !isNewTaskMode" :session-id="sessionId" />
+      </div>
     </template>
 
     <CommandEditDialog ref="commandEditDialogRef" />
@@ -244,6 +248,7 @@ import { ref, computed, inject, provide, watch, nextTick, onActivated, onDeactiv
 import { useRouter } from 'vue-router'
 import { ChatDotRound, Loading, WarningFilled } from '@element-plus/icons-vue'
 import { useChat, normalizeMessageRole, type ChatMessage, type PendingUploadFile } from '../../composables/useChat'
+import { shouldShowRunIndicator } from './runIndicator'
 import { useChatScroll } from '../../composables/useChatScroll'
 import { useChatQueue } from '../../composables/useChatQueue'
 import { useCurrentDevice } from '../../composables/useCurrentDevice'
@@ -257,6 +262,7 @@ import type { QuestionAnswer } from '../../types/chat'
 import type { SideTaskContextMode } from '../../types/file-browser'
 import ChatRoundList from './ChatRoundList.vue'
 import ChatInput from './ChatInput.vue'
+import SessionIdCaption from './SessionIdCaption.vue'
 import QueuePanel from './QueuePanel.vue'
 import ApprovalStack from './ApprovalStack.vue'
 import CommandEditDialog from '../command/CommandEditDialog.vue'
@@ -570,21 +576,13 @@ const canContinue = computed(() => {
   return sessionStore.getSessionPhase(sessionId.value) === 'CANCELLED'
 })
 
-const showTypingIndicator = computed(() => {
-  if (historyLoading.value) return false
-  if (initializingWorkspace.value) return false
-  if (!agentRunning.value) return false
-  if (sessionStore.activeStreaming) return false
-  const lastMsg = messages.value[messages.value.length - 1]
-  if (!lastMsg) return true
-  if (normalizeMessageRole(lastMsg.role ?? '') !== 'assistant') return true
-  const hasRunningTool = lastMsg.toolCalls?.some(
-    tc => tc.status === 'pending' || tc.status === 'running'
-  ) ?? false
-  if (hasRunningTool) return false
-  // 执行中但暂无流式输出/工具进行中（含恢复会话后等待下一事件、工具间隙）→ 底部三点
-  return true
-})
+/** 执行中的唯一点：流式输出和工具间隙都画在列表底部，不再在气泡里另画一套。 */
+const showTypingIndicator = computed(() => shouldShowRunIndicator({
+  running: agentRunning.value,
+  streaming: sessionStore.activeStreaming,
+  messages: messages.value,
+  blockIdleIndicator: historyLoading.value || initializingWorkspace.value,
+}))
 
 /**
  * 底部打字区的重试提示：仅当消息区没有合适的 MessageBubble 承载重试条时显示

@@ -657,6 +657,28 @@ describe('useStreamWS 崩溃恢复 executionId 重绑（恢复帧不得被 stale
 
     expect(store.getMessages('42').map((m) => String(m.content)).join('')).toContain('[恢复执行增量2]')
   })
+
+  it('COMPLETED 终态在 message_end 丢失时收回流式注册，新执行不得复用旧气泡', async () => {
+    const { connect } = useStreamWS()
+    const store = useSessionStore()
+    store.setMessages('42', [{
+      id: 'u1', role: 'user', content: '上一轮', createdAt: '2026-12-01 10:00:00',
+    }])
+    const previous = store.ensureStreamingAssistantMessage('42')
+    store.appendDelta('42', '上一轮内容')
+
+    const connecting = connect()
+    sockets[0].open()
+    await connecting
+    frame('session_status', { phase: 'RUNNING', executionId: 'exec-1' })
+    // 模拟 message_end 丢失，只收到终态相位。
+    frame('session_status', { phase: 'COMPLETED', executionId: 'exec-1' })
+
+    expect(store.streamingAssistantMessageIds.has('42')).toBe(false)
+    vi.advanceTimersByTime(2)
+    const next = store.ensureStreamingAssistantMessage('42')
+    expect(next.id).not.toBe(previous.id)
+  })
 })
 
 describe('useStreamWS 订阅快照终态结算', () => {

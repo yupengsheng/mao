@@ -200,11 +200,7 @@
         <span class="llm-retry-spinner"></span>
         <span class="llm-retry-text">上游响应异常{{ llmRetry.statusCode ? `（HTTP ${llmRetry.statusCode}）` : '' }}，正在第 {{ llmRetry.attempt }}/{{ llmRetry.maxRetries }} 次重试，{{ llmRetry.delaySeconds }} 秒后继续…</span>
       </div>
-      <div v-if="showStreamIndicator" class="stream-indicator">
-        <span class="stream-dot"></span>
-        <span class="stream-dot"></span>
-        <span class="stream-dot"></span>
-      </div>
+
       <div v-if="displayText && showCopy && !isAssistantRunning && !isEditing" class="message-footer">
         <button v-if="canEdit" class="edit-btn" @click="$emit('edit')" title="编辑消息">
           <el-icon :size="12"><Edit /></el-icon>
@@ -308,6 +304,7 @@ import {
 
 <script setup lang="ts">
 import { computed, ref, watch, nextTick, inject, onMounted, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Document, CopyDocument, Edit, Check, Close, Plus, Link } from '@element-plus/icons-vue'
 import MarkdownContent from '../common/MarkdownContent.vue'
@@ -331,6 +328,8 @@ import { formatDateTime } from '../../utils/datetime'
 import { copyText } from '../../utils/clipboard'
 import { isActiveSessionPhase } from '../../utils/sessionPhase'
 import { useSessionStore } from '../../stores/session'
+import { useCenterTabs } from '../../composables/useCenterTabs'
+import { READONLY_CHAT_LINKS_KEY, resolveChatLinkTarget } from '../../utils/chat-links'
 import { LOCATE_FLASH_KEY } from '../../composables/useMessageLocate'
 import { subscribeReplyQuoteSelection } from '../../composables/replyQuoteSelectionBus'
 import {
@@ -505,13 +504,7 @@ const isAssistantRunning = computed(() => {
     || isActiveSessionPhase(sessionStore.activeSession?.phase)
 })
 
-const showStreamIndicator = computed(() =>
-  role.value === 'assistant' &&
-  props.isLast &&
-  (props.sessionId
-    ? sessionStore.isSessionStreaming(props.sessionId)
-    : sessionStore.activeStreaming)
-)
+
 
 /** 当前会话是否处于思考阶段（thinking_start ~ thinking_end），用于区分“正在流式”与“已流完”的思考段 */
 const sessionThinkingActive = computed(() =>
@@ -594,9 +587,79 @@ function openCitation(c: Citation): void {
   void openExternalUrl(c.url)
 }
 
+/**
+ * 聊天正文站内链接（2026-12-01 白屏反馈）：
+ * - 外链由 utils/externalLink 的 document 捕获换取系统浏览器（这里只兜底极端时序）；
+ * - 相对/站内路径按消息所属会话的工作区解析，交给中心区文件预览；
+ * - 解析不到一律阻止整页导航，绝不让 WebView 落到不存在的 SPA 路由上。
+ */
+const router = useRouter()
+const { openFileTab } = useCenterTabs(computed(() => sessionStore.activeSessionId))
+/** 分享页注入 true：只读上下文里不写读者中心区页签、不做站内路由跳转 */
+const readonlyLinks = inject(READONLY_CHAT_LINKS_KEY, false)
+const messageWorkspace = computed(() =>
+  (props.sessionId ? sessionStore.getSessionEntity(props.sessionId)?.workspace : undefined)
+  || sessionStore.activeSession?.workspace
+  || '',
+)
+
+function isKnownAppRoute(path: string): boolean {
+  const resolved = router.resolve(path)
+  return resolved.matched.length > 0 && resolved.matched[0]?.name !== 'NotFound'
+}
+
+/**
+ * 外链兜底打开：只放行 http(s)/mailto，并吞掉打开失败。
+ * Electron 打包版是 file:// 源，相对 URL 会被解析成 file://；主进程 open-external
+ * 只接受 http(s)，直接调用会抛未处理拒绝（表现为点击无反应）。
+ */
+function openExternalHref(anchor: HTMLAnchorElement, href: string): void {
+  const abs = anchor.href || href
+  if (!/^(https?|mailto):/i.test(abs)) return
+  void openExternalUrl(abs).catch(() => undefined)
+}
+
+function handleContentLinkClick(event: MouseEvent): boolean {
+  const anchor = (event.target as HTMLElement | null)?.closest('a') as HTMLAnchorElement | null
+  if (!anchor) return false
+  const href = anchor.getAttribute('href')
+  if (href == null) return false
+
+  const target = resolveChatLinkTarget(href, messageWorkspace.value || undefined, isKnownAppRoute)
+  if (target.kind === 'anchor') return false
+  event.preventDefault()
+
+  // 只读分享页没有中心区页签，也不能用读者自己的会话工作区解析他人内容：
+  // 外链照常打开，站内路由/文件只阻止整页导航（与改动前的只读语义一致）
+  if (readonlyLinks) {
+    if (target.kind === 'external') openExternalHref(anchor, href)
+    return true
+  }
+
+  if (target.kind === 'external') {
+    openExternalHref(anchor, href)
+    return true
+  }
+  if (target.kind === 'route') {
+    void router.push(target.href)
+    return true
+  }
+  if (target.kind === 'file') {
+    if (!sessionStore.activeSessionId) {
+      ElMessage.warning('无法打开该链接：当前没有活动会话')
+      return true
+    }
+    const title = target.path.split(/[/\\]/).pop() || target.path
+    openFileTab(target.path, title, messageWorkspace.value || undefined)
+    return true
+  }
+  ElMessage.warning('无法打开该链接：文件不在当前会话工作区')
+  return true
+}
+
 /** 上标点击（事件委托）：滚动到本消息来源区对应条目并高亮，与消息定位闪烁同范式 */
 let citeFlashTimer: ReturnType<typeof setTimeout> | null = null
-function onCitationSupClick(event: MouseEvent): void {
+function handleCitationSupClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null
   const sup = target?.closest('.cite-ref') as HTMLElement | null
   if (sup == null) return
@@ -609,6 +672,16 @@ function onCitationSupClick(event: MouseEvent): void {
   item.classList.add('cite-item-flash')
   if (citeFlashTimer) clearTimeout(citeFlashTimer)
   citeFlashTimer = setTimeout(() => { item.classList.remove('cite-item-flash') }, 1600)
+}
+
+/**
+ * 消息根节点的唯一点击委托：正文链接优先（命中即已 preventDefault 并自行处理落点），
+ * 其余交给上标引用定位。根节点绑定沿用既有 `onCitationSupClick` 名称（模板结构测试
+ * 锁定了它），实际入口逻辑在这里分流。
+ */
+function onCitationSupClick(event: MouseEvent): void {
+  if (handleContentLinkClick(event)) return
+  handleCitationSupClick(event)
 }
 
 const timelineSegments = computed((): MessageSegment[] => {
@@ -1629,33 +1702,7 @@ async function copyMessage() {
   cursor: not-allowed;
 }
 
-.stream-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 0;
-}
 
-.stream-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--aw-ink-muted-48);
-  animation: stream-pulse 1.4s ease-in-out infinite;
-}
-
-.stream-dot:nth-child(2) {
-  animation-delay: 0.2s;
-}
-
-.stream-dot:nth-child(3) {
-  animation-delay: 0.4s;
-}
-
-@keyframes stream-pulse {
-  0%, 80%, 100% { opacity: 0.3; transform: scale(0.8); }
-  40% { opacity: 1; transform: scale(1); }
-}
 
 /* 执行进展播报实时节点（2026-11-30）：与 assistant 正文同款排版，不额外增加间距 */
 .progress-note-live {

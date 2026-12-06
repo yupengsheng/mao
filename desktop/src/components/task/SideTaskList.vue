@@ -1,5 +1,13 @@
 <template>
-  <div ref="listEl" class="side-task-list">
+  <div
+    ref="listEl"
+    class="side-task-list"
+    :class="{
+      'has-more-above': hasMoreAbove,
+      'has-more-below': hasMoreBelow
+    }"
+    @scroll.passive="updateOverflowHint"
+  >
     <div v-if="!tasks || tasks.length === 0" class="side-task-empty">
       暂无边路任务
     </div>
@@ -11,6 +19,7 @@
         editing: editingId === task.id,
         'confirming-delete': confirmingDeleteId === task.id
       }"
+      :title="taskTooltip(task)"
       @click="handleClick(task)"
       @contextmenu.prevent="openContextMenu($event, task)"
       @touchstart.passive="onTouchStart($event, task)"
@@ -77,7 +86,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, nextTick, computed, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, nextTick, computed, reactive, watch, onMounted, onUnmounted } from 'vue'
 import { Check, Close } from '@element-plus/icons-vue'
 import type { SideTaskItem, TaskPhase } from '../../stores/session'
 import { sideTaskToFocusCandidate, sortByFocusPriority } from '../../utils/focusSort'
@@ -94,6 +103,8 @@ const props = defineProps<{
 useRelativeTime()
 
 const listEl = ref<HTMLElement | null>(null)
+const hasMoreAbove = ref(false)
+const hasMoreBelow = ref(false)
 
 const emit = defineEmits<{
   'open-side-task': [payload: { sideSessionId: number; title: string }]
@@ -151,6 +162,28 @@ function taskStatusLabel(task: SideTaskItem) {
     case 'CANCELLED': return '已取消'
     default: return formatRelativeTime(task.createdAt)
   }
+}
+
+/** 行提示：标题 + 相位文案，避免侧栏截断后看不到完整标题与当前状态 */
+function taskTooltip(task: SideTaskItem) {
+  const title = task.title || '任务'
+  const status = taskStatusLabel(task)
+  return status ? `${title} · ${status}` : title
+}
+
+/**
+ * 滚动条隐藏后不再占侧栏宽度，改用顶部/底部双向渐隐表达「上方/下方还有」；
+ * 滚到顶或滚到底时对应边缘的渐隐自动消失。
+ */
+function updateOverflowHint() {
+  const el = listEl.value
+  if (!el) {
+    hasMoreAbove.value = false
+    hasMoreBelow.value = false
+    return
+  }
+  hasMoreAbove.value = el.scrollTop > 2
+  hasMoreBelow.value = el.scrollHeight - el.scrollTop - el.clientHeight > 2
 }
 
 function handleClick(task: SideTaskItem) {
@@ -325,10 +358,39 @@ function onViewportChange(e: Event) {
   closeContextMenu()
 }
 
+/**
+ * 前后边路任务集合有任一重叠 ID 视为同一主会话的增量更新（保留滚动位置）；
+ * 完全不相交（切主会话）才算换了一批，需要回到顶部。
+ */
+function isDifferentTaskDataset(prevIds: string[], nextIds: string[]) {
+  if (prevIds.length === 0) return false
+  if (nextIds.length === 0) return true
+  const prevSet = new Set(prevIds)
+  return !nextIds.some(id => prevSet.has(id))
+}
+
+watch(
+  () => (props.tasks ?? []).map(task => String(task.id)),
+  (nextIds, prevIds) => {
+    if (prevIds && listEl.value && isDifferentTaskDataset(prevIds, nextIds)) {
+      listEl.value.scrollTop = 0
+    }
+    void nextTick(updateOverflowHint)
+  },
+)
+
+let resizeObserver: ResizeObserver | null = null
+
 onMounted(() => {
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('scroll', onViewportChange, true)
+  void nextTick(updateOverflowHint)
+  // 页签用 v-show 隐藏时尺寸为 0，切回页签后靠尺寸变化重算渐隐
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => updateOverflowHint())
+    if (listEl.value) resizeObserver.observe(listEl.value)
+  }
 })
 
 onUnmounted(() => {
@@ -336,15 +398,46 @@ onUnmounted(() => {
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('scroll', onViewportChange, true)
   clearLongPress()
+  resizeObserver?.disconnect()
+  resizeObserver = null
 })
+
+defineExpose({ updateOverflowHint })
 </script>
 
 <style scoped>
 .side-task-list {
+  /* 超过约 7 项后内部限高滚动，避免边路任务把右栏整体顶长、把子代理挤到屏幕外；
+     到顶/到底后自然衔接父级侧栏滚动 */
+  max-height: 292px;
+  overflow-y: auto;
   padding: 8px 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* 侧栏本来就窄，滚动条不再占位：自定义 ::-webkit-scrollbar 会把 Android 的
+     overlay 滚动条变成常驻占位条，直接吃掉任务名的可用宽度 */
+  scrollbar-width: none;
+}
+
+.side-task-list::-webkit-scrollbar {
+  display: none;
+}
+
+/* 与 TodoChecklist / SubagentList 同口径：用上/下双向渐隐表达边缘仍有内容 */
+.side-task-list.has-more-above {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 16px);
+  mask-image: linear-gradient(to bottom, transparent, #000 16px);
+}
+
+.side-task-list.has-more-below {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+}
+
+.side-task-list.has-more-above.has-more-below {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 16px, #000 calc(100% - 16px), transparent);
 }
 
 .side-task-empty {

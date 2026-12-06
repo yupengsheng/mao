@@ -27,12 +27,19 @@ function endsWithToolSegment(message: ChatMessage): boolean {
   return message.segments[message.segments.length - 1].type === 'tool'
 }
 
-function mergeAdjacentToolMessages(messages: ChatMessage[]): ChatMessage[] {
+function mergeAdjacentToolMessages(
+  messages: ChatMessage[],
+  preserveMessageIds: ReadonlySet<string> = new Set(),
+): ChatMessage[] {
   const result: ChatMessage[] = []
 
   for (const message of messages) {
     const previous = result[result.length - 1]
-    if (!isToolOnlyMessage(message) || !previous || !endsWithToolSegment(previous)) {
+    // 播报锚点必须是合并边界：否则锚在中间工具轮上的播报只能渲染到整个合并气泡之后，
+    // 视觉上从「工具调用中间」掉到「全部工具调用之后」。
+    const crossesNoteAnchor = previous != null
+      && (preserveMessageIds.has(String(previous.id)) || preserveMessageIds.has(String(message.id)))
+    if (!isToolOnlyMessage(message) || !previous || !endsWithToolSegment(previous) || crossesNoteAnchor) {
       result.push({
         ...message,
         toolCalls: message.toolCalls?.map(toolCall => ({ ...toolCall })),
@@ -58,7 +65,12 @@ function mergeAdjacentToolMessages(messages: ChatMessage[]): ChatMessage[] {
   return result
 }
 
-function buildRound(user: ChatMessage, steps: ChatMessage[], reply: ChatMessage | null): MessageRound {
+function buildRound(
+  user: ChatMessage,
+  steps: ChatMessage[],
+  reply: ChatMessage | null,
+  preserveMessageIds: ReadonlySet<string>,
+): MessageRound {
   const stepCount = steps.length
   let durationText = ''
   if (stepCount > 0) {
@@ -92,7 +104,7 @@ function buildRound(user: ChatMessage, steps: ChatMessage[], reply: ChatMessage 
   return {
     userMessage: user,
     collapsedSteps: steps,
-    displaySteps: mergeAdjacentToolMessages(steps),
+    displaySteps: mergeAdjacentToolMessages(steps, preserveMessageIds),
     finalReply: reply,
     stepCount,
     durationText,
@@ -100,7 +112,11 @@ function buildRound(user: ChatMessage, steps: ChatMessage[], reply: ChatMessage 
   }
 }
 
-export function useMessageRounds(messages: Ref<ChatMessage[]>, sending: Ref<boolean>) {
+export function useMessageRounds(
+  messages: Ref<ChatMessage[]>,
+  sending: Ref<boolean>,
+  preserveMessageIds?: Ref<ReadonlySet<string>>,
+) {
   const roundsExpanded = ref<Record<string, boolean>>({})
 
   const messageRounds = computed((): MessageRound[] => {
@@ -121,9 +137,12 @@ export function useMessageRounds(messages: Ref<ChatMessage[]>, sending: Ref<bool
     const rounds: MessageRound[] = []
     for (const g of groups) {
       const lastIdx = g.assistantMsgs.length - 1
-      const steps = lastIdx >= 0 ? g.assistantMsgs.slice(0, lastIdx) : []
-      const reply = lastIdx >= 0 ? g.assistantMsgs[lastIdx] : null
-      rounds.push(buildRound(g.user, steps, reply))
+      const last = lastIdx >= 0 ? g.assistantMsgs[lastIdx] : null
+      // 末尾纯工具消息不是最终回复：它仍属于执行步骤。若误当成 finalReply，
+      // 锚在该消息上的进展播报会被渲染到折叠区外，刷新后一直停在底部。
+      const reply = last != null && !isToolOnlyMessage(last) ? last : null
+      const steps = reply != null ? g.assistantMsgs.slice(0, lastIdx) : g.assistantMsgs
+      rounds.push(buildRound(g.user, steps, reply, preserveMessageIds?.value ?? new Set()))
     }
 
     return rounds
@@ -147,7 +166,7 @@ export function useMessageRounds(messages: Ref<ChatMessage[]>, sending: Ref<bool
     const msgs: ChatMessage[] = []
     if (round.displaySteps.length > 0) msgs.push(...round.displaySteps)
     if (round.finalReply) msgs.push(round.finalReply)
-    return mergeAdjacentToolMessages(msgs)
+    return mergeAdjacentToolMessages(msgs, preserveMessageIds?.value ?? new Set())
   })
 
   function toggleRound(roundId: string) {
