@@ -1,4 +1,4 @@
-import type { WsAskUserQuestionItem, WsTaskPhase } from '@mao/contracts';
+import type { DeliveryRef, WsAskUserQuestionItem, WsTaskPhase } from '@mao/contracts';
 import type {
   PageAction, PageActionResult, PageAuthorizationLevel, PageScreenshot, PageSnapshot, ScreenshotRenderer,
 } from './page';
@@ -131,6 +131,23 @@ export interface ToolCallItem {
   startedAtMs?: number;
   /** 页面截图等工具结果的图片 data URI，供气泡与工具卡展示。 */
   imagePreview?: string;
+}
+
+/**
+ * `send_image` / `send_file` 的投递（统一发送媒体方案 2026-11-18 D6；活引用 2026-11-20 §5.2；
+ * 快照 2026-11-24 D3）：回复下方投递条。三种形态并存：
+ *  - `ref.type === 'send-file'`：发送时另存的快照 id（**新发送默认**），渲染期拼
+ *    `/files/send-download?id=…&token=…`（token 绝不入消息 JSON）；
+ *  - `ref.type === 'workspace'`：会话工作区活引用，**仅存量消息**；
+ *  - `url`：既有 uploads 地址（形态 B，存量）。
+ */
+export interface SendDelivery {
+  kind: 'image' | 'file';
+  url?: string;
+  ref?: DeliveryRef;
+  mime?: string;
+  bytes?: number;
+  filename: string;
 }
 
 export interface PendingQuestion {

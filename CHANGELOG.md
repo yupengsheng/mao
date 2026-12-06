@@ -1,3 +1,29 @@
+## 1.0.42 (2026-12-07)
+
+### 后端
+- **统一发送图片 / 文件工具**：新增 `send_image` / `send_file`，收编原六个通道发送工具（`send_wechat_*`、`feishu_send_*`、`dingtalk_send_*`），旧名字不再注册（历史记录里的旧工具卡仍按原名展示）。未绑定通道的会话也能发送；绑定了微信 / 飞书 / 钉钉的会话再把同一份内容推到对应通道，会话副本与通道推送两侧独立成败（结果里的 `channelStatus` 为 `skipped` / `sent` / `failed`）。图片上限 20MB，文件上限 1GB（微信 / 钉钉通道 20MB、飞书 30MB，超限只在会话里可见）。
+- **附件投递支持活引用与快照**：会话工作区文件与本人 uploads 产物只记引用（渲染期实时取数），需要另存时写入快照（本地 `FILE_SEND_DIR/{userId}/`，云模式私有前缀 `send-files/`），消息只记快照 id；`send_image` / `send_file` 结果统一带 `delivery` 供各端渲染。新增 `V229__send_file.sql`。
+- **快照下载与短时票据**：新增 `POST /api/v1/files/send-download-ticket` 与 `GET /api/v1/files/send-download`（属主鉴权，支持 `Range` 续传与 206 / 416），下载不再把 JWT 放进 URL。
+- **LOCAL 发送按区间拉取**：容器通道与执行端 WS 改为 `read_bytes_range` / `delivery_read` 区间帧（单片 512KB、窗口拉取、逐片校验 size / mtime、读完比对整份 sha256），执行端按 streamId 持有句柄并空闲回收；未绑定设备的会话由首个成功认领的连接独占后续帧。工具执行期间可通过取消信号中断传输。
+- **提示词与工具卡**：系统提示词按当前通道给出 `send_image` / `send_file` 的格式与大小上限；工具结果摘要、无进展检测与工具卡中文名 / 参数预览同步接入。
+
+### 前端（桌面 / Web / 安卓 / iOS）
+- **回复下方附件条**：该轮 `send_image` / `send_file` 的投递画在最终回复下方，图片缩略图可点开大图，文件卡片显示类型图标、文件名与大小，点卡片或下载按钮直接下载；执行中随工具结果实时出现，刷新后从工具结果回放。
+- **投递取数**：工作区活引用实时取数并附当前登录令牌（令牌不进消息内容），快照先换短时票据再交给浏览器 / Chromium 原生下载，超过 20MB 的文件不整份载入页面内存；外跳前做业务错误信封预检，避免把错误 JSON 当文件打开。
+- **工具卡中文名**：`send_image` / `send_file` 显示「发送图片」/「发送文件」及参数预览。
+
+### 桌面 Electron
+- **本机发送读取按区间**：新增 `local-delivery-open` / `read` / `digest` / `close` IPC，主进程按 streamId 持有文件句柄（空闲 60 秒关闭），不再整份读入内存；`download-url` 交给 Chromium 下载。
+
+### 终端 CLI（mao-agent）
+- **执行端支持区间读取**：实现 `delivery_read` 的 open / read / digest / close，单文件上限 1GB、单片 512KB，读完回报整份 sha256；daemon 模式补上该帧路由。
+
+### 终端 CLI（mao-cli）
+- **部署文档补充发送附件目录**：新增 `FILE_SEND_DIR`（默认 `/opt/mao-data/send-files`）目录、环境变量与 Nginx 禁止 `alias` 说明，云模式须把桶策略改成前缀级（`uploads/*` 公共读、`send-files/*` 拒绝）。
+
+### 管理后台
+- **工具卡中文名**：`send_image` / `send_file` 显示「发送图片」/「发送文件」与参数预览。
+
 ## 1.0.41 (2026-12-07)
 
 ### 后端

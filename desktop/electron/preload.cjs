@@ -85,6 +85,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Local tool execution - direct IPC (for renderer-initiated calls)
   localReadFile: (args) => ipcRenderer.invoke('local-read-file', args),
   localReadBytes: (args) => ipcRenderer.invoke('local-read-bytes', args),
+  // delivery_read 委托读取（2026-11-25 send_file 1GB R2）：open / read / digest / close 四段，
+  // open 校验路径并返回 size / mtimeMs，read 按 offset 读一片（512KB），digest 求整份 sha256。
+  localDeliveryOpen: (payload) => ipcRenderer.invoke('local-delivery-open', payload),
+  localDeliveryRead: (payload) => ipcRenderer.invoke('local-delivery-read', payload),
+  localDeliveryDigest: (payload) => ipcRenderer.invoke('local-delivery-digest', payload),
+  localDeliveryClose: (payload) => ipcRenderer.invoke('local-delivery-close', payload),
+  // 大文件下载（R6）：票据 URL 交给 Chromium 下载，不进页面内存、不 window.open
+  downloadUrl: (url) => ipcRenderer.invoke('download-url', url),
   localWriteFile: (args) => ipcRenderer.invoke('local-write-file', args),
   localEditFile: (args) => ipcRenderer.invoke('local-edit-file', args),
 

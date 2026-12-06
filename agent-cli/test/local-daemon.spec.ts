@@ -133,6 +133,31 @@ describe('local daemon', () => {
       await waitFor(() => lines.some((line) => line.includes('tool session=42 tool=read_file')));
       expect(lines.join('\n')).not.toContain('hello.txt');
 
+      // 发送字节委托读取（2026-11-25 R2 拉取协议）：open → read → close，不进工具日志
+      const deliveryFrames = () => server!.received
+        .filter((m) => (m as { type?: string }).type === 'delivery_read_result')
+        .map((m) => m as { requestId?: string; ok?: boolean; data?: string; size?: number });
+      server.send({
+        type: 'delivery_read',
+        sessionId: 42,
+        data: { requestId: 'df-open', action: 'open', streamId: 's1', path: 'hello.txt', workspace: dir, maxBytes: 1024 * 1024 },
+      });
+      await waitFor(() => deliveryFrames().some((f) => f.requestId === 'df-open'));
+      const opened = deliveryFrames().find((f) => f.requestId === 'df-open')!;
+      expect(opened.ok).toBe(true);
+      expect(opened.size).toBe('hi-from-daemon'.length);
+      server.send({
+        type: 'delivery_read',
+        sessionId: 42,
+        data: { requestId: 'df-read', action: 'read', streamId: 's1', offset: 0, length: opened.size },
+      });
+      await waitFor(() => deliveryFrames().some((f) => f.requestId === 'df-read'));
+      const read = deliveryFrames().find((f) => f.requestId === 'df-read')!;
+      expect(Buffer.from(read.data ?? '', 'base64').toString()).toBe('hi-from-daemon');
+      server.send({ type: 'delivery_read', sessionId: 42, data: { requestId: 'df-close', action: 'close', streamId: 's1' } });
+      await waitFor(() => deliveryFrames().some((f) => f.requestId === 'df-close'));
+      expect(lines.join('\n')).not.toContain('delivery_read');
+
       server.drop();
       await waitFor(() => server!.received.filter((m) => (m as { type?: string }).type === 'auth').length >= 2);
       const second = server.received.filter((m) => (m as { type?: string }).type === 'auth').at(-1) as { token?: string };

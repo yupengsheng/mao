@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { ref } from 'vue'
-import { createCloudProvider, createLocalProvider, createOwnedWorkspaceProvider, createProjectProvider, useWorkspaceFileProvider } from './workspace-file-provider'
+import { createCloudProvider, createDeliveryFileProvider, createLocalProvider, createOwnedWorkspaceProvider, createProjectProvider, useWorkspaceFileProvider, downloadDeliveryUrl } from './workspace-file-provider'
 
 const apiGet = vi.fn()
 vi.mock('../api', () => ({
@@ -278,5 +278,104 @@ describe('getAbsolutePath（复制绝对路径）', () => {
     ;(globalThis as any).window = { electronAPI: { listDirectory: vi.fn(async () => ({ entries: [], truncated: false })) } }
     const provider = useWorkspaceFileProvider(ref('LOCAL'), ref('/tmp/ws'), ref(''), ref('')).value!
     expect(provider.getAbsolutePath!('scripts/deploy.sh')).toBe('/tmp/ws/scripts/deploy.sh')
+  })
+})
+
+describe('投递下载（downloadDeliveryUrl / createDeliveryFileProvider）', () => {
+  it('活引用形态 A：workspace-download 业务错误信封报错，不存成文件 / 不渲染信封文本', async () => {
+    // CLOUD workspace-download 的业务错误（如「文件不存在」）经 handleError 映射为 HTTP 200 + code 信封
+    const refUrl = 'http://localhost:9080/api/v1/files/workspace-download?sessionId=42&path=reports%2Fa.png&token=t'
+    const envelope = {
+      ok: true,
+      status: 200,
+      headers: { get: (k: string) => (k === 'content-type' ? 'application/json; charset=utf-8' : null) },
+      json: async () => ({ code: 1002, message: '文件不存在：reports/a.png' }),
+      arrayBuffer: async () => new TextEncoder().encode('{"code":1002}').buffer,
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => envelope))
+    const provider = createDeliveryFileProvider({
+      url: refUrl,
+      filename: 'a.png',
+      mime: 'image/png',
+    })
+
+    const readRes = await provider.readFile('a.png')
+    expect(readRes.error).toBe('文件不存在：reports/a.png')
+    expect(readRes.content).toBe('')
+
+    const bytesRes = await provider.readFileBytes!('a.png')
+    expect(bytesRes.error).toBe('文件不存在：reports/a.png')
+    expect(bytesRes.bytes).toBeUndefined()
+
+    const pdfRes = await provider.previewFile!('a.png')
+    expect(pdfRes.error).toBe('文件不存在：reports/a.png')
+
+    const dlRes = await downloadDeliveryUrl(refUrl, 'a.png')
+    expect(dlRes).toEqual({ ok: false, error: '文件不存在：reports/a.png', url: refUrl })
+  })
+
+  it('/uploads 静态 URL 不触发信封判定：含数字 code 字段的 JSON 文件照常读取', async () => {
+    const payload = new TextEncoder().encode('{"code":1002,"hello":1}')
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k: string) => (k === 'content-type' ? 'application/json' : null) },
+      arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+      blob: async () => new Blob([payload]),
+    })))
+    const provider = createDeliveryFileProvider({
+      url: 'https://mao.example.com/uploads/7/send-uuid.json',
+      filename: 'data.json',
+      mime: 'application/json',
+    })
+    const bytesRes = await provider.readFileBytes!('data.json')
+    expect(bytesRes.error).toBeUndefined()
+    expect(bytesRes.size).toBe(payload.byteLength)
+  })
+
+  it('快照 bytes 超过预览上限：不做 arrayBuffer，直接提示下载', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const provider = createDeliveryFileProvider({
+      url: 'http://localhost:9080/api/v1/files/send-download?id=big',
+      filename: 'big.bin',
+      bytes: 20 * 1024 * 1024 + 1,
+      fileId: 'big',
+    })
+    expect((await provider.readFile('big.bin')).error).toBe('文件过大，请下载后查看')
+    expect((await provider.readFileBytes!('big.bin')).error).toBe('文件过大，请下载后查看')
+    expect((await provider.previewFile!('big.bin')).error).toBe('文件过大，请下载后查看')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('send-file 快照：先换票据再同窗口导航下载，不进内存、链接不带 JWT', async () => {
+    const anchor = { href: '', download: '', rel: '', click: vi.fn(), remove: vi.fn() }
+    vi.stubGlobal('document', {
+      createElement: () => anchor,
+      body: { appendChild: vi.fn() },
+    })
+    vi.stubGlobal('window', {})
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ code: 0, data: { ticket: 'ticket-1' } }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await downloadDeliveryUrl(
+      'http://localhost:9080/api/v1/files/send-download?id=file-1&token=stale',
+      'a.zip',
+      { fileId: 'file-1' },
+    )
+
+    expect(result.ok).toBe(true)
+    expect(result.url).toContain('ticket=ticket-1')
+    expect(result.url).not.toContain('token=')
+    expect(anchor.href).toBe(result.url)
+    expect(anchor.click).toHaveBeenCalledTimes(1)
+    // 只发一次票据请求，不下载文件正文
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String((fetchMock.mock.calls[0] as unknown as [string])[0])).toBe('http://localhost:9080/api/v1/files/send-download-ticket')
   })
 })

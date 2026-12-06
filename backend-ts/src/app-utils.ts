@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, rmSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import fastifyStatic from '@fastify/static';
 import type { FastifyInstance } from 'fastify';
 import type { SpawnPtyOptions, PtyLike } from './harness/terminal/remote-terminal.js';
@@ -37,6 +37,62 @@ export function resolveShareDir(raw: string): string {
     throw new Error(`MAO_SHARE_DIR must be a non-empty absolute path, got '${raw}'`);
   }
   return resolve(expanded);
+}
+
+/** 已存在前缀走 realpath（消解软链），不存在的尾段按词法拼回。 */
+function realPathWithTail(p: string): string {
+  let cur = p;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return tail.length === 0 ? realpathSync.native(cur) : join(realpathSync.native(cur), ...tail.reverse());
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // ENOENT/ENOTDIR：继续往上找已存在的祖先；其余错误（EACCES 等）放弃归一化，
+      // 只按词法结果判断——宁可误拒也不要把守卫静默跳过。
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return p;
+      const parent = dirname(cur);
+      if (parent === cur) return p;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** 大小写不敏感平台上的目录别名：同一目录的两种写法（macOS 默认 APFS、Windows NTFS）。 */
+function caseFold(p: string): string {
+  return process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
+}
+
+/**
+ * 发送附件快照根目录：默认取 `{uploadDir 的父目录}/send-files`，与 `uploads/` 平级。
+ *
+ * 误配防护：`registerUploadStatic` 把 uploadDir 同时挂在 `/uploads/` 与 `/api/uploads/`，
+ * jwt-hook 对 `GET/HEAD /uploads/` 整树免鉴权；同时 `{uploadDir}/{userId}` 是按用户 rw
+ * 挂进工具容器的。sendDir 一旦落在 uploadDir 之内，本该「属主 JWT 才能下」的快照会同时
+ * 变成免鉴权公开 + 可被容器改写，且不报错。启动即拒：必须在 resolve 之前拿原始值判断
+ * 层级关系，否则相对路径已被静默转绝对。两侧都先 expandHome——守卫自身要能独立成立，
+ * 不能依赖调用方恰好传了展开后的 uploadDir。
+ *
+ * 纯词法 resolve 挡不住两种别名：sendDir 是指向 uploadDir 的符号链接，以及大小写不敏感
+ * 文件系统上的书写差异。两者都会让快照写进公开 `/uploads/` 树且不报错，因此归一化后
+ * 再比一次：realpath 消解软链，caseFold 消解大小写别名。
+ */
+export function resolveSendDir(raw: string, uploadDir: string): string {
+  const resolved = resolve(expandHome(raw));
+  const resolvedUpload = resolve(expandHome(uploadDir));
+  const realSend = realPathWithTail(resolved);
+  const realUpload = realPathWithTail(resolvedUpload);
+  const rejected =
+    caseFold(resolved) === caseFold(resolvedUpload) || caseFold(resolved).startsWith(caseFold(resolvedUpload) + sep)
+    || caseFold(realSend) === caseFold(realUpload) || caseFold(realSend).startsWith(caseFold(realUpload) + sep);
+  if (rejected) {
+    throw new Error(
+      `FILE_SEND_DIR must not be inside FILE_UPLOAD_DIR (got send='${resolved}', upload='${resolvedUpload}'); `
+      + 'send snapshots are served through an authenticated endpoint and must not land in the public /uploads/ tree',
+    );
+  }
+  return resolved;
 }
 
 export function parseSqlTimeMs(value: string | null | undefined): number | null {

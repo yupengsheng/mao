@@ -24,6 +24,15 @@ describe('getToolDisplayName', () => {
 })
 
 describe('getToolInputPreview', () => {
+  it('展示统一发送图片 / 文件（send_image / send_file）参数', () => {
+    expect(getToolDisplayName('send_image')).toBe('发送图片')
+    expect(getToolDisplayName('send_file')).toBe('发送文件')
+    expect(getToolInputPreview('send_image', { image: 'images/photo.png' })).toBe('images/photo.png')
+    expect(getToolInputPreview('send_file', { file: '/tmp/a.pdf', filename: '报告.pdf' })).toBe('报告.pdf')
+    expect(getToolInputPreview('send_file', { file: '/tmp/a.pdf' })).toBe('/tmp/a.pdf')
+    expect(getToolInputPreview('send_file', {})).toBe('')
+  })
+
   it('展示子代理与消息条数', () => {
     expect(getToolInputPreview('delegate', { agent_type: 'worker', task: '修复登录鉴权' })).toBe('worker: 修复登录鉴权')
     expect(getToolInputPreview('dump_user_messages', { recentCount: 3 })).toBe('最近 3 条')

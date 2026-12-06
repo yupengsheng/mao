@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, statSync, unlinkSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { lookup as mimeLookup } from 'mime-types';
 import type { FastifyInstance, FastifyReply, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import '@fastify/multipart';
@@ -16,6 +16,8 @@ import type { RuntimeDataResolver } from '../harness/runtime/runtime-data-resolv
 import type { Session } from '../session/types.js';
 import type { SessionService } from '../session/session.service.js';
 import type { FileEntity, FileService } from './file.service.js';
+import type { SendFileDownloadTarget, SendFileEntity, SendFileService } from './send-file.service.js';
+import type { SendDownloadTicketService } from './send-download-ticket.service.js';
 import type { WorkspaceBrowseService, ZipResult } from './workspace-browse.service.js';
 import type { WorkspaceGitService } from './workspace-git.service.js';
 import type { GitCommitMessageService } from './git-commit-message.service.js';
@@ -33,6 +35,10 @@ export interface FileRouteDeps {
   workspaceWriteService: WorkspaceWriteService;
   workspaceOverviewService: WorkspaceOverviewService;
   pathSandbox: PathSandbox;
+  /** 发送附件快照：本地 / 云代读在实现里，路由只做鉴权与响应头。 */
+  sendFileService: SendFileService;
+  /** 快照下载的短时票据：1GB 下载直接导航，不把 JWT 放进 URL。 */
+  sendDownloadTickets: SendDownloadTicketService;
   getUploadBaseUrl?: () => Promise<string | null>;
   runtimeDataResolver?: RuntimeDataResolver;
   /** 当前会话 Agent 的经验库目录。不提供时「团队经验」仍按越界拒绝。 */
@@ -762,6 +768,101 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     return sendFile(reply, filePath, file.originalName, file.mimeType ?? 'application/octet-stream', file.fileSize, 'inline');
   });
 
+
+  /**
+   * 发送快照下载票据：属主鉴权后签发绑定 `文件 id + userId` 的无状态 HMAC 票据，
+   * 有效期 12 小时（Range 续传会重用同一个 URL，短票据续传必失败）。不入库、不落盘。
+   */
+  app.post('/v1/files/send-download-ticket', async (request, reply) => {
+    const userId = requireUserId(request);
+    const body = bodyOf(request) as { id?: unknown } | null;
+    const id = typeof body?.id === 'string' ? body.id.trim() : '';
+    if (id === '') {
+      throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少必要参数: id');
+    }
+    const row = await deps.sendFileService.findById(id);
+    if (row == null || !(await canReadSendFile(row, userId, sessionService))) {
+      return sendJson(reply, 404, fail(ErrorCode.PARAM_INVALID.code, '附件不存在'));
+    }
+    const issued = deps.sendDownloadTickets.issue(id, userId);
+    return sendOk(reply, { ticket: issued.ticket, expiresAt: issued.expiresAt });
+  });
+
+  /**
+   * 发送附件快照下载。消息里只记快照 id，不记磁盘路径、不记云厂商 URL、不记 token；
+   * 本地读 sendDir，云模式由服务端签 GET 后代读，浏览器不接触云地址。
+   *
+   * 鉴权二选一：`ticket`（短时票据，绑定文件 + 用户）或既有 JWT
+   * （`Authorization` 头或 query `token`，`<img>` 带不了请求头）。
+   *
+   * 授权口径：属主本人，或发送时所在会话的归属人——群聊里非归属成员发言时运行身份
+   * 是发言者，少了后半条会话归属人自己会打不开。行不存在与不属于你一律 404，不区分。
+   *
+   * `Range`：1GB 原生下载断线后可续传。本地 `createReadStream({start,end})` 回 206；
+   * 云把 Range 透传预签名 GET，原样转发 206 / Content-Range。
+   */
+  app.get('/v1/files/send-download', async (request, reply) => {
+    const id = queryOptStr(request, 'id')?.trim();
+    if (id == null || id === '') {
+      throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少必要参数: id');
+    }
+    const ticket = queryOptStr(request, 'ticket')?.trim() ?? '';
+    const claims = ticket !== '' ? deps.sendDownloadTickets.verify(ticket) : null;
+    const userId = claims != null && claims.fileId === id ? claims.userId : requireUserId(request);
+    const row = await deps.sendFileService.findById(id);
+    if (row == null || !(await canReadSendFile(row, userId, sessionService))) {
+      return reply.status(404).send();
+    }
+    const rangeHeader = normalizeRangeHeader(request.headers.range);
+    const target = await deps.sendFileService.openDownload(row, rangeHeader);
+    if (!target.ok) {
+      // 云代读的 416 要按协议回 416：映射成 404 会让下载器判定文件不存在、续传无法重启
+      if (target.status === 416) {
+        return reply
+          .status(416)
+          .header('Content-Range', target.contentRange ?? `bytes */${row.bytes}`)
+          .header('Accept-Ranges', 'bytes')
+          .send();
+      }
+      return sendJson(reply, 404, fail(ErrorCode.PARAM_INVALID.code, target.error));
+    }
+    // 图片 inline 供卡片与灯箱直接显示；其余一律 attachment。`.bin` 的 mime 是
+    // octet-stream，天然落在 attachment 分支，不做内联。
+    const kind = SEND_FILE_INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment';
+    reply
+      .header('Content-Disposition', contentDisposition(kind, row.filename))
+      .type(row.mime)
+      .header('X-Content-Type-Options', 'nosniff')
+      // 快照不可变；private 是因为内容是属主鉴权数据，不得进共享缓存
+      .header('Cache-Control', 'private, max-age=604800, immutable')
+      .header('Accept-Ranges', 'bytes');
+    if ('localPath' in target) {
+      if (rangeHeader != null) {
+        const range = parseByteRange(rangeHeader, target.size);
+        if (range === 'invalid') {
+          return reply
+            .status(416)
+            .header('Content-Range', `bytes */${target.size}`)
+            .send();
+        }
+        if (range != null) {
+          return reply
+            .status(206)
+            .header('Content-Range', `bytes ${range.start}-${range.end}/${target.size}`)
+            .header('Content-Length', String(range.end - range.start + 1))
+            .send(createReadStream(target.localPath, { start: range.start, end: range.end }));
+        }
+      }
+      reply.header('Content-Length', String(target.size));
+      return reply.send(createReadStream(target.localPath));
+    }
+    const cloud = target as Exclude<SendFileDownloadTarget, { ok: false } | { localPath: string }>;
+    if (cloud.status === 206) reply.status(206);
+    if (cloud.contentRange != null) reply.header('Content-Range', cloud.contentRange);
+    if (cloud.size != null) reply.header('Content-Length', String(cloud.size));
+    return reply.send(cloud.stream);
+  });
+
   app.delete('/v1/files/:id', async (request, reply) => {
     const userId = requireUserId(request);
     const file = await fileService.getFile(pathId(request));
@@ -786,6 +887,59 @@ function requireQueryLong(request: FastifyRequest, name: string): number {
     throw new BusinessException(ErrorCode.PARAM_INVALID, `${name} 无效`);
   }
   return n;
+}
+
+
+/** 快照下载允许 inline 的 mime：与落盘时的字节嗅探同表（send_file.mime 就是嗅探结果）。 */
+const SEND_FILE_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp']);
+
+/** 单段 `Range` 白名单：只认 `bytes=start-end` / `bytes=start-` / `bytes=-suffix`。 */
+function normalizeRangeHeader(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (!/^bytes=\d*-\d*$/.test(value) || value === 'bytes=-') return null;
+  return value;
+}
+
+/**
+ * 单段 `Range` 解析：返回 null = 头不可解析（按整份响应，RFC 允许忽略）；
+ * 'invalid' = 范围越界（回 416）。多段 Range 不支持：快照下载是单文件直传，
+ * 多段（multipart/byteranges）没有浏览器场景。
+ */
+function parseByteRange(header: string, size: number): { start: number; end: number } | 'invalid' | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (match == null) return null;
+  const [, rawStart, rawEnd] = match;
+  if (rawStart === '' && rawEnd === '') return null;
+  if (size <= 0) return 'invalid';
+  if (rawStart === '') {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start >= size) return 'invalid';
+  const end = rawEnd === '' ? size - 1 : Math.min(Number(rawEnd), size - 1);
+  if (!Number.isSafeInteger(end) || end < start) return 'invalid';
+  return { start, end };
+}
+
+/**
+ * 快照授权：属主本人，或发送时所在会话的归属人（会话删除后自动退回仅属主）。
+ */
+async function canReadSendFile(
+  row: SendFileEntity,
+  userId: number,
+  sessionService: Pick<SessionService, 'getSession'>,
+): Promise<boolean> {
+  if (row.userId === userId) return true;
+  if (row.sessionId == null) return false;
+  try {
+    const session = await sessionService.getSession(row.sessionId);
+    return session != null && session.userId === userId;
+  } catch {
+    return false;
+  }
 }
 
 export function contentDisposition(kind: 'attachment' | 'inline', fileName: string): string {

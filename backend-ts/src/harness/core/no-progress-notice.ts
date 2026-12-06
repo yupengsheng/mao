@@ -70,6 +70,23 @@ const VOLATILE_RESULT_KEYS = new Set<string>([
  */
 const SHELL_SEMANTIC_KEYS = ['exit_code', 'output', 'truncated', 'completed', 'current_workdir'] as const;
 
+/**
+ * 统一发送工具只取语义字段：同一 filename + 相同 channelStatus 视为无进展；
+ * channelStatus failed → sent 视为有进展。url（随机文件名）、delivery.ref.id 与 error
+ * （重复失败文本相同）都不进签名。
+ */
+const SEND_MEDIA_SEMANTIC_KEYS = ['success', 'channel', 'channelStatus', 'filename'] as const;
+
+/**
+ * 按工具归一化的语义白名单：key = 工具名，value = 进签名的语义字段（其余一律剔除）。
+ * 结果含随机 id / 传输字段的工具必须在这里登记——漏补即漏报（见 VOLATILE_RESULT_KEYS 注释）。
+ * 用 Map 而非对象字面量：toolName 来自模型输出，`constructor` 之类会命中对象原型链。
+ */
+const SEMANTIC_KEYS_BY_TOOL = new Map<string, readonly string[]>([
+  ['send_image', SEND_MEDIA_SEMANTIC_KEYS],
+  ['send_file', SEND_MEDIA_SEMANTIC_KEYS],
+]);
+
 /** 调用级豁免：长等待 / 显式未完成结果不参与 streak。 */
 export const NO_PROGRESS_EXEMPT_CALLS: ReadonlyArray<(call: NoProgressCall) => boolean> = [
   (call) => call.toolName === 'shell' && isShellWaitAction(call.argumentsJson),
@@ -265,6 +282,14 @@ function buildRoundCalls(
 
 function normalizeResult(toolName: string, content: string): string {
   const parsed = parseJson(content);
+  const semanticKeys = SEMANTIC_KEYS_BY_TOOL.get(toolName);
+  if (semanticKeys != null) {
+    // 按工具归一化（白名单）：只留语义字段，随机 id / 传输字段全剔除
+    if (parsed.ok && isPlainObject(parsed.value)) {
+      return stableStringify(pickSemanticKeys(parsed.value, semanticKeys));
+    }
+    return trimTrailingWhitespace(content);
+  }
   if (toolName === 'shell') {
     if (parsed.ok && isPlainObject(parsed.value)) {
       const node = parsed.value;
@@ -278,6 +303,15 @@ function normalizeResult(toolName: string, content: string): string {
   }
   if (parsed.ok) return stableStringify(stripVolatile(parsed.value));
   return trimTrailingWhitespace(content);
+}
+
+/** 按白名单挑语义字段（缺失的键不占位），随后稳定序列化。 */
+function pickSemanticKeys(node: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (key in node) picked[key] = node[key];
+  }
+  return picked;
 }
 
 function stripVolatile(value: unknown): unknown {

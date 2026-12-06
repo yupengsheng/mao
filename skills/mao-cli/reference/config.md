@@ -39,6 +39,7 @@
 | `/opt/mao-data/userskills` | 用户技能（`USER_SKILLS_DIR`） |
 | `/opt/mao-data/skill-views` | 系统技能的用户级只读视图（`SKILL_VIEWS_DIR`）；容器按用户挂载 `{root}/{userId}` |
 | `/opt/mao-data/uploads` | 上传与 APK OTA（`FILE_UPLOAD_DIR`） |
+| `/opt/mao-data/send-files` | 发送附件快照（`FILE_SEND_DIR`）：发送时另存的附件副本，属主鉴权下载；不要配 Nginx `alias` |
 | `/opt/mao-data/users` | CLOUD 用户 HOME（`MAO_USER_HOME_DIR`） |
 | `/opt/mao-data/runtime` | 运行时状态、蓝绿部署锁（`MAO_RUNTIME_DIR`） |
 | `/opt/mao-data/share` | share 根（`MAO_SHARE_DIR`）：按 Agent 隔离——`agent-experience/<agentId>/`（经验库）+ `agents/<agentId>/`（私有区/投放品）；容器内每 Agent 只挂自己的两条子路径 rw，其他 Agent 目录不可见 |
@@ -70,6 +71,7 @@
 | `SKILLS_DIR` / `USER_SKILLS_DIR` | **是** | 技能目录 |
 | `SKILL_VIEWS_DIR` | 否 | 系统技能用户级只读视图根，默认 `./skill-views`；生产建议 `/opt/mao-data/skill-views`。容器模式按用户只读挂载 `{root}/{userId}`，平台技能源不再进容器 |
 | `FILE_UPLOAD_DIR` | **是** | 本地上传目录 |
+| `FILE_SEND_DIR` | 否 | 发送附件快照根（`send_image` / `send_file` 发送时另存的副本），默认取 `{FILE_UPLOAD_DIR 的父目录}/send-files`（生产即 `/opt/mao-data/send-files`，与 `uploads/` 平级；只有 `FILE_UPLOAD_DIR` 与它都保持缺省时才落在后端 cwd 下），显式设置时以本变量为准（**不得配在 `FILE_UPLOAD_DIR` 之内**，启动即拒）。该目录只经带登录鉴权的 `/api/v1/files/send-download` 访问，**不要**为它加 Nginx `alias`，也不挂进工具容器；需纳入备份与磁盘监控 |
 | `MAO_RUNTIME_DIR` | 否 | 运行时目录 |
 | `MAO_USER_HOME_DIR` | 否 | CLOUD 用户 HOME |
 | `MAO_SHARE_DIR` | 否 | share 根，默认 `/opt/mao-data/share`：按 Agent 隔离为 `agent-experience/<agentId>/`（经验库）与 `agents/<agentId>/`（私有区/投放品）；容器内每 Agent 只挂自己的两条子路径 rw。不属于 `MAO_CONTAINER_*` 容器调参系列 |

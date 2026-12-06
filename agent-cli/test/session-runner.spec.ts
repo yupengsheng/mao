@@ -7,6 +7,7 @@ import type { RestClient } from '../src/rest/rest-client';
 import type { AskHandler, CliEvent, Renderer } from '../src/render/types';
 import type { CreateSessionRequest, SafeModelVO, SessionVO } from '../src/rest/types';
 import type { WsEvent } from '../src/ws/event-types';
+import type { LocalExecutor } from '../src/local/executor';
 
 class CollectingRenderer implements Renderer {
   events: CliEvent[] = [];
@@ -62,6 +63,7 @@ async function attached(opts?: {
   maxDurationSec?: number;
   snapshot?: WsEvent;
   onApprovalRelaySupported?: (supported: boolean) => void;
+  localExecutor?: { handleEvent: (evt: WsEvent) => Promise<void> };
 }) {
   const ws = new FakeWs();
   if (opts?.snapshot) ws.snapshot = opts.snapshot;
@@ -77,6 +79,7 @@ async function attached(opts?: {
     includeToolIo: true,
     maxDurationSec: opts?.maxDurationSec,
     onApprovalRelaySupported: opts?.onApprovalRelaySupported,
+    localExecutor: opts?.localExecutor as unknown as LocalExecutor | undefined,
   });
   await runner.attach(session());
   return { ws, renderer, runner };
@@ -426,6 +429,26 @@ describe('SessionRunner 多端审批', () => {
     terminal(ws, eid, 'COMPLETED');
     await p;
     expect(renderer.events.filter((e) => e.type === 'approval_aborted')).toHaveLength(1);
+  });
+
+  it('routes delivery_read for the subscribed session to localExecutor（2026-11-25 拉取帧）', async () => {
+    const handled: WsEvent[] = [];
+    const { ws } = await attached({
+      localExecutor: { handleEvent: async (evt) => { handled.push(evt); } },
+    });
+    ws.emit({
+      type: 'delivery_read',
+      sessionId: 11,
+      data: { requestId: 'df-1', action: 'open', streamId: 's1', path: 'a.pdf', workspace: '/tmp/x', maxBytes: 1024 },
+    });
+    expect(handled.map((e) => e.type)).toEqual(['delivery_read']);
+    // 非当前订阅会话：与 tool_execute 同口径被 acceptEvent 丢弃
+    ws.emit({
+      type: 'delivery_read',
+      sessionId: 99,
+      data: { requestId: 'df-2', action: 'open', streamId: 's2', path: 'a.pdf', workspace: '/tmp/x', maxBytes: 1024 },
+    });
+    expect(handled).toHaveLength(1);
   });
 });
 

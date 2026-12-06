@@ -2,6 +2,8 @@ import { computed, type Ref } from 'vue'
 import { api } from '../api'
 import { getToken } from '../utils/auth-storage'
 import { authFetch } from '../utils/auth-fetch'
+import { isAndroidCapacitor, openExternalUrl } from '../utils/capacitor'
+import { isWechatBrowser } from '../utils/user-agent'
 import { resolveWorkspaceFilePath } from '../utils/workspace-path'
 
 export interface DirectoryEntry {
@@ -663,6 +665,268 @@ function triggerBrowserDownload(blob: Blob, fileName: string) {
   a.remove()
   // 浏览器可能尚未开始读取 Blob；延后释放避免首个下载偶发失败。
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+}
+
+/** 将字节数组编码为 data URI（分块拼接避免大图片展开参数栈溢出）。 */
+function bytesToDataUri(bytes: Uint8Array, mime: string): string {
+  const CHUNK = 8192
+  let binary = ''
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.byteLength))
+    for (let j = 0; j < slice.length; j++) {
+      binary += String.fromCharCode(slice[j])
+    }
+  }
+  return `data:${mime};base64,${btoa(binary)}`
+}
+
+/** 会产「业务错误信封 / 错误 JSON」的投递端点（活引用 + 快照下载）。`/uploads` 静态服务不产信封。 */
+function isEnvelopedDownloadUrl(url: string): boolean {
+  return url.includes('/files/workspace-download?') || url.includes('/files/send-download?')
+}
+
+/**
+ * 下载响应是否为业务错误信封（活引用方案 2026-11-20 §5.2 评审补充；2026-11-24 快照同口径）：
+ * CLOUD workspace-download 的业务错误（如「文件不存在」）经 handleError 映射为
+ * HTTP 200 + code 信封，只查 resp.ok 会把信封 JSON 当文件保存 / 当文本渲染；
+ * send-download 的「行不存在 / 不属于你 / 附件不存在」是真正的 HTTP 404（不产信封），
+ * 但同样要判定，否则安卓壳会把错误 JSON 当文件外跳。
+ * 只对这两个端点判定——`/uploads` 静态服务不产信封，且含数字 code
+ * 字段的 JSON 文件不应被误杀。
+ */
+async function downloadEnvelopeError(resp: Response, url: string): Promise<string | null> {
+  if (!isEnvelopedDownloadUrl(url)) return null
+  if (resp.headers.get('content-disposition')) return null
+  if (!(resp.headers.get('content-type') || '').includes('application/json')) return null
+  try {
+    const body = await resp.json() as { code?: number; message?: string } | null
+    if (body?.code !== undefined && body.code !== 0) return body.message || '下载失败'
+  } catch {
+    // 解析失败不阻塞正常 blob 路径
+  }
+  return null
+}
+
+/**
+ * 安卓壳 / 微信内置浏览器外跳前的投递信封预检（2026-11-20；2026-11-24 快照同口径）：
+ * workspace-download / send-download 的业务错误（HTTP 200 + code 信封，或 send-download 的
+ * 404 JSON）直接外跳会让用户看到一段报错 JSON。只对这两个端点生效；读完响应头即取消 body
+ * （不落地整份文件）；预检本身失败（离线 / CORS）不阻断外跳。
+ */
+async function probeDeliveryEnvelopeError(url: string): Promise<string | null> {
+  if (!isEnvelopedDownloadUrl(url)) return null
+  try {
+    const resp = await authFetch(url)
+    const isSnapshot = url.includes('/files/send-download?')
+    // send-download 的「行不存在 / 不属于你 / 附件不存在」是真正的 4xx（workspace-download 的
+    // 业务错误是 HTTP 200 + code 信封）：直接外跳会让系统浏览器显示一段错误 JSON 或空白页，
+    // 这里按下载失败收口。workspace-download 的非 2xx（401 等）仍维持原状外跳。
+    if (!resp.ok && !isSnapshot) return null
+    const error = await downloadEnvelopeError(resp, url)
+    void resp.body?.cancel().catch(() => {})
+    if (error == null && !resp.ok) return `下载失败（HTTP ${resp.status}）`
+    return error
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 下载 Agent 发送文件的会话副本 URL，并保留原始展示文件名（避免落成 `send-{uuid}.ext`）。
+ * 安卓壳 / 微信内置浏览器受 WebView Blob 下载限制，走外链打开；跨域失败时回退外链。
+ *
+ * 2026-11-25 send_file 1GB（D6 / R6）：快照（`fileId` 存在）改为「先用 JWT 换短时票据 →
+ * 直接导航 / 交给 Chromium 下载」。不再 `resp.blob()`——1GB 会把整份文件塞进页面内存；
+ * 也不再 `window.open`——Electron 的 setWindowOpenHandler 会把新窗口交给系统浏览器，
+ * 票据会落到外部浏览器。非快照来源（workspace-download / 活引用）保持原 Blob 行为。
+ */
+export async function downloadDeliveryUrl(
+  url: string,
+  suggestedName: string,
+  options?: { fileId?: string },
+): Promise<DownloadResult> {
+  const targetName = suggestedName.trim() || url.split('/').pop() || 'download'
+  const fileId = options?.fileId?.trim() ?? ''
+  if (fileId !== '') {
+    try {
+      const ticket = await requestSendDownloadTicket(fileId)
+      const ticketUrl = `${API_BASE}/files/send-download?id=${encodeURIComponent(fileId)}&ticket=${encodeURIComponent(ticket)}`
+      if (isAndroidCapacitor() || isWechatBrowser()) {
+        const opened = await openExternalUrl(ticketUrl)
+        return opened ? { ok: true, url: ticketUrl } : { ok: false, error: '无法调起系统下载', url: ticketUrl }
+      }
+      const electron = (window as any).electronAPI
+      if (typeof electron?.downloadUrl === 'function') {
+        await electron.downloadUrl(ticketUrl)
+        return { ok: true, url: ticketUrl }
+      }
+      // Web：同窗口导航到 attachment（浏览器原生下载，不新开窗口、不进页面内存）
+      const anchor = document.createElement('a')
+      anchor.href = ticketUrl
+      anchor.rel = 'noopener'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      return { ok: true, url: ticketUrl }
+    } catch (e) {
+      return { ok: false, error: apiErrorMessage(e, '下载失败'), url }
+    }
+  }
+  if (isAndroidCapacitor() || isWechatBrowser()) {
+    const envelopeError = await probeDeliveryEnvelopeError(url)
+    if (envelopeError != null) return { ok: false, error: envelopeError, url }
+    const opened = await openExternalUrl(url)
+    return opened ? { ok: true, url } : { ok: false, error: '无法调起系统下载', url }
+  }
+  try {
+    const resp = await authFetch(url)
+    if (!resp.ok) {
+      return { ok: false, error: await extractDownloadError(resp), url }
+    }
+    const envelopeError = await downloadEnvelopeError(resp, url)
+    if (envelopeError != null) return { ok: false, error: envelopeError, url }
+    const blob = await resp.blob()
+    triggerBrowserDownload(blob, targetName)
+    return { ok: true, url }
+  } catch (e: any) {
+    // 跨域无 CORS 等场景兜底外跳系统浏览器
+    const opened = await openExternalUrl(url)
+    if (opened) return { ok: true, url }
+    return { ok: false, error: apiErrorMessage(e, '下载失败'), url }
+  }
+}
+
+/**
+ * 换快照下载票据（R6）：`POST /files/send-download-ticket` 带 JWT，返回绑定文件 + 用户的
+ * HMAC 票据（12 小时）。桌面点下载时现换一张，只用于这一个文件的下载：不进消息正文、
+ * 不写日志（访问日志已脱敏）。通道发送失败时后端也会把它拼成兜底下载链接返回给 Agent，
+ * 那条链接会随工具结果留在会话里，到期自动失效。
+ */
+async function requestSendDownloadTicket(fileId: string): Promise<string> {
+  const resp = await authFetch(`${API_BASE}/files/send-download-ticket`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ id: fileId }),
+  })
+  if (!resp.ok) throw new Error(await extractDownloadError(resp))
+  const body = await resp.json() as { code?: number; message?: string; data?: { ticket?: string } }
+  if (body?.code !== 0 || typeof body?.data?.ticket !== 'string' || body.data.ticket === '') {
+    throw new Error(body?.message || '下载失败')
+  }
+  return body.data.ticket
+}
+
+/**
+ * Agent 发送文件（`send_file` 会话副本 URL）的只读预览与下载 provider。
+ * 供中心区 `FileViewer` 复用整套代码 / Markdown / PDF / 表格 / Word / 压缩包 / 音视频预览链路。
+ *
+ * 2026-11-25 send_file 1GB（D6）：`bytes` 超过 20MB 时不做 `arrayBuffer()`，直接提示下载，
+ * 避免点开大文件卡片把整份拉进渲染进程；下载走 `fileId` 换票据（R6）。
+ */
+export const DELIVERY_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
+
+export function createDeliveryFileProvider(delivery: {
+  url: string
+  filename: string
+  mime?: string
+  /** 快照字节数（delivery.bytes）；缺省 / 未知长度按可预览处理。 */
+  bytes?: number
+  /** 快照 id：下载时换短时票据。 */
+  fileId?: string
+}): WorkspaceFileProvider {
+  const tooLargeToPreview = delivery.bytes != null && delivery.bytes > DELIVERY_PREVIEW_MAX_BYTES
+  const tooLargeMessage = '文件过大，请下载后查看'
+  return {
+    async listDirectory() {
+      return { entries: [] }
+    },
+    async searchFiles() {
+      return { entries: [] }
+    },
+    async readFile(_relativePath: string, opts?: { offset?: number; limit?: number }): Promise<ReadFileResult> {
+      if (tooLargeToPreview) return { content: '', total_lines: 0, error: tooLargeMessage }
+      try {
+        const resp = await authFetch(delivery.url)
+        if (!resp.ok) {
+          return { content: '', total_lines: 0, error: await extractDownloadError(resp) }
+        }
+        const envelopeError = await downloadEnvelopeError(resp, delivery.url)
+        if (envelopeError != null) return { content: '', total_lines: 0, error: envelopeError }
+        const headerMime = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+        const effectiveMime = (delivery.mime || headerMime || '').toLowerCase()
+        const buffer = await resp.arrayBuffer()
+        const bytes = new Uint8Array(buffer)
+        if (effectiveMime.startsWith('image/')) {
+          return {
+            content: delivery.filename,
+            total_lines: 0,
+            media_type: 'image',
+            mime: effectiveMime,
+            data_uri: bytesToDataUri(bytes, effectiveMime),
+          }
+        }
+        if (bytes.byteLength === 0) {
+          return { content: '', total_lines: 0 }
+        }
+        const text = new TextDecoder('utf-8').decode(bytes)
+        const lines = text.split('\n')
+        const offset = Math.max(0, opts?.offset ?? 0)
+        const limit = Math.max(1, opts?.limit ?? 5000)
+        return {
+          content: lines.slice(offset, offset + limit).join('\n'),
+          total_lines: lines.length,
+          ...(effectiveMime ? { mime: effectiveMime } : {}),
+        }
+      } catch (e: any) {
+        return { content: '', total_lines: 0, error: apiErrorMessage(e, '读取文件失败') }
+      }
+    },
+    async previewFile(): Promise<PreviewFileResult> {
+      if (tooLargeToPreview) return { error: tooLargeMessage }
+      try {
+        const resp = await authFetch(delivery.url)
+        if (!resp.ok) {
+          return { error: await extractDownloadError(resp) }
+        }
+        const envelopeError = await downloadEnvelopeError(resp, delivery.url)
+        if (envelopeError != null) return { error: envelopeError }
+        const buffer = await resp.arrayBuffer()
+        if (!buffer || buffer.byteLength === 0) {
+          return { error: 'PDF 内容为空' }
+        }
+        return { blob: new Blob([buffer], { type: 'application/pdf' }) }
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, 'PDF 预览失败') }
+      }
+    },
+    async readFileBytes(): Promise<ReadFileBytesResult> {
+      if (tooLargeToPreview) return { error: tooLargeMessage }
+      try {
+        const resp = await authFetch(delivery.url)
+        if (!resp.ok) {
+          return { error: await extractDownloadError(resp) }
+        }
+        const envelopeError = await downloadEnvelopeError(resp, delivery.url)
+        if (envelopeError != null) return { error: envelopeError }
+        const buffer = await resp.arrayBuffer()
+        if (!buffer || buffer.byteLength === 0) {
+          return { error: '文件内容为空' }
+        }
+        return { bytes: new Uint8Array(buffer), size: buffer.byteLength }
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, '读取文件失败') }
+      }
+    },
+    downloadFile(_relativePath: string, suggestedName: string): Promise<DownloadResult> {
+      return downloadDeliveryUrl(
+        delivery.url,
+        suggestedName || delivery.filename,
+        delivery.fileId != null ? { fileId: delivery.fileId } : undefined,
+      )
+    },
+  }
 }
 
 export function useWorkspaceFileProvider(

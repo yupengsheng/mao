@@ -47,6 +47,9 @@ import type { JevRiskAssessor } from './harness/tool/jev-risk-assessor.js';
 import type { ApprovalModelResolver } from './harness/tool/approval-model-resolver.js';
 import type { ApprovalRuleService } from './approval-rule/approval-rule.service.js';
 import type { DockerToolRouter } from './harness/container/docker-tool-router.js';
+import type { SendFileStore } from './harness/tool/impl/send-media-tool.js';
+import type { LocalDeliveryFetchService } from './harness/local/delivery-fetch.service.js';
+import type { SendDownloadTicketService } from './file/send-download-ticket.service.js';
 import type { ApprovalRegistry } from './harness/approval/approval-registry.js';
 import type { AskUserQuestionsRegistry } from './harness/tool/ask-user-questions-registry.js';
 import type { InFlightToolRegistry } from './harness/core/in-flight-tool-registry.js';
@@ -113,6 +116,9 @@ export interface HarnessEngineDeps {
   feishuMessageRepository: MysqlFeishuMessageRepository;
   getFeishuClient: (botId: number) => Promise<any>;
   sendBytesBridge: DockerSendBytesBridge;
+  sendFileStore: SendFileStore;
+  localDeliveryFetchService?: LocalDeliveryFetchService | null;
+  sendDownloadTickets?: SendDownloadTicketService | null;
   dingtalkMediaHolder: { current: DingtalkMediaSendSupport | null };
   definitionRegistry: AgentDefinitionRegistry;
   holder: { harness?: HarnessService; loop?: AgentLoop };
@@ -246,6 +252,19 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
       },
     },
     feishuMaxInboundFileBytes: Math.max(1, cfg.feishu.bot.file.maxInboundFileMb) * 1024 * 1024,
+    sendFileStore: d.sendFileStore,
+    localDeliveryFetchService: d.localDeliveryFetchService ?? null,
+    sendDownloadLink: d.sendDownloadTickets == null
+      ? null
+      : async (fileId: string, userId: number) => {
+        const issued = d.sendDownloadTickets!.issue(fileId, userId);
+        const base = (await d.settingService.getMaoBaseUrl()).replace(/\/+$/, '');
+        return {
+          url: `${base}${apiPrefix}/files/send-download?id=${encodeURIComponent(fileId)}&ticket=${encodeURIComponent(issued.ticket)}`,
+          expiresAt: issued.expiresAt,
+          ttlHours: Math.round((issued.expiresAt - Date.now()) / (60 * 60 * 1000)),
+        };
+      },
     feishuMediaSendSupport: {
       resolveSendTarget: async (sessionId: number | null) => {
         if (sessionId == null) return null;

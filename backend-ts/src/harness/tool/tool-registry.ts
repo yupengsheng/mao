@@ -11,10 +11,8 @@ import type { WebSearchConfig } from '../../settings/types.js';
 import type { WebPageConfig } from './impl/open-web-page-tool.js';
 import type { RuntimeDataResolver } from '../runtime/runtime-data-resolver.js';
 import type { ImageModelLookup } from './impl/generate-image-tool.js';
-import type { WeixinMediaToolSupport, WeixinMediaUploadService, WeixinSendService } from './impl/wechat-tools.js';
 import type {
   FeishuChannelToolSupport, FeishuDocReader, FeishuGroupMediaLookup, FeishuMediaDownloader, FeishuMessageDetailFetcher,
-  FeishuMediaSendSupport,
 } from './impl/feishu-tools.js';
 import type { AgentDefinitionRegistry } from '../delegate/agent-definition-registry.js';
 import type { HarnessService } from '../core/harness-service.js';
@@ -44,10 +42,15 @@ import {
   CreateScheduledTaskTool, DeleteScheduledTaskTool, ListScheduledTasksTool, UpdateScheduledTaskTool,
   type SignalWatcherServiceRef,
 } from './impl/scheduled-task-tools.js';
-import { SendWechatFileTool, SendWechatImageTool } from './impl/wechat-tools.js';
-import { FeishuDownloadFileTool, ReadFeishuDocTool, SendFeishuFileTool, SendFeishuImageTool } from './impl/feishu-tools.js';
-import { SendDingtalkFileTool, SendDingtalkImageTool, type DingtalkMediaSendSupport } from './impl/dingtalk-tools.js';
+import { type WeixinMediaToolSupport, type WeixinMediaUploadService, type WeixinSendService } from './impl/wechat-tools.js';
+import { FeishuDownloadFileTool, ReadFeishuDocTool, type FeishuMediaSendSupport } from './impl/feishu-tools.js';
+import { type DingtalkMediaSendSupport } from './impl/dingtalk-tools.js';
 import type { SendBytesSupport } from './impl/send-file-bytes.js';
+import {
+  DingtalkSendStrategy, FeishuSendStrategy, SendFileTool, SendImageTool, WechatSendStrategy,
+  type SendDownloadLinkIssuer, type SendFileStore,
+} from './impl/send-media-tool.js';
+import type { LocalDeliveryFetchService } from '../local/delivery-fetch.service.js';
 import { createPageTools } from './impl/page-tools.js';
 import type { EmbedPageToolRegistry } from '../embed-page-tool-registry.js';
 import { McpCallTool, type McpToolCaller } from '../mcp/workingset/impl/mcp-call-tool.js';
@@ -88,9 +91,10 @@ export interface DefaultToolRegistryDeps {
   getUploadBaseUrl?: () => Promise<string>;
   /** servlet contextPath（默认 /api）：图片产物 image_url 派生静态 origin 用。 */
   uploadContextPath?: string;
-  weixinToolSupport: WeixinMediaToolSupport;
-  weixinUploadService: WeixinMediaUploadService;
-  weixinSendService: WeixinSendService;
+  /** 微信通道策略；测试装配可缺省（缺省时 send_* 不推微信）。 */
+  weixinToolSupport?: WeixinMediaToolSupport | null;
+  weixinUploadService?: WeixinMediaUploadService | null;
+  weixinSendService?: WeixinSendService | null;
   feishuToolSupport: FeishuChannelToolSupport;
   feishuDocReader: FeishuDocReader;
   feishuMediaDownloader: FeishuMediaDownloader;
@@ -101,6 +105,12 @@ export interface DefaultToolRegistryDeps {
   dingtalkMediaSendSupport: DingtalkMediaSendSupport;
   /** 外部发送工具的容器读字节支持（docker 模式下本地路径经容器读取，§5.8）。可选注入。 */
   sendBytesSupport?: SendBytesSupport | null;
+  /** LOCAL 发送字节委托读取；未装配时 LOCAL 本机路径发送直接失败。 */
+  localDeliveryFetchService?: LocalDeliveryFetchService | null;
+  /** 发送附件快照存储：本地 / 多云分流与插表在实现里。必填。 */
+  sendFileStore: SendFileStore;
+  /** 通道发送失败时的兜底下载链接签发；未注入 = 不给链接。 */
+  sendDownloadLink?: SendDownloadLinkIssuer | null;
   definitionRegistry: AgentDefinitionRegistry;
   harnessService: HarnessService;
   agentLoop: AgentLoop;
@@ -134,6 +144,27 @@ export interface DefaultToolRegistryDeps {
    */
   onFileChanged?: (absPath: string) => void;
   getSignalWatcherService?: SignalWatcherServiceRef;
+}
+
+
+/** 统一发送工具装配：快照存储必填，三个通道策略按支持对象是否齐全条件装配。 */
+function createSendMediaTools(deps: DefaultToolRegistryDeps): Tool[] {
+  const copyDeps = {
+    uploadDir: deps.uploadDir,
+    getUploadBaseUrl: deps.getUploadBaseUrl ?? (async () => ''),
+    uploadContextPath: deps.uploadContextPath,
+  };
+  const wechat = deps.weixinToolSupport != null && deps.weixinUploadService != null && deps.weixinSendService != null
+    ? new WechatSendStrategy(deps.weixinToolSupport, deps.weixinUploadService, deps.weixinSendService)
+    : null;
+  const feishu = deps.feishuMediaSendSupport != null ? new FeishuSendStrategy(deps.feishuMediaSendSupport) : null;
+  const dingtalk = deps.dingtalkMediaSendSupport != null ? new DingtalkSendStrategy(deps.dingtalkMediaSendSupport) : null;
+  const args = [
+    deps.pathSandbox, deps.sessionService, copyDeps, wechat, feishu, dingtalk,
+    deps.sendFileStore, deps.sendBytesSupport, deps.localDeliveryFetchService ?? null,
+    deps.sendDownloadLink ?? null,
+  ] as const;
+  return [new SendImageTool(...args), new SendFileTool(...args)];
 }
 
 /** Instantiates and registers all built-in tools (mirrors Spring Tool bean auto-registration). */
@@ -178,14 +209,11 @@ export function createDefaultToolRegistry(deps: DefaultToolRegistryDeps): ToolRe
     new ListScheduledTasksTool(deps.scheduledTaskService, deps.getSignalWatcherService),
     new UpdateScheduledTaskTool(deps.scheduledTaskService),
     new DeleteScheduledTaskTool(deps.scheduledTaskService),
-    new SendWechatImageTool(deps.pathSandbox, deps.weixinToolSupport, deps.weixinUploadService, deps.weixinSendService, deps.sendBytesSupport),
-    new SendWechatFileTool(deps.pathSandbox, deps.weixinToolSupport, deps.weixinUploadService, deps.weixinSendService, deps.sendBytesSupport),
     new ReadFeishuDocTool(deps.feishuToolSupport, deps.feishuDocReader),
     new FeishuDownloadFileTool(deps.feishuToolSupport, deps.feishuGroupMediaLookup, deps.feishuMediaDownloader, deps.feishuMaxInboundFileBytes, deps.feishuMessageDetailFetcher),
-    new SendFeishuImageTool(deps.pathSandbox, deps.feishuMediaSendSupport, deps.sendBytesSupport),
-    new SendFeishuFileTool(deps.pathSandbox, deps.feishuMediaSendSupport, deps.sendBytesSupport),
-    new SendDingtalkImageTool(deps.pathSandbox, deps.dingtalkMediaSendSupport, deps.sendBytesSupport),
-    new SendDingtalkFileTool(deps.pathSandbox, deps.dingtalkMediaSendSupport, deps.sendBytesSupport),
+    // 统一发送图片 / 文件：六个通道发送工具收编为 send_image / send_file，
+    // 通道推送逻辑移进策略（send-media-tool.ts）。
+    ...createSendMediaTools(deps),
     new SpawnSubagentTool(deps.backgroundSubagentManager, deps.definitionRegistry),
     new SubagentFollowupTool(deps.backgroundSubagentManager),
     new CheckSubagentTool(deps.backgroundSubagentManager),

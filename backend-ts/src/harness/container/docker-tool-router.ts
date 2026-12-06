@@ -3,6 +3,15 @@ import { newFrameId } from './runtime-channel-protocol.js';
 import type { RuntimeChannelServer } from './runtime-channel-server.js';
 import type { ContainerRegistry } from './container-registry.js';
 import type { SessionEnvelopeBuilder } from './session-envelope-builder.js';
+import { createWindowedReadStream, WINDOWED_READ_CHUNK_BYTES, WINDOWED_READ_WINDOW_SIZE } from '../streaming/windowed-pull-stream.js';
+import type { Readable } from 'node:stream';
+
+/** 单片读取超时：60 秒没有回片按失败处理（与执行端空闲回收同量级）。 */
+const READ_RANGE_TIMEOUT_MS = 60_000;
+/** 首帧（open）超时：旧容器镜像不认识 `read_bytes_range`，10 秒内收敛成「版本过旧」。 */
+const READ_OPEN_TIMEOUT_MS = 10_000;
+/** 整份 sha256 超时：1GB 顺序读 + 哈希，单片 60 秒不够。 */
+const READ_DIGEST_TIMEOUT_MS = 300_000;
 
 /**
  * docker 模式下必须进容器执行的工具（技术方案 §5.7.1）。
@@ -111,8 +120,13 @@ export class DockerToolRouter {
     return response.result ?? '';
   }
 
-  /** 外部发送工具的容器读字节链路（§5.8）。用户不走容器时返回 null。 */
-  async readBytes(input: { userId: number; agentId: number; sessionId: number | null; workspace: string | null; path: string; maxBytes: number }): Promise<Buffer | null> {
+  /**
+   * 外部发送工具的容器流式读取。用户不走容器时返回 null。首帧只打开句柄并拿
+   * size / mtimeMs，之后按 8 片窗口拉取；连接断开 / 流销毁时发关闭帧。
+   */
+  async openReadStream(input: {
+    userId: number; agentId: number; sessionId: number | null; workspace: string | null; path: string; maxBytes: number;
+  }): Promise<{ stream: Readable; size: number; digest: () => Promise<string>; close: () => void } | null> {
     if (!(await this.enabledFor(input.userId))) return null;
     const entry = await this.deps.containerRegistry.ensureRunning(input.userId, input.agentId, input.workspace);
     entry.lastUsedAtMs = Date.now();
@@ -121,19 +135,65 @@ export class DockerToolRouter {
     });
     const connection = this.deps.channelServer.getConnection(input.userId, input.agentId);
     if (!connection) throw new Error(`用户运行时容器未就绪（channel 未连接）: userId=${input.userId}, agentId=${input.agentId}`);
-    const id = newFrameId('bytes');
-    const response = await connection.request({
-      v: 1, type: 'read_bytes', id, path: input.path, maxBytes: input.maxBytes, envelope,
-    }, 120_000);
-    if (response.type !== 'read_bytes_result') {
-      throw new Error(`容器返回了意外的响应类型: ${response.type}`);
+    const streamId = newFrameId('bytes');
+    let opened: Awaited<ReturnType<typeof connection.request>>;
+    try {
+      opened = await connection.request({
+        v: 1, type: 'read_bytes_range', id: newFrameId('range'), streamId,
+        offset: 0, length: 0, path: input.path, maxBytes: input.maxBytes, envelope,
+      }, READ_OPEN_TIMEOUT_MS);
+    } catch (e) {
+      // 容器已在运行且通道已连接，10 秒不回帧基本只有一种原因：镜像里的执行端还没有该帧
+      throw new Error(`容器内执行端版本过旧，请重建容器后重试（${e instanceof Error ? e.message : String(e)}）`);
     }
-    // base64==null 才算失败：0 字节文件的合法编码就是空串 `''`，用 `!response.base64`
-    // 会把空文件误判成「读取失败」（与宿主机路径 readLocalBytes 对空文件正常返回不一致）。
-    if (!response.ok || response.base64 == null) {
-      throw new Error(response.error ?? '容器内文件读取失败');
+    if (opened.type !== 'read_bytes_range_result') {
+      throw new Error(`容器返回了意外的响应类型: ${opened.type}`);
     }
-    return Buffer.from(response.base64, 'base64');
+    if (!opened.ok) throw new Error(opened.error ?? '容器内文件读取失败');
+    const size = opened.size ?? 0;
+    const mtimeMs = opened.mtimeMs ?? 0;
+    const stream = createWindowedReadStream({
+      size,
+      chunkBytes: WINDOWED_READ_CHUNK_BYTES,
+      windowSize: WINDOWED_READ_WINDOW_SIZE,
+      read: async (offset, length) => {
+        const response = await connection.request({
+          v: 1, type: 'read_bytes_range', id: newFrameId('range'), streamId, offset, length,
+        }, READ_RANGE_TIMEOUT_MS);
+        if (response.type !== 'read_bytes_range_result') {
+          throw new Error(`容器返回了意外的响应类型: ${response.type}`);
+        }
+        if (!response.ok) throw new Error(response.error ?? '容器内文件读取失败');
+        if ((response.size ?? 0) !== size || (response.mtimeMs ?? 0) !== mtimeMs) {
+          throw new Error('文件在发送期间被修改，请重试');
+        }
+        return Buffer.from(response.data ?? '', 'base64');
+      },
+      onClose: () => {
+        connection.send({ v: 1, type: 'read_bytes_close', streamId });
+      },
+    });
+    /** 整份 sha256：正常读完后、关闭句柄前调用。 */
+    const digest = async (): Promise<string> => {
+      const response = await connection.request({
+        v: 1, type: 'read_bytes_range', id: newFrameId('range'), streamId,
+        offset: 0, length: 0, digest: true,
+      }, READ_DIGEST_TIMEOUT_MS);
+      if (response.type !== 'read_bytes_range_result') {
+        throw new Error(`容器返回了意外的响应类型: ${response.type}`);
+      }
+      if (!response.ok || typeof response.sha256 !== 'string') {
+        throw new Error(response.error ?? '容器内文件校验失败');
+      }
+      if ((response.size ?? 0) !== size || (response.mtimeMs ?? 0) !== mtimeMs) {
+        throw new Error('文件在发送期间被修改，请重试');
+      }
+      return response.sha256;
+    };
+    const close = (): void => {
+      connection.send({ v: 1, type: 'read_bytes_close', streamId });
+    };
+    return { stream, size, digest, close };
   }
 
   /** MCP stdio 在容器内的 connect（§5.10）。返回 listTools 的工具引用列表。 */

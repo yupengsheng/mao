@@ -155,6 +155,8 @@ import { registerTerminalRoutes } from './session/terminal.routes.js';
 import { WorkspaceWriteService } from './file/workspace-write.service.js';
 import { WorkspaceOverviewService } from './file/workspace-overview.service.js';
 import { registerFileRoutes } from './file/file.routes.js';
+import type { SendFileService } from './file/send-file.service.js';
+import type { SendDownloadTicketService } from './file/send-download-ticket.service.js';
 import { registerOssRoutes } from './oss/oss.routes.js';
 import { registerSkillBundleRoutes } from './skill/skill-bundle.routes.js';
 import { registerSkillRoutes } from './skill/skill.routes.js';
@@ -212,6 +214,8 @@ export interface RouteDeps {
 
   // agent
   fileService: FileService;
+  sendFileService: SendFileService;
+  sendDownloadTickets: SendDownloadTicketService;
   agentService: AgentService;
   experienceService: AgentExperienceService;
   experienceIndexService: ExperienceIndexService;
@@ -381,7 +385,8 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     httpToolValidator,
-    fileService, agentService, experienceService, experienceIndexService, suggestedQuestionService,
+    fileService, sendFileService, sendDownloadTickets,
+    agentService, experienceService, experienceIndexService, suggestedQuestionService,
     agentBundleService, sharedAgentService,
     mcpValidator,
     modelService,
@@ -665,7 +670,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     const workspaceWrite = new WorkspaceWriteService(pathSandbox, activityService);
     const workspaceOverviewService = new WorkspaceOverviewService(pathSandbox, sessionRepo);
     registerFileRoutes(api, {
-      fileService, sessionService, workspaceBrowseService: workspaceBrowse,
+      fileService, sessionService, sendFileService, sendDownloadTickets, workspaceBrowseService: workspaceBrowse,
       workspaceGitService: workspaceGit, gitCommitMessageService: gitCommitMsg,
       gitWriteOperationService: gitWrite, workspaceWriteService: workspaceWrite,
       workspaceOverviewService, pathSandbox,

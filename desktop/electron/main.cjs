@@ -15,6 +15,12 @@ const chatAttachment = require('./chatAttachment.cjs')
 const desktopPrefsLib = require('./desktopPrefs.cjs')
 const { createTray } = require('./tray.cjs')
 const { readFileBytes } = require('./localFileBytes.cjs')
+const {
+  openDeliveryFile,
+  readDeliveryChunk,
+  closeDeliveryFile,
+  digestDeliveryFile,
+} = require('./localDeliveryStream.cjs')
 
 
 app.setName('Mao')
@@ -2038,6 +2044,21 @@ ipcMain.handle('open-external', async (event, url) => {
   await shell.openExternal(parsed.toString())
 })
 
+// 大文件下载（2026-11-25 send_file 1GB D6 / R6）：票据 URL 直接交给 webContents 下载，
+// 不再 fetch 成 Blob 塞进页面内存，也不 window.open（setWindowOpenHandler 会交给系统浏览器，
+// 票据会落到外部浏览器）。默认走 Chromium 下载（弹保存框）。
+ipcMain.handle('download-url', (event, url) => {
+  if (typeof url !== 'string' || !url.trim()) {
+    throw new Error('URL is required')
+  }
+  const parsed = new URL(url)
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Unsupported download URL protocol')
+  }
+  event.sender.downloadURL(parsed.toString())
+  return true
+})
+
 ipcMain.handle('open-feishu-auth-window', async (event, payload) => {
   const authUrl = typeof payload === 'string' ? payload : payload?.authUrl
   const callbackPath = typeof payload === 'object' && payload?.callbackPath
@@ -2190,6 +2211,43 @@ ipcMain.handle('local-read-bytes', async (event, { path: filePath }) => {
   try {
     const resolvedPath = resolveWorkspacePath(filePath)
     return readFileBytes(resolvedPath)
+  } catch (e) {
+    return { error: e.message }
+  }
+})
+
+// delivery_read 委托读取（统一发送媒体方案 2026-11-18 §6.2；2026-11-25 send_file 1GB R2）：
+// send_image / send_file 在 LOCAL 会话读不到本机文件时由服务端发起。open 只校验路径 + stat
+// 并持有句柄，read 按 offset 读一片（512KB），digest 顺序求整份 sha256，close 释放；
+// 不再整份读入主进程内存。允许根只有本机会话 workspace（相对路径或 workspace 内绝对路径）。
+ipcMain.handle('local-delivery-open', async (event, { workspace, path: filePath, maxBytes }) => {
+  try {
+    return openDeliveryFile(workspace, filePath, maxBytes)
+  } catch (e) {
+    return { error: e.message }
+  }
+})
+
+ipcMain.handle('local-delivery-read', async (event, { openId, offset, length }) => {
+  try {
+    return readDeliveryChunk(openId, offset, length)
+  } catch (e) {
+    return { error: e.message }
+  }
+})
+
+ipcMain.handle('local-delivery-digest', async (event, { openId }) => {
+  try {
+    return await digestDeliveryFile(openId)
+  } catch (e) {
+    return { error: e.message }
+  }
+})
+
+ipcMain.handle('local-delivery-close', async (event, { openId }) => {
+  try {
+    closeDeliveryFile(openId)
+    return { ok: true }
   } catch (e) {
     return { error: e.message }
   }

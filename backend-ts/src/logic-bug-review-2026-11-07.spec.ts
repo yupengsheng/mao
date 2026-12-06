@@ -82,19 +82,30 @@ describe('BUG-2: 容器 read_bytes 对 0 字节文件误判失败', () => {
       inContainer: { shellSessions: 0, pendingTasks: 0, attachedTerminals: 0 },
       connectionDead: false, mountedPaths: new Set<string>(), sessionWorkspaces: [],
     }));
-    const request = vi.fn(async () => ({ v: 1, type: 'read_bytes_result', id: 'x', ok: true, base64: '' }));
+    const request = vi.fn(async (frame: { type: string; length?: number }) => {
+      if (frame.type === 'read_bytes_range' && frame.length === 0) {
+        return { v: 1, type: 'read_bytes_range_result', id: 'x', ok: true, data: '', size: 0, mtimeMs: 1 };
+      }
+      return { v: 1, type: 'read_bytes_range_result', id: 'x', ok: true, data: '', size: 0, mtimeMs: 1 };
+    });
     const router = new DockerToolRouter({
       containerRegistry: { ensureRunning } as never,
-      channelServer: { getConnection: () => ({ request }) } as never,
+      channelServer: { getConnection: () => ({ request, send: () => undefined }) } as never,
       envelopeBuilder: { build: async () => ({ userId: 7 }) } as never,
       runtimeModeLookup: { runtimeModeOf: async () => 'docker' },
       globalMode: async () => 'docker',
     });
-    const bytes = await router.readBytes({
+    const opened = await router.openReadStream({
       userId: 7, agentId: 5, sessionId: 11, workspace: null, path: 'chat-files/empty.txt', maxBytes: 1024,
     });
+    expect(opened).not.toBeNull();
+    expect(opened!.size).toBe(0);
+    const chunks: Buffer[] = [];
+    for await (const chunk of opened!.stream) chunks.push(chunk as Buffer);
+    const bytes = Buffer.concat(chunks);
+    await opened!.close?.();
     expect(bytes).toBeInstanceOf(Buffer);
-    expect(bytes!.length).toBe(0);
+    expect(bytes.length).toBe(0);
   });
 });
 

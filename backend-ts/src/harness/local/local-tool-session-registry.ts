@@ -10,10 +10,20 @@ import type { ApprovalHint } from '../approval/approval-hint.js';
  */
 export const LOCAL_CLIENT_OFFLINE_TOOL_ERROR = '本地执行端未连接，请确保桌面客户端正在运行';
 
+/** 本地执行端未连接时文件读取（file_fetch）的失败回执。与工具文案分开，图片下载场景用户可见。 */
+export const LOCAL_EXECUTOR_OFFLINE_FILE_ERROR = '本地执行端未连接，无法读取本地文件';
+/** 发送字节委托读取的离线文案：旧执行端静默忽略帧与真离线不可区分，合并成一句（§6.2 评审补充）。 */
+export const LOCAL_EXECUTOR_OFFLINE_DELIVERY_ERROR = '执行端不在线或版本过旧，无法读取本机文件';
+
 export interface PendingLocalToolRequest {
   requestId: string | null;
   future: Promise<string>;
   resolve: (v: string) => void;
+  /**
+   * 是否定向投递给绑定设备（true = 该设备的回包具有权威性；false = 用户级广播，
+   * 多个执行端都可能响应，错误回包要与成功回包竞争）。
+   */
+  directed: boolean;
 }
 
 /** 会话执行目标：userId + 绑定的执行端设备（deviceId 为 null = 未绑定，走用户级广播回退）。 */
@@ -23,8 +33,8 @@ export interface LocalToolTarget {
 }
 
 /**
- * LOCAL 会话的委托目标注册表。
- * - sessionToUser：会话归属；
+ * LOCAL 会话的委托目标注册表（技术方案 2026-11-05 §4.1-3）。
+ * - sessionToUser：会话归属（既有）；
  * - sessionToDevice：会话绑定的执行端设备 id（创建即定、不可改绑；空 = 未绑定）；
  * 两个映射都是进程内缓存，缓存未命中时以 DB 的 session.target_device_id 兜底；
  * 工具下发按绑定设备定向（sendToDevice），未绑定保持用户级广播（sendToLocalClients）。
@@ -86,7 +96,9 @@ export class LocalToolSessionRegistry {
     if (socket == null) return;
     for (const [sessionId, map] of [...this.pendingRequests]) {
       for (const [requestId, entry] of [...map]) {
-        if (entry.socket !== socket) continue;
+        // 按连接 id 比较：定向到已认领连接（delivery_read 的 read/digest）时只记了 id，
+        // 引用比较会让这些请求漏掉断线失败，白等到 60s / 300s 超时。
+        if (entry.socket == null || entry.socket.id !== socket.id) continue;
         map.delete(requestId);
         entry.resolve(JSON.stringify({ error: 'Device disconnected' }));
       }
@@ -164,6 +176,110 @@ export class LocalToolSessionRegistry {
     dangerReason: string | null,
     approvalHint: ApprovalHint | null = null,
   ): Promise<PendingLocalToolRequest> {
+    return this.dispatchRequest(
+      sessionId,
+      'tool_execute',
+      LOCAL_CLIENT_OFFLINE_TOOL_ERROR,
+      (requestId) => {
+        const payload: Record<string, unknown> = {
+          requestId,
+          toolName,
+          arguments: argumentsJson ?? '{}',
+          workspace: workspace ?? '',
+          needApproval,
+        };
+        if (dangerReason != null) payload.dangerReason = dangerReason;
+        // 「总是允许」hint（V135）：仅增量字段，旧壳忽略未知字段不受影响
+        if (approvalHint != null) payload.approvalHint = approvalHint;
+        return payload;
+      },
+    );
+  }
+
+  /**
+   * LOCAL 正文图片按需读取（方案 2026-11-18）：向绑定执行端下发 `file_fetch` 请求，
+   * 复用工具委托的全套簿记（requestId / pendingRequests / 投递落空立即报错 / 断线 failAll）。
+   * 结果分片经 `file_fetch_result` 回传，由 LocalFileFetchService 拼装后 completeToolRequest 回填。
+   * 与工具调用无关：无审批、无工具卡、不落库。
+   */
+  async sendFileRequest(
+    sessionId: number | null,
+    relativePath: string,
+    workspace: string | null | undefined,
+  ): Promise<PendingLocalToolRequest> {
+    return this.dispatchRequest(
+      sessionId,
+      'file_fetch',
+      LOCAL_EXECUTOR_OFFLINE_FILE_ERROR,
+      (requestId) => ({ requestId, path: relativePath, workspace: workspace ?? '' }),
+    );
+  }
+
+  /**
+   * LOCAL 发送字节委托读取（技术方案 2026-11-18-unified-send-media §6；
+   * 2026-11-25-send-file-1gb R2 改为服务端窗口拉取）：向绑定执行端下发 `delivery_read`
+   * 的 open / read / close 帧，复用工具委托的全套簿记（requestId / pendingRequests /
+   * 投递落空立即报错 / 断线 failAll）。与工具调用无关：无审批、无工具卡、不落库。
+   */
+  async sendDeliveryReadRequest(
+    sessionId: number,
+    payload: {
+      action: 'open' | 'read' | 'digest';
+      streamId: string;
+      path?: string;
+      workspace?: string;
+      offset?: number;
+      length?: number;
+      maxBytes?: number;
+    },
+    options: { socketId?: string | null } = {},
+  ): Promise<PendingLocalToolRequest> {
+    return this.dispatchRequest(
+      sessionId,
+      'delivery_read',
+      LOCAL_EXECUTOR_OFFLINE_DELIVERY_ERROR,
+      (requestId) => ({ requestId, ...payload }),
+      options.socketId ?? null,
+    );
+  }
+
+  /**
+   * 关闭帧：不登记 pending（响应无人等待）。
+   * 未绑定设备的会话在 open 成功后由某个执行端认领，这里必须定向发给同一条连接，
+   * 否则另一台在线设备收到一个它没有的 streamId（无害，但白跑一次磁盘/句柄检查）。
+   */
+  sendDeliveryClose(sessionId: number, streamId: string, socketId?: string | null): void {
+    void this.resolveTarget(sessionId).then((target) => {
+      if (target == null) return;
+      const event = wsEvent('delivery_read', sessionId, {
+        requestId: randomUUID(),
+        action: 'close',
+        streamId,
+      });
+      if (socketId != null && socketId !== '') {
+        if (this.streamingWsRegistry.sendToLocalSocket?.(target.userId, socketId, event) === true) return;
+      }
+      if (target.deviceId != null) this.streamingWsRegistry.sendToDevice(target.userId, target.deviceId, event);
+      else this.streamingWsRegistry.sendToLocalClients(target.userId, event);
+    }).catch(() => undefined);
+  }
+
+  /** 丢弃一个已不再等待的 pending 请求（首帧超时 / 调用方放弃）：避免表项滞留到断线。 */
+  dropToolRequest(sessionId: number, requestId: string): void {
+    this.pendingRequests.get(sessionId)?.delete(requestId);
+  }
+
+  /**
+   * 工具 / 文件读取委托的公共下发路径：目标解析 → 可达性判定 → requestId 簿记 →
+   * 定向（绑定设备）或用户级广播（未绑定）投递 → 投递落空立即回错。
+   */
+  private async dispatchRequest(
+    sessionId: number | null,
+    eventType: 'tool_execute' | 'file_fetch' | 'delivery_read',
+    offlineError: string,
+    buildPayload: (requestId: string) => Record<string, unknown>,
+    targetSocketId: string | null = null,
+  ): Promise<PendingLocalToolRequest> {
     const target = await this.resolveTarget(sessionId);
     const reachable = target != null && (target.deviceId != null
       ? this.streamingWsRegistry.hasDeviceConnection(target.userId, target.deviceId)
@@ -171,8 +287,9 @@ export class LocalToolSessionRegistry {
     if (target == null || !reachable) {
       return {
         requestId: null,
-        future: Promise.resolve(JSON.stringify({ error: LOCAL_CLIENT_OFFLINE_TOOL_ERROR })),
+        future: Promise.resolve(JSON.stringify({ error: offlineError })),
         resolve: () => {},
+        directed: false,
       };
     }
     const { userId, deviceId } = target;
@@ -181,9 +298,11 @@ export class LocalToolSessionRegistry {
     const future = new Promise<string>((r) => { resolve = r; });
     // 记录请求实际下发到的连接（定向投递时为当前执行连接）：连接断开时只失败它收到的请求；
     // 同设备其它连接上在途的请求不受影响（执行连接可能已交接给新连接，见 failAllForSocket）。
-    const dispatchedSocket = deviceId != null
-      ? this.streamingWsRegistry.getDeviceExecutorSocket?.(userId, deviceId) ?? null
-      : null;
+    const dispatchedSocket = targetSocketId != null
+      ? { id: targetSocketId }
+      : deviceId != null
+        ? this.streamingWsRegistry.getDeviceExecutorSocket?.(userId, deviceId) ?? null
+        : null;
     if (sessionId != null) {
       let map = this.pendingRequests.get(sessionId);
       if (!map) {
@@ -192,19 +311,18 @@ export class LocalToolSessionRegistry {
       }
       map.set(requestId, { resolve, socket: dispatchedSocket });
     }
-    const payload: Record<string, unknown> = {
-      requestId,
-      toolName,
-      arguments: argumentsJson ?? '{}',
-      workspace: workspace ?? '',
-      needApproval,
-    };
-    if (dangerReason != null) payload.dangerReason = dangerReason;
-    // 「总是允许」hint（V135）：仅增量字段，旧壳忽略未知字段不受影响
-    if (approvalHint != null) payload.approvalHint = approvalHint;
-    const event = wsEvent('tool_execute', sessionId, payload);
+    const event = wsEvent(eventType, sessionId, buildPayload(requestId));
     let delivered = true;
-    if (deviceId != null) {
+    if (targetSocketId != null) {
+      // 已认领的连接：只发给它。连接已断 = 这次拉取无法继续，调用方按「执行端不在线」收敛。
+      const sendToSocket = this.streamingWsRegistry.sendToLocalSocket;
+      if (sendToSocket != null) {
+        delivered = sendToSocket.call(this.streamingWsRegistry, userId, targetSocketId, event);
+      } else {
+        // 实现不提供按连接定向（测试桩 / 旧实现）：退回用户级广播，不能误判成执行端离线
+        this.streamingWsRegistry.sendToLocalClients(userId, event);
+      }
+    } else if (deviceId != null) {
       const dispatch = this.streamingWsRegistry.sendToDevice(userId, deviceId, event);
       // 定向投递零成功 = 该设备当前没有任何可写的执行连接（最后一条已半死）。
       // 以往这里静默放行，调用方只看到 isConnected=true 就开等，最终白等到 900s 超时。
@@ -215,14 +333,15 @@ export class LocalToolSessionRegistry {
     }
     if (!delivered) {
       if (sessionId != null) this.pendingRequests.get(sessionId)?.delete(requestId);
-      harnessLog('warn', `Local tool dispatch delivered to nobody: session=${sessionId}, device=${deviceId}`);
+      harnessLog('warn', `Local dispatch delivered to nobody: type=${eventType}, session=${sessionId}, device=${deviceId}`);
       return {
         requestId: null,
-        future: Promise.resolve(JSON.stringify({ error: LOCAL_CLIENT_OFFLINE_TOOL_ERROR })),
+        future: Promise.resolve(JSON.stringify({ error: offlineError })),
         resolve: () => {},
+        directed: false,
       };
     }
-    return { requestId, future, resolve };
+    return { requestId, future, resolve, directed: deviceId != null };
   }
 
   completeToolRequest(sessionId: number, requestId: string, result: string): void {

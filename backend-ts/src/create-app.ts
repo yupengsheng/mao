@@ -99,6 +99,8 @@ import { InboxService } from './inbox/inbox.service.js';
 import { InboxCleanupScheduler, type InboxCleanupStore } from './inbox/inbox.cleanup.js';
 import { EnvironmentInfoProvider } from './harness/core/environment-info-provider.js';
 import { FileEntityRepository, FileService } from './file/file.service.js';
+import { SendFileEntityRepository, SendFileService } from './file/send-file.service.js';
+import { SendDownloadTicketService } from './file/send-download-ticket.service.js';
 import { WorkspaceBrowseService } from './file/workspace-browse.service.js';
 import { WorkspaceGitService } from './file/workspace-git.service.js';
 import { GitWriteOperationService } from './file/git-write-operation.service.js';
@@ -149,6 +151,7 @@ import { ShellSessionManager, OutputManager } from './harness/shell/shell-sessio
 import { SessionTodoMapper } from './harness/todo/session-todo.mapper.js';
 import { LocalSkillRegistry } from './harness/skill/local-skill-registry.js';
 import { LocalToolSessionRegistry } from './harness/local/local-tool-session-registry.js';
+import { LocalDeliveryFetchService } from './harness/local/delivery-fetch.service.js';
 import { LocalToolExecutor } from './harness/local/local-tool-executor.js';
 import { AgentDefinitionRegistry } from './harness/delegate/agent-definition-registry.js';
 import { SubagentExecutionMapper } from './harness/delegate/subagent-execution.mapper.js';
@@ -214,7 +217,7 @@ import {
   downloadFeishuMediaBuffer,
   dataUriOf,
 } from './feishu-media.js';
-import { createPlatformQueueRelay, expandHome, parseSqlTimeMs, resolveShareDir, runtimeSessionCleanup } from './app-utils.js';
+import { createPlatformQueueRelay, expandHome, parseSqlTimeMs, resolveSendDir, resolveShareDir, runtimeSessionCleanup } from './app-utils.js';
 import { registerAllRoutes } from './app-routes.js';
 import { registerAppHooks } from './app-hooks.js';
 import { assembleContainerRuntime } from './app-container-runtime.js';
@@ -312,6 +315,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   await app.register(multipart, { limits: { fileSize: multipartLimitMb * 1024 * 1024, files: 500 } });
   const uploadDir = resolve(expandHome(cfg.app.file.uploadDir));
   mkdirSync(uploadDir, { recursive: true });
+  // 发送附件快照根：与 uploadDir 平级，不挂进 Nginx、不进容器挂载清单。
+  // resolveSendDir 对「落在 uploadDir 之内」启动即拒——那种配置会让本该鉴权下载的
+  // 快照变成 /uploads/ 免鉴权公开 + 容器可改写。
+  const sendDir = resolveSendDir(cfg.app.file.sendDir, uploadDir);
+  mkdirSync(sendDir, { recursive: true });
   // share 根（MAO_SHARE_DIR）：与 uploadDir 同口径启动兜底创建，保证容器挂载前
   // 宿主机源目录存在且属主与后端运行用户一致（docker -v 对缺失源会自动建空目录，
   // 但属主可能是 root）。
@@ -686,6 +694,20 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
 
   const fileRepo = new FileEntityRepository(db);
   const fileService = new FileService(fileRepo, uploadDir, async () => (await settingService.getUploadConfig()).maxSizeMb);
+  // 发送附件快照：本地写 sendDir，云模式按 upload.storageMode PUT 到私有前缀
+  // send-files/，下载由服务端代读。
+  const sendFileService = new SendFileService(
+    new SendFileEntityRepository(db),
+    sendDir,
+    () => settingService.getUploadConfig(),
+    async () => ({
+      oss: await settingService.getOssConfig(),
+      cos: await settingService.getCosConfig(),
+      obs: await settingService.getObsConfig(),
+    }),
+  );
+  // 快照下载票据：与 JWT 同源密钥派生的 HMAC，无状态、不入库。
+  const sendDownloadTickets = new SendDownloadTicketService(cfg.jwt.secret);
   const workspaceBrowse = new WorkspaceBrowseService(pathSandbox);
   const workspaceGit = new WorkspaceGitService(pathSandbox);
 
@@ -845,6 +867,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     wsRegistry, resolveEmbedPageToolTimeoutMs(cfg.app.harness.embedPageToolTimeoutSeconds),
   );
   const localToolSessions = new LocalToolSessionRegistry(wsRegistry, sessionMap);
+  const localDeliveryFetchService = new LocalDeliveryFetchService(localToolSessions);
   // 通知渠道与开放接口（触发器/订阅 secret）共用的 AES-GCM 密文工具（APP_NOTIFICATION_WEBHOOK_SECRET）
   const notifCipher = new WebhookSecretCipher(cfg.app.taskNotification.secretKey);
   // 开放接口出站订阅（P3）：先于 inboxService 构造，question.pending 分发经 InboxService
@@ -1005,7 +1028,9 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     sessionSvc, sessionMap, shellManager, outputManager, backgroundTasks, gitTokenResolver, jwt,
     userRepo, ecpInjector, larkUatInjector, settingService, runtimeResolver, modelService,
     wechatBridges, feishuMessageService, feishuMessageRepository, getFeishuClient,
-    sendBytesBridge, dingtalkMediaHolder, definitionRegistry, holder, subagentMapper,
+    sendBytesBridge, sendFileStore: sendFileService,
+    localDeliveryFetchService, sendDownloadTickets,
+    dingtalkMediaHolder, definitionRegistry, holder, subagentMapper,
     localToolSessions, visibility, backgroundSubagentManager,
     messageRepo, compactionSvc, embedPageToolRegistry, mcpToolsRegistry, routingMcpClient,
     httpToolService, httpApiExecutor, llmAdapter, promptEngine, contextManager,
@@ -1178,7 +1203,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     authService, feishu, ecpAuth, userService, userRepo, permissionService,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
-    fileService, agentService, experienceService, experienceIndexService, suggestedQuestionService,
+    fileService, sendFileService, sendDownloadTickets,
+    agentService, experienceService, experienceIndexService, suggestedQuestionService,
     agentBundleService, sharedAgentService,
     mcpValidator, httpToolValidator,
     modelService,

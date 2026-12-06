@@ -242,8 +242,11 @@ export class RuntimeAgent {
       case 'tool_call':
         void this.handleToolCall(frame.id, frame.tool, frame.args, frame.envelope);
         break;
-      case 'read_bytes':
-        this.handleReadBytes(frame.id, frame.path, frame.maxBytes, frame.envelope);
+      case 'read_bytes_range':
+        void this.handleReadBytesRange(frame);
+        break;
+      case 'read_bytes_close':
+        this.executor.closeReadStream(frame.streamId);
         break;
       case 'mcp_connect':
         void this.handleMcpConnect(frame.id, frame.sessionId, frame.server, frame.env, frame.envelope);
@@ -308,12 +311,25 @@ export class RuntimeAgent {
     }
   }
 
-  private handleReadBytes(id: string, filePath: string, maxBytes: number, envelope: RuntimeEnvelope): void {
-    const outcome = this.executor.handleReadBytes(filePath, maxBytes, envelope);
+  /** 外部发送工具的按区间读取：单片 512KB，不再整份读入。 */
+  private async handleReadBytesRange(frame: Extract<RuntimeRequestFrame, { type: 'read_bytes_range' }>): Promise<void> {
+    const outcome = await this.executor.handleReadBytesRange({
+      streamId: frame.streamId,
+      offset: frame.offset,
+      length: frame.length,
+      path: frame.path,
+      maxBytes: frame.maxBytes,
+      envelope: frame.envelope,
+      digest: frame.digest,
+    });
     if (outcome.ok) {
-      this.send({ v: 1, type: 'read_bytes_result', id, ok: true, base64: outcome.base64 });
+      this.send({
+        v: 1, type: 'read_bytes_range_result', id: frame.id, ok: true,
+        data: outcome.data, size: outcome.size, mtimeMs: outcome.mtimeMs,
+        ...(outcome.sha256 != null ? { sha256: outcome.sha256 } : {}),
+      });
     } else {
-      this.send({ v: 1, type: 'read_bytes_result', id, ok: false, error: outcome.error });
+      this.send({ v: 1, type: 'read_bytes_range_result', id: frame.id, ok: false, error: outcome.error });
     }
   }
 

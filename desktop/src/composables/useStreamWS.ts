@@ -16,6 +16,7 @@ import { ensureDesktopShellBridgeFromWs } from './useDesktopShell'
 import { setupTrayActivity } from './useTrayActivity'
 import { resolveFileChangeWorkspace } from '../utils/file-change-workspace'
 import { getToolInputPreview } from '../utils/toolDisplay'
+import { handleDeliveryRead } from '../utils/delivery-fetch'
 import { decodeBrowserFrameBinary, type BrowserQualityControl, type BrowserQualityLevel } from '@mao/contracts'
 import {
   clearApprovalVoted,
@@ -1483,6 +1484,22 @@ export function useStreamWS() {
             })
         }
         // Non-Electron clients (browser tabs) silently ignore — let Electron handle it
+        break
+      }
+
+      case 'delivery_read': {
+        // LOCAL 发送字节委托读取（2026-11-25 send_file 1GB R2）：服务端按区间拉取，
+        // open / read / digest / close 四段。浏览器标签页不会收到该帧，保留 electronAPI 存在性守卫。
+        // fire-and-forget：单片读取不得阻塞同连接后续帧。
+        if (!sessionId || !data) break
+        if (typeof window === 'undefined' || !(window as any).electronAPI?.localDeliveryOpen) break
+        void handleDeliveryRead(data, Number(sessionId), {
+          open: (payload) => (window as any).electronAPI.localDeliveryOpen(payload),
+          read: (payload) => (window as any).electronAPI.localDeliveryRead(payload),
+          digest: (payload) => (window as any).electronAPI.localDeliveryDigest(payload),
+          close: (payload) => (window as any).electronAPI.localDeliveryClose(payload),
+          send: sendReliable,
+        })
         break
       }
 

@@ -1,3 +1,5 @@
+import type { DeliveryRef } from '@mao/contracts'
+
 export interface ToolCall {
   id: string
   name: string
@@ -71,6 +73,26 @@ export interface Citation {
   n: number
   url: string
   title: string
+}
+
+/**
+ * 发送媒体投递（统一发送媒体方案 2026-11-18 D5/D6；活引用 2026-11-20 §4.1；快照 2026-11-24 D3）：
+ * send_image / send_file 工具结果里的 delivery，从本轮工具调用收集后画在该轮回复下方。
+ * 形态：url 指向既有 uploads 产物（形态 B，存量）、ref 为工作区活引用（仅存量消息）、
+ * ref 为发送时快照 id（新发送默认，消费端拼带鉴权的 send-download）。url 与 ref 二者有其一。
+ */
+export interface SendDelivery {
+  kind: 'image' | 'file'
+  /** 形态 B：uploads 绝对地址（存量消息）。ref 形态为 undefined。 */
+  url?: string
+  /**
+   * `workspace`：会话工作区活引用，**仅存量消息**（新发送不再写出）；
+   * `send-file`：发送时另存的快照 id，渲染期拼 `/files/send-download?id=…&token=…`。
+   */
+  ref?: DeliveryRef
+  mime?: string
+  bytes?: number
+  filename: string
 }
 
 export interface ChatMessage {

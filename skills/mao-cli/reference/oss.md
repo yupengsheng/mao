@@ -76,3 +76,4 @@ mao upload-config get --json
 - STS 凭证含敏感信息，勿写入日志或提交到仓库
 - 实际直传 OSS 的 SDK 调用不在本 CLI 范围内；本命令只负责取票
 - OSS 与上传配置 0.0.82 起在管理后台「系统设置 → 文件与存储」维护（凭证 AES 加密、支持试签测试），环境变量仅在升级首次启动时自动导入
+- **发送附件快照的私有前缀 `send-files/` 必须不可公开读**：`send_image` / `send_file` 发送时会把字节 PUT 到该前缀，下载由服务端签短时 GET 代读，云地址不进消息 JSON。若桶策略是整桶 public-read，私有前缀名存实亡——必须把策略改成前缀级（OSS / COS / OBS 的 `GetObject` 放行 `uploads/*`、拒绝 `send-files/*`）。未确认之前，云模式下的发送会整体失败并返回「对象存储不可用 / 写入失败」，不会退回公开 URL

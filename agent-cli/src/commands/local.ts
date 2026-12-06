@@ -11,6 +11,8 @@ import { CliError, EXIT } from '../util/exit-codes';
 /** 不按 sessionId 过滤、直接交给唯一 LocalExecutor 的事件。 */
 export const DAEMON_ROUTED_EVENTS = new Set([
   'tool_execute',
+  // 发送字节的委托读取（delivery_read）：只读工作区文件、失败显式回包，不进审批也不进工具时间线
+  'delivery_read',
   'skill_sync_required',
   'mcp_sync_required',
   'tool_approval_resolved',

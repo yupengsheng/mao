@@ -160,6 +160,15 @@ export interface WsHandlerDeps {
     completeToolRequest(sessionId: number, requestId: string, result: string): void;
     completeToolRequestError(sessionId: number, requestId: string, error: string): void;
   };
+  /** LOCAL 发送字节委托读取：执行端按区间回包，状态机在 LocalDeliveryFetchService。 */
+  localDeliveryFetchService: {
+    handleResult(
+      sessionId: number,
+      requestId: string,
+      frame: { ok?: unknown; data?: unknown; size?: unknown; mtimeMs?: unknown; sha256?: unknown; error?: unknown },
+      socketId?: string | null,
+    ): void;
+  };
   askUserQuestionsRegistry: {
     failAllForSession(sessionId: number): void;
     getPendingForSession(sessionId: number): Array<{ requestId: string; questions: unknown[]; metadata?: unknown }>;
@@ -749,6 +758,7 @@ export class StreamingWsHandler {
       case 'mcp_tools_report': await this.handleMcpToolsReport(userId, root); break;
       case 'tool_result': await this.handleToolResult(userId, root); break;
       case 'tool_error': await this.handleToolError(userId, root); break;
+      case 'delivery_read_result': await this.handleDeliveryReadResult(session, userId, root); break;
       case 'page_tool_result': await this.handlePageToolResult(session, userId, root); break;
       case 'tool_approval': await this.handleToolApproval(session, userId, root); break;
       case 'ask_user_questions_result': await this.handleAskUserQuestionsResult(userId, root); break;
@@ -1686,6 +1696,22 @@ export class StreamingWsHandler {
     if (sessionId == null || requestId == null) return;
     if (!(await this.requireOwnedSession(userId, sessionId))) return;
     this.deps.localToolSessionRegistry.completeToolRequestError(sessionId, requestId, error);
+  }
+
+  /** LOCAL 发送字节委托读取（2026-11-25 R2）：执行端按区间回包，状态机由 LocalDeliveryFetchService 负责。 */
+  private async handleDeliveryReadResult(session: WsSocket, userId: number, root: Record<string, unknown>): Promise<void> {
+    const sessionId = this.getLong(root, 'sessionId');
+    const requestId = typeof root.requestId === 'string' ? root.requestId : null;
+    if (sessionId == null || requestId == null) return;
+    if (!(await this.requireOwnedSession(userId, sessionId))) return;
+    this.deps.localDeliveryFetchService.handleResult(sessionId, requestId, {
+      ok: root.ok,
+      data: root.data,
+      size: root.size,
+      mtimeMs: root.mtimeMs,
+      sha256: root.sha256,
+      error: root.error,
+    }, session.id);
   }
 
   private async handleAskUserQuestionsResult(userId: number, root: Record<string, unknown>): Promise<void> {
