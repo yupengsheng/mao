@@ -89,6 +89,9 @@
       :context-window="inspectorContextWindow"
       :view-type="inspectorViewType"
       :model-id="inspectorModelId"
+      :is-new-task="isNewTaskMode"
+      :workspace-mode="newTaskWorkspaceMode"
+      :git-clone-url="newTaskGitCloneUrl"
       :list-mode="listMode"
       @toggle-panel="toggleRight"
       @todo-update="handleTodoUpdate"
@@ -148,6 +151,7 @@ import { getToken } from '../../utils/auth-storage'
 import { nowDateTime } from '../../utils/datetime'
 import { cloudProjectKeyForNewTask, newTaskWorkspaceFromSession, newTaskWorkspacePrefill } from '../../utils/cloud-project'
 import { resolveInspectorTarget, type InspectorTarget, type InspectorViewType } from '../../utils/inspector-target'
+import { shouldApplyFetchedSideTaskAgent } from '../../utils/side-task-agent'
 import { api, fetchWorkspaceOverview } from '../../api'
 import TaskIndexPanel from '../../components/task/TaskIndexPanel.vue'
 import TaskInspector from '../../components/task/TaskInspector.vue'
@@ -560,7 +564,7 @@ const inspectorContextWindow = computed(() => {
 // 右侧边栏智能体：边路任务展示自己的绑定，主会话与子代理视图仍用主会话的。
 // 子代理不提供切换，这里不改它的展示来源。
 const inspectorAgentId = computed(() => {
-  if (isNewTaskMode.value) return null
+  if (isNewTaskMode.value) return newTaskAgentId.value
   if (inspectorViewType.value === 'side_task') {
     const sid = inspectorSubSessionId.value
     const item = sid != null ? sideTasks.value.find(t => t.id === sid) : undefined
@@ -569,7 +573,11 @@ const inspectorAgentId = computed(() => {
   return agentId.value || null
 })
 const inspectorAgentName = computed(() => {
-  if (isNewTaskMode.value) return ''
+  if (isNewTaskMode.value) {
+    const id = newTaskAgentId.value
+    if (!id) return ''
+    return agentStore.getAgentById(id)?.name || ''
+  }
   if (inspectorViewType.value === 'side_task') {
     const sid = inspectorSubSessionId.value
     const item = sid != null ? sideTasks.value.find(t => t.id === sid) : undefined
@@ -580,6 +588,7 @@ const inspectorAgentName = computed(() => {
 
 // 右侧边栏模型：子会话优先使用自己的 modelId，避免上下文是否已回填影响模型解析。
 const inspectorModelId = computed<number | undefined>(() => {
+  if (isNewTaskMode.value) return newTaskModelId.value
   if (inspectorViewType.value === 'chat') return undefined
   const sid = inspectorSubSessionId.value
   if (sid == null) return undefined
@@ -611,10 +620,6 @@ function ensureInspectorMeta(sid: string, viewType: 'side_task' | 'subagent', pa
   const existing = pendingInspectorMeta.get(sid)
   if (existing) return existing
   const p = (async () => {
-    const numAtRequest = Number(sid)
-    const agentAtRequest = viewType === 'side_task'
-      ? sessionStore.getSideTasks(parentId).find(t => t.id === numAtRequest)?.agentId
-      : undefined
     try {
       const { data: meta } = await api.get(`/sessions/${sid}`)
       // 补拉可能读到执行启动前的旧 phase（IDLE）：WS 已登记实时 phase 时不得回退，
@@ -641,12 +646,14 @@ function ensureInspectorMeta(sid: string, viewType: 'side_task' | 'subagent', pa
           )
         }
         if (meta?.agentId != null) {
-          // 请求在途时用户可能已经切过智能体，迟到的详情不能把新绑定盖回去。
+          // 列表上已是另一个 id：请求在途时用户换过智能体，迟到的详情不能盖回去。
+          // 列表上没有绑定：进设置再回来时整表替换会把 agentId 丢掉，详情仍要写回。
+          const incomingAgentId = String(meta.agentId)
           const agentNow = sessionStore.getSideTasks(parentId).find(t => t.id === num)?.agentId
-          if (agentNow === agentAtRequest) {
+          if (shouldApplyFetchedSideTaskAgent(agentNow, incomingAgentId)) {
             sessionStore.updateSideTaskAgent(
               num,
-              String(meta.agentId),
+              incomingAgentId,
               typeof meta.agentName === 'string' ? meta.agentName : undefined,
             )
           }
@@ -1417,23 +1424,13 @@ async function loadSession(sid: string) {
   // 激活态读一次，边路任务与子代理两个还原块共用（两者都按 sideSessionId 锚定）
   const persistedActive = getPersistedActiveTab(sid)
   try {
-    // recursive=1：检查器平铺主会话全部后代边路任务；Tab 恢复过滤回直接子级口径
-    const res = await api.get(`/sessions/${sid}/side-tasks`, { params: { recursive: 1 } })
+    // 走 store 刷新（recursive=1，并保留 agentId / 已补拉的名称）。
+    // 手动整表替换会丢掉这两项。边路检查器只认列表上的绑定；
+    // 进设置再回来时详情补拉可能已经记过「已拉过」，绑定被清掉后不再补，智能体模块就空了。
+    // 失败时保留现有缓存：这里再清空会把返回前还在的绑定一起抹掉。
+    await sessionStore.refreshSideTasks(sid)
     if (gen !== loadGeneration) return
-    const sideTasksData = res?.data
-    const items = Array.isArray(sideTasksData)
-      ? sideTasksData.map((st: { id: number; title: string; modelId?: number; parentSessionId?: number; permissionLevel?: string; phase?: string; createdAt?: string; unread?: boolean }) => ({
-          id: st.id,
-          title: st.title || '任务',
-          modelId: st.modelId,
-          parentSessionId: st.parentSessionId,
-          permissionLevel: st.permissionLevel,
-          phase: (st.phase || 'IDLE') as TaskPhase,
-          createdAt: st.createdAt,
-          unread: st.unread,
-        }))
-      : []
-    sessionStore.setSideTasks(sid, items)
+    const items = sessionStore.getSideTasks(sid)
     // Tab 恢复维持直接子级口径：深层任务的 Tab 刷新后不自动重建，从检查器列表重新打开。
     // 唯一例外是「上次正停在其上」的那个（持久化激活态指向它）：不重建的话
     // restoreActiveTab 找不到目标，退出重开只能停在主会话，还得手动点一次边栏标题。
@@ -1450,7 +1447,6 @@ async function loadSession(sid: string) {
     }
   } catch (e) {
     console.warn('[side-task] Failed to restore side task tabs:', e)
-    sessionStore.setSideTasks(sid, [])
   }
 
   // Restore subagent list (tabs opened on demand / via live event)

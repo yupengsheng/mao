@@ -185,11 +185,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ackDesktopNotificationClick: () => ipcRenderer.invoke('desktop-notification-click-ack'),
   onDesktopNotifyResult: (callback) => onIpc('desktop-notify-result', callback),
   desktopBadge: (count) => ipcRenderer.invoke('desktop-badge', { count }),
+  /** 有任务在跑时菜单栏羽毛切到金色书写动画，全部停下后回到单色剪影 */
+  desktopTrayActivity: (active) => ipcRenderer.invoke('desktop-tray-activity', !!active),
+  /** 羽毛旁的未读完成数，以及单击菜单里的最近会话 */
+  desktopTrayMenu: (payload) => ipcRenderer.invoke('desktop-tray-menu', payload),
   desktopPrefsGet: () => ipcRenderer.invoke('desktop-prefs-get'),
   desktopPrefsSet: (patch) => ipcRenderer.invoke('desktop-prefs-set', patch),
   getDeviceInfo: () => ipcRenderer.invoke('device-info-get'),
   desktopShortcutSet: (accel) => ipcRenderer.invoke('desktop-shortcut-set', accel),
   onDesktopShortcutFailed: (callback) => onIpc('desktop-shortcut-failed', callback),
   onTrayNewTask: (callback) => onIpc('tray-new-task', callback),
+  onTrayOpenSession: (callback) => onIpc('tray-open-session', callback),
   onTrayFirstCloseHint: (callback) => onIpc('tray-first-close-hint', callback),
 })

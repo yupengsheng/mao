@@ -3,6 +3,8 @@ import { ElMessage } from 'element-plus'
 /**
  * 桌面壳事件桥接（P2/P3）：主进程 → 渲染层的单向事件。
  * - `tray-new-task`：托盘「新建任务」→ 复用既有入口（Home + newTask=1 路由，TaskView 自行进入新建态）
+ * - `tray-open-session`：托盘菜单点最近会话 / 未读边路任务 → 唤起窗口 + 跳到对应会话
+ *   （边路任务带 parentSessionId：先开父会话再开边路 Tab）
  * - `tray-first-close-hint`：首次关窗隐藏到托盘的一次性提示（主进程 trayHintShown 持久化，只发一次）
  * - `desktop-shortcut-failed`：全局快捷键注册失败（被占用 / 格式非法）→ 设置页外也能看到红字提示
  *
@@ -31,6 +33,28 @@ function ensureDesktopShellBridge(): void {
         // 推到 Home + newTask=1：TaskView 路由监听据此进入新建任务态（复用既有入口）；
         // 已在目标路由时 push 为冗余导航（no-op），无副作用
         await router.push({ name: 'Home', query: { [NEW_TASK_QUERY]: '1' } })
+      })()
+    })
+  }
+
+  if (typeof api.onTrayOpenSession === 'function') {
+    api.onTrayOpenSession((payload: { sessionId?: string; parentSessionId?: string | null; title?: string }) => {
+      const sessionId = payload?.sessionId
+      if (sessionId == null || sessionId === '') return
+      void (async () => {
+        const { default: router } = await import('../router')
+        const parentSessionId = payload.parentSessionId ? String(payload.parentSessionId) : ''
+        if (parentSessionId) {
+          // 边路任务：先打开父会话，再把边路任务作为中心 Tab 打开
+          const { openSideTaskTabFor } = await import('./useCenterTabs')
+          await router.push(`/tasks/${parentSessionId}`).catch(() => undefined)
+          const sideId = Number(sessionId)
+          if (Number.isFinite(sideId) && sideId > 0) {
+            openSideTaskTabFor(parentSessionId, sideId, payload.title || '任务')
+          }
+          return
+        }
+        await router.push(`/tasks/${sessionId}`).catch(() => undefined)
       })()
     })
   }

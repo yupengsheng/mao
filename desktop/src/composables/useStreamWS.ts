@@ -13,6 +13,7 @@ import { getLocalDeviceInfo } from '../utils/device-info'
 import { updateSideTaskTabTitleFor } from './useCenterTabs'
 import { notifyInboxSystemUpdate, setupDesktopNotifyBridge } from './useInboxSystemNotify'
 import { ensureDesktopShellBridgeFromWs } from './useDesktopShell'
+import { setupTrayActivity } from './useTrayActivity'
 import { resolveFileChangeWorkspace } from '../utils/file-change-workspace'
 import { getToolInputPreview } from '../utils/toolDisplay'
 import { decodeBrowserFrameBinary, type BrowserQualityControl, type BrowserQualityLevel } from '@mao/contracts'
@@ -388,7 +389,12 @@ export function useStreamWS() {
         // 通知点击桥接尽早注册（幂等）：等首条 inbox_updated 再注册会丢掉这期间
         // 对通知中心里旧通知的点击（主进程立即派发时渲染层还没有监听）。注册时
         // 会顺带 consume 主进程积存的点击深链，覆盖本连接建立前的点击。
-        if (isElectronClient()) setupDesktopNotifyBridge()
+        if (isElectronClient()) {
+          setupDesktopNotifyBridge()
+          // 托盘活动态（书写动画 / 未读数字 / 最近会话菜单）同样尽早注册：
+          // 连接前就已在跑的会话也要立刻反映到菜单栏
+          setupTrayActivity()
+        }
       }
 
       socket.onmessage = (event) => {

@@ -109,11 +109,39 @@ vi.mock('../../composables/useModelContext', () => ({
   useModelContext: () => ({ maxTokens: ref(200000) }),
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
-
 vi.mock('element-plus', () => ({
   ElMessage: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() },
   ElTooltip: defineComponent({ render() { return h('div', this.$slots.default?.() ?? []) } }),
 }))
+
+// 智能体展示替身：只渲染稳定标记，用来验证新建态确实用了输入区的当前选择、且不能切换。
+vi.mock('../agent/AgentBadge.vue', async () => {
+  const { defineComponent: def, h: hn } = await import('vue')
+  return {
+    default: def({
+      name: 'AgentBadgeStub',
+      props: {
+        agentId: { type: String, default: '' },
+        agentName: { type: String, default: '' },
+      },
+      render() {
+        return hn('span', { class: 'agent-badge-stub' }, `AGENT:${this.agentId}:${this.agentName}`)
+      },
+    }),
+  }
+})
+vi.mock('../chat/AgentSwitcher.vue', async () => {
+  const { defineComponent: def, h: hn } = await import('vue')
+  return {
+    default: def({
+      name: 'AgentSwitcherStub',
+      props: { agentId: { type: String, default: '' } },
+      render() {
+        return hn('div', { class: 'agent-switcher-stub' }, ['SWITCHER', this.$slots.default?.()])
+      },
+    }),
+  }
+})
 
 // 环境变量抽屉替身：真实抽屉把内容挂到 body teleport 且内部要打接口，这里退化成
 // 「打开即渲染一段可见标记」的普通组件，用来验证入口点击真的打开了抽屉、且带对了参数。
@@ -145,7 +173,14 @@ vi.mock('./TodoChecklist.vue', () => ({
   },
 }))
 vi.mock('./SideTaskList.vue', () => ({ default: { render: () => null } }))
-vi.mock('./SubagentList.vue', () => ({ default: { render: () => null } }))
+vi.mock('./SubagentList.vue', () => ({
+  default: {
+    setup(_: unknown, { expose }: { expose: (exposed: { updateOverflowHint: () => void }) => void }) {
+      expose({ updateOverflowHint: () => {} })
+      return () => null
+    },
+  },
+}))
 vi.mock('./GitChangeList.vue', () => ({ default: { render: () => null } }))
 vi.mock('../file-browser/FileTree.vue', () => ({ default: { render: () => null } }))
 
@@ -250,6 +285,15 @@ function mountInspector(
     gitProvider?: object | null
     /** 覆盖默认水位；传 null 表示该视图没有自身上下文数据 */
     contextWindow?: ContextWindowInfo | null
+    /** 新建会话占位态（尚无会话 id） */
+    isNewTask?: boolean
+    agentId?: string
+    agentName?: string
+    projectKey?: string
+    workspace?: string
+    workspaceMode?: string
+    gitCloneUrl?: string
+    sessionId?: string
   } = {},
 ) {
   const sid = ref('11')
@@ -269,8 +313,17 @@ function mountInspector(
   const Host = defineComponent({
     render: () => h(ClientInspector as never, {
       title: 'T', phase: opts.phase ?? 'COMPLETED', panelCollapsed: false, fileProvider: null,
-      sessionId: sid.value, contextWindow: contextWindow.value,
-      executionMode: opts.executionMode ?? 'CLOUD', workspace: '/ws', gitProvider: opts.gitProvider ?? null,
+      sessionId: opts.sessionId !== undefined ? opts.sessionId : sid.value,
+      contextWindow: contextWindow.value,
+      executionMode: opts.executionMode ?? 'CLOUD',
+      workspace: opts.workspace !== undefined ? opts.workspace : '/ws',
+      projectKey: opts.projectKey,
+      workspaceMode: opts.workspaceMode,
+      gitCloneUrl: opts.gitCloneUrl,
+      isNewTask: opts.isNewTask,
+      agentId: opts.agentId,
+      agentName: opts.agentName,
+      gitProvider: opts.gitProvider ?? null,
       viewType: opts.viewType,
       onOpenTrace: (emittedSid: string) => { traceOpens.value++; traceOpens.sid = emittedSid },
     } as never),
@@ -608,5 +661,65 @@ describe('TaskInspector 会话 ID 行：展示与复制（0.0.346）', () => {
     m.sid.value = ''
     await flush()
     expect(m.pageText()).not.toContain('会话 #')
+  })
+})
+
+describe('TaskInspector 新建会话占位', () => {
+  it('状态为空闲、上下文为 0%，智能体和工作区跟随当前选择，且都不可点进轨迹或抽屉', async () => {
+    const m = mountInspector([], {
+      viewType: 'chat',
+      phase: 'IDLE',
+      isNewTask: true,
+      sessionId: '',
+      workspace: '',
+      projectKey: 'mao',
+      agentId: '7',
+      agentName: '氛围编程',
+      contextWindow: null,
+    })
+    await flush()
+
+    const text = m.pageText()
+    expect(text).toContain('空闲')
+    expect(text).toContain('上下文 0%')
+    expect(text).toContain('AGENT:7:氛围编程')
+    expect(text).toContain('智能体')
+    expect(text).toContain('工作区')
+    expect(text).toContain('mao')
+    expect(m.buttonTexts().some(t => t.includes('空闲') || t.includes('上下文'))).toBe(false)
+    expect(text).not.toContain('环境变量')
+    expect(text).not.toContain('SWITCHER')
+  })
+
+  it('本地目录与 Git 地址按输入区同一口径显示', async () => {
+    const local = mountInspector([], {
+      phase: 'IDLE',
+      isNewTask: true,
+      sessionId: '',
+      executionMode: 'LOCAL',
+      workspace: '/Users/me/projects/mao',
+      contextWindow: null,
+    })
+    await flush()
+    expect(local.pageText()).toContain('mao')
+    expect(local.pageText()).not.toContain('/Users/me/projects/mao')
+
+    const git = mountInspector([], {
+      phase: 'IDLE',
+      isNewTask: true,
+      sessionId: '',
+      workspace: '',
+      workspaceMode: 'git',
+      gitCloneUrl: '',
+      contextWindow: null,
+    })
+    await flush()
+    expect(git.pageText()).toContain('Git 地址')
+  })
+
+  it('TaskView 把新建态的选择传给检查器', () => {
+    const src = readFileSync(new URL('../../views/task/TaskView.vue', import.meta.url), 'utf8')
+    expect(src).toContain(':is-new-task="isNewTaskMode"')
+    expect(src).toContain('if (isNewTaskMode.value) return newTaskAgentId.value')
   })
 })

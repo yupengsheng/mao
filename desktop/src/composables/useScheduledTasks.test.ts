@@ -15,7 +15,12 @@ vi.mock('../api', () => ({
 }))
 
 import { api } from '../api'
-import { useScheduledTasks } from './useScheduledTasks'
+import {
+  reactivationFeedback,
+  scheduledTaskBucket,
+  statusToggleFeedback,
+  useScheduledTasks,
+} from './useScheduledTasks'
 import type { ScheduledTask } from './useScheduledTasks'
 import type { ScheduledTaskEditFields } from '../utils/scheduledTaskEdit'
 
@@ -32,6 +37,162 @@ const EDIT_FIELDS: ScheduledTaskEditFields = {
   name: '改过的名字', cronExpression: '0 0 8 * * ?', prompt: '新的提示词',
   once: false, retryMax: 2, retryIntervalMinutes: 5, missedPolicy: 'RUN_ONCE',
 }
+
+describe('scheduledTaskBucket', () => {
+  it('未完结且 ACTIVE 归启用中', () => {
+    expect(scheduledTaskBucket({ finished: 0, status: 'ACTIVE' })).toBe('enabled')
+  })
+
+  it('未完结且 PAUSED 归已暂停，不进启用中', () => {
+    expect(scheduledTaskBucket({ finished: 0, status: 'PAUSED' })).toBe('paused')
+  })
+
+  it('完结优先于启停', () => {
+    expect(scheduledTaskBucket({ finished: 1, status: 'ACTIVE' })).toBe('finished')
+    expect(scheduledTaskBucket({ finished: 1, status: 'PAUSED' })).toBe('finished')
+  })
+
+  it('finished 为布尔时同样判定', () => {
+    expect(scheduledTaskBucket({ finished: true as unknown as number, status: 'ACTIVE' })).toBe('finished')
+    expect(scheduledTaskBucket({ finished: false as unknown as number, status: 'PAUSED' })).toBe('paused')
+  })
+})
+
+describe('statusToggleFeedback', () => {
+  it('从已暂停重新启用时切到启用中', () => {
+    expect(statusToggleFeedback('paused', 'ACTIVE')).toEqual({
+      tab: 'enabled',
+      message: '任务已启用，已切换到启用中',
+    })
+  })
+
+  it('已在启用中时再启用不切 Tab', () => {
+    expect(statusToggleFeedback('enabled', 'ACTIVE')).toEqual({ tab: null, message: null })
+  })
+
+  it('在启用中暂停时留在当前列表，并说明去向', () => {
+    expect(statusToggleFeedback('enabled', 'PAUSED')).toEqual({
+      tab: null,
+      message: '已暂停，可在「已暂停」查看',
+    })
+  })
+
+  it('在已完结档暂停不提示', () => {
+    expect(statusToggleFeedback('finished', 'PAUSED')).toEqual({ tab: null, message: null })
+  })
+})
+
+describe('reactivationFeedback', () => {
+  it('重新排期后仍启用则切到启用中', () => {
+    expect(reactivationFeedback({ finished: 0, status: 'ACTIVE' })).toEqual({
+      tab: 'enabled',
+      message: '任务已重新激活，已切换到启用中',
+    })
+  })
+
+  it('重新排期后仍暂停则切到已暂停', () => {
+    expect(reactivationFeedback({ finished: 0, status: 'PAUSED' })).toEqual({
+      tab: 'paused',
+      message: '任务已重新激活，已切换到已暂停',
+    })
+  })
+})
+
+describe('useScheduledTasks 三档分组', () => {
+  it('暂停任务不出现在启用中，已完结不论启停都进已完结', async () => {
+    const enabled = { ...BASE_TASK, id: 1, status: 'ACTIVE', finished: 0 }
+    const paused = { ...BASE_TASK, id: 2, status: 'PAUSED', finished: 0, name: '暂停的' }
+    const finished = { ...BASE_TASK, id: 3, status: 'ACTIVE', finished: 1, name: '完结的' }
+    const finishedPaused = { ...BASE_TASK, id: 4, status: 'PAUSED', finished: 1, name: '完结且停' }
+    vi.mocked(api.get).mockResolvedValueOnce({
+      code: 0,
+      data: [enabled, paused, finished, finishedPaused],
+    } as never)
+    const { fetchTasks, enabledTasks, pausedTasks, finishedTasks } = useScheduledTasks()
+    await fetchTasks()
+
+    expect(enabledTasks.value.map(t => t.id)).toEqual([1])
+    expect(pausedTasks.value.map(t => t.id)).toEqual([2])
+    expect(finishedTasks.value.map(t => t.id)).toEqual([3, 4])
+    expect(enabledTasks.value.length + pausedTasks.value.length + finishedTasks.value.length).toBe(4)
+  })
+})
+
+describe('useScheduledTasks.toggleStatus', () => {
+  it('暂停成功把 status 改成 PAUSED 并返回 true', async () => {
+    vi.mocked(api.put).mockResolvedValueOnce({ code: 0, data: {} } as never)
+    const task = { ...BASE_TASK, status: 'ACTIVE' }
+    const { toggleStatus } = useScheduledTasks()
+
+    await expect(toggleStatus(task)).resolves.toBe(true)
+    expect(task.status).toBe('PAUSED')
+    expect(api.put).toHaveBeenCalledWith('/scheduled-tasks/1', { status: 'PAUSED' })
+  })
+
+  it('失败不改 status 并返回 false', async () => {
+    vi.mocked(api.put).mockRejectedValueOnce(new Error('保存失败'))
+    const task = { ...BASE_TASK, status: 'PAUSED' }
+    const { toggleStatus } = useScheduledTasks()
+
+    await expect(toggleStatus(task)).resolves.toBe(false)
+    expect(task.status).toBe('PAUSED')
+  })
+
+  it('同一任务请求未完成时再次调用返回 false，不发第二次请求', async () => {
+    vi.mocked(api.put).mockClear()
+    let release!: () => void
+    const hang = new Promise<void>((resolve) => { release = resolve })
+    vi.mocked(api.put).mockReturnValueOnce(hang as never)
+    const task = { ...BASE_TASK, status: 'ACTIVE' }
+    const { toggleStatus, togglingIds } = useScheduledTasks()
+
+    const first = toggleStatus(task)
+    await expect(toggleStatus(task)).resolves.toBe(false)
+    expect(api.put).toHaveBeenCalledTimes(1)
+    expect(togglingIds.value.has(1)).toBe(true)
+
+    release()
+    await expect(first).resolves.toBe(true)
+    expect(task.status).toBe('PAUSED')
+    expect(togglingIds.value.has(1)).toBe(false)
+  })
+
+  it('切换状态后启用中 / 已暂停分组即时互换，无需整表重载', async () => {
+    const task = { ...BASE_TASK, id: 2, status: 'PAUSED', finished: 0 }
+    vi.mocked(api.get).mockResolvedValueOnce({ code: 0, data: [task] } as never)
+    vi.mocked(api.put).mockResolvedValue({ code: 0, data: {} } as never)
+    const { tasks, fetchTasks, toggleStatus, enabledTasks, pausedTasks } = useScheduledTasks()
+    await fetchTasks()
+    expect(pausedTasks.value.map(t => t.id)).toEqual([2])
+    expect(enabledTasks.value).toEqual([])
+
+    // 列表行是 reactive 代理，切换后 computed 立即重算；用的就是列表里的那一行，不重新拉取。
+    const row = tasks.value[0]
+    await toggleStatus(row)
+    expect(row.status).toBe('ACTIVE')
+    expect(enabledTasks.value.map(t => t.id)).toEqual([2])
+    expect(pausedTasks.value).toEqual([])
+
+    await toggleStatus(row)
+    expect(row.status).toBe('PAUSED')
+    expect(pausedTasks.value.map(t => t.id)).toEqual([2])
+    expect(enabledTasks.value).toEqual([])
+  })
+})
+
+describe('useScheduledTasks.runNow', () => {
+  it('成功后只提交执行，不整表重载', async () => {
+    const task = { ...BASE_TASK }
+    vi.mocked(api.get).mockClear()
+    vi.mocked(api.post).mockResolvedValueOnce({ code: 0, data: null } as never)
+    const { runNow, runningIds } = useScheduledTasks()
+
+    await expect(runNow(task)).resolves.toBe(true)
+    expect(api.post).toHaveBeenCalledWith('/scheduled-tasks/1/run')
+    expect(api.get).not.toHaveBeenCalled()
+    expect(runningIds.value.has(1)).toBe(false)
+  })
+})
 
 describe('useScheduledTasks.statusLabel', () => {
   it('CANCELLED 显示「取消」而不是 "-"', () => {

@@ -49,9 +49,48 @@ const togglingIds = ref<Set<number>>(new Set())
 /** 立即执行请求 in-flight 的任务 id 集合，防连点。 */
 const runningIds = ref<Set<number>>(new Set())
 
-// 进行中 / 已完结 分组
-const activeTasks = computed(() => tasks.value.filter(t => !t.finished))
-const finishedTasks = computed(() => tasks.value.filter(t => t.finished))
+export type ScheduledTaskBucket = 'enabled' | 'paused' | 'finished'
+
+/**
+ * 列表三档。完结优先于启停：已完结任务开关已禁用，不再按 ACTIVE/PAUSED 拆开。
+ * 未完结且不是 ACTIVE（含 PAUSED，以及意外状态）归「已暂停」，避免和仍会触发的任务混在一档。
+ */
+export function scheduledTaskBucket(task: Pick<ScheduledTask, 'finished' | 'status'>): ScheduledTaskBucket {
+  if (Number(task.finished) === 1) return 'finished'
+  return task.status === 'ACTIVE' ? 'enabled' : 'paused'
+}
+
+/**
+ * 启停成功后的列表反馈。
+ * 重新启用且当前不在「启用中」时跟着任务切过去，否则行会从「已暂停」消失。
+ * 暂停不切走：用户多半还要处理同一列表里的其它启用任务，只说明任务去了哪。
+ */
+export function statusToggleFeedback(
+  fromTab: ScheduledTaskBucket,
+  nextStatus: string,
+): { tab: ScheduledTaskBucket | null; message: string | null } {
+  if (nextStatus === 'ACTIVE') {
+    if (fromTab === 'enabled') return { tab: null, message: null }
+    return { tab: 'enabled', message: '任务已启用，已切换到启用中' }
+  }
+  if (fromTab === 'enabled') return { tab: null, message: '已暂停，可在「已暂停」查看' }
+  return { tab: null, message: null }
+}
+
+/** 完结任务保存后重新排期：按保存后的启停切到对应档，避免停在「已完结」看着任务消失。 */
+export function reactivationFeedback(
+  task: Pick<ScheduledTask, 'finished' | 'status'>,
+): { tab: 'enabled' | 'paused'; message: string } {
+  const paused = scheduledTaskBucket(task) === 'paused'
+  return {
+    tab: paused ? 'paused' : 'enabled',
+    message: paused ? '任务已重新激活，已切换到已暂停' : '任务已重新激活，已切换到启用中',
+  }
+}
+
+const enabledTasks = computed(() => tasks.value.filter(t => scheduledTaskBucket(t) === 'enabled'))
+const pausedTasks = computed(() => tasks.value.filter(t => scheduledTaskBucket(t) === 'paused'))
+const finishedTasks = computed(() => tasks.value.filter(t => scheduledTaskBucket(t) === 'finished'))
 
 export function useScheduledTasks() {
 
@@ -67,8 +106,9 @@ export function useScheduledTasks() {
     }
   }
 
-  async function toggleStatus(task: ScheduledTask) {
-    if (togglingIds.value.has(task.id)) return
+  /** 成功返回 true。失败或同一任务仍在请求中返回 false，调用方不要据此切 Tab。 */
+  async function toggleStatus(task: ScheduledTask): Promise<boolean> {
+    if (togglingIds.value.has(task.id)) return false
     const newStatus = task.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE'
     const next = new Set(togglingIds.value)
     next.add(task.id)
@@ -76,8 +116,10 @@ export function useScheduledTasks() {
     try {
       await api.put(`/scheduled-tasks/${task.id}`, { status: newStatus })
       task.status = newStatus
+      return true
     } catch {
       // interceptor handles toast
+      return false
     } finally {
       const settled = new Set(togglingIds.value)
       settled.delete(task.id)
@@ -109,23 +151,24 @@ export function useScheduledTasks() {
     }
   }
 
-  /** 手动立即执行一次；成功后刷新列表和已展开的运行历史。 */
-  async function runNow(id: number): Promise<boolean> {
-    if (runningIds.value.has(id)) return false
+  /**
+   * 手动立即执行一次（后端不改下次触发计划）。成功后不整表重载：列表行由调用方
+   * 展开「最近运行」时按任务 id 局部刷新，避免三档分组因整表重拉而闪烁。
+   */
+  async function runNow(task: ScheduledTask): Promise<boolean> {
+    if (runningIds.value.has(task.id)) return false
     const next = new Set(runningIds.value)
-    next.add(id)
+    next.add(task.id)
     runningIds.value = next
     try {
-      await api.post(`/scheduled-tasks/${id}/run`)
-      await fetchTasks()
-      if (runsByTask.value[id] != null) await fetchRuns(id)
+      await api.post(`/scheduled-tasks/${task.id}/run`)
       return true
     } catch {
       // interceptor handles toast
       return false
     } finally {
       const settled = new Set(runningIds.value)
-      settled.delete(id)
+      settled.delete(task.id)
       runningIds.value = settled
     }
   }
@@ -236,7 +279,8 @@ export function useScheduledTasks() {
 
   return {
     tasks,
-    activeTasks,
+    enabledTasks,
+    pausedTasks,
     finishedTasks,
     loading,
     togglingIds,

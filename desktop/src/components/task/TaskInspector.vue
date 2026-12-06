@@ -68,7 +68,7 @@
               {{ phaseLabel }}
             </button>
           </el-tooltip>
-          <span v-else class="phase-badge" :class="phaseClass">
+          <span v-else class="phase-badge" :class="[phaseClass, { 'is-placeholder': showIdlePlaceholder }]">
             <span v-if="phase === 'RUNNING'" class="phase-spinner"></span>
             {{ phaseLabel }}
           </span>
@@ -90,6 +90,15 @@
             :show-after="300"
           >
             <span class="context-badge is-readonly">{{ `上下文 ${contextDisplay}` }}</span>
+          </el-tooltip>
+          <!-- 新建会话尚无水位：占位 0%，没有会话可开抽屉 -->
+          <el-tooltip
+            v-else-if="showNewTaskContextBadge"
+            content="尚未开始，上下文占用为 0"
+            placement="top"
+            :show-after="300"
+          >
+            <span class="context-badge is-readonly">上下文 0%</span>
           </el-tooltip>
         </div>
         <!-- 会话 ID：排障时向管理员提供精确会话；跟随当前展示对象（主会话 / 边路 / 子代理） -->
@@ -129,9 +138,9 @@
         />
       </div>
 
-      <div v-if="workspace || showEnvVarsEntry" class="inspector-section">
+      <div v-if="showWorkspaceSection" class="inspector-section">
         <h4 class="section-title">工作区</h4>
-        <div v-if="workspace || executionMode === 'CLOUD'" class="task-workspace-row">
+        <div v-if="workspace || executionMode === 'CLOUD' || isNewTask" class="task-workspace-row">
           <el-icon class="workspace-icon"><FolderOpened /></el-icon>
           <span
             class="workspace-path-wrap"
@@ -224,9 +233,14 @@
       </div>
 
       <div class="inspector-section">
-        <h4 class="section-title">子代理</h4>
+        <div class="section-header">
+          <h4 class="section-title">子代理</h4>
+          <span v-if="subagents && subagents.length > 0" class="section-count">{{ subagents.length }}</span>
+        </div>
         <SubagentList
+          ref="subagentList"
           :tasks="subagents"
+          :active-id="activeSubagentId"
           @open-subagent="handleOpenSubagent"
         />
       </div>
@@ -430,7 +444,7 @@ import { useStreamWS } from '../../composables/useStreamWS'
 import { getSessionCompaction } from '../../api'
 import type { SessionCompactionSummary } from '../../api'
 import type { GitChangedFile, GitOperationType } from '../../types/git'
-import { cloudWorkspaceIndicator } from '../../utils/cloud-project'
+import { cloudWorkspaceIndicator, extractGitRepoSlug, isChannelWorkspacePath, workspaceTailLabel } from '../../utils/cloud-project'
 import type { WorkspacePathChange } from '../../utils/workspace-tab-paths'
 import { copyText } from '../../utils/clipboard'
 import { useSessionStore } from '../../stores/session'
@@ -457,6 +471,10 @@ const props = defineProps<{
   viewType?: 'chat' | 'side_task' | 'subagent'
   /** 当前展示会话的模型 id（上下文占比分母优先使用，缺失回退主会话模型） */
   modelId?: number
+  /** 新建会话：尚无会话 id，状态 / 上下文 / 智能体 / 工作区用输入区的当前选择占位 */
+  isNewTask?: boolean
+  workspaceMode?: string
+  gitCloneUrl?: string
 }>()
 
 const emit = defineEmits<{
@@ -479,9 +497,9 @@ const emit = defineEmits<{
 
 const sessionStore = useSessionStore()
 
-/** 主会话和当前边路任务可以换智能体；子代理只读。 */
+/** 主会话和当前边路任务可以换智能体；子代理只读。新建会话还没有会话，只展示输入区的选择。 */
 const canSwitchAgent = computed(() =>
-  (props.viewType === 'chat' || props.viewType === 'side_task') && !!props.agentId,
+  !props.isNewTask && (props.viewType === 'chat' || props.viewType === 'side_task') && !!props.agentId,
 )
 
 // Get current session's modelId — 子会话场景优先使用 TaskView 传入的 modelId
@@ -499,10 +517,24 @@ const inspectorActiveTab = ref<'workspace' | 'filetree' | 'git'>('workspace')
 const contextDrawerOpen = ref(false)
 /** 进度列表的自动跟随入口（页签切回任务时重算，见下方 watch）。 */
 const todoChecklist = ref<{ revealFocus: () => void } | null>(null)
+/** 子代理列表的溢出渐隐重算入口（页签切回任务时重算）。 */
+const subagentList = ref<{ updateOverflowHint: () => void } | null>(null)
+
+/** 当前中心区正在查看的子代理会话 ID（仅 subagent 视图有效，供子代理列表高亮选中态）。 */
+const activeSubagentId = computed<number | null>(() => {
+  if (props.viewType !== 'subagent' || !props.sessionId) return null
+  const n = Number(props.sessionId)
+  return Number.isFinite(n) ? n : null
+})
 
 // 环境变量入口：仅 CLOUD 会话（LOCAL 用本机环境，不注入）且有会话 id 时可查看/维护。
 // effective-env 按会话归属鉴权，占位态（新建任务 / 占位边路 Tab）拿不到 id，不露入口。
 const showEnvVarsEntry = computed(() => props.executionMode === 'CLOUD' && !!props.sessionId)
+
+/** 新建会话没有工作区路径、也没有环境变量入口，仍要展示输入区当前选择。 */
+const showWorkspaceSection = computed(() =>
+  !!props.isNewTask || !!props.workspace || showEnvVarsEntry.value,
+)
 const envDrawerVisible = ref(false)
 const envVarsSessionId = computed(() => {
   const sid = props.sessionId
@@ -802,7 +834,10 @@ watch(() => props.sessionId, () => {
 watch(inspectorActiveTab, (tab) => {
   if (tab === 'workspace') {
     // 文件 / Git 页签隐藏期间列表尺寸为 0，切回任务页签时重新跟随当前任务并重算渐隐。
-    void nextTick(() => todoChecklist.value?.revealFocus())
+    void nextTick(() => {
+      todoChecklist.value?.revealFocus()
+      subagentList.value?.updateOverflowHint()
+    })
   }
   if (tab === 'git') {
     // 方案5：切 Tab 只刷新选中仓库明细，不重复扫描仓库列表（挂载/手动/阶段结束才全量）
@@ -930,7 +965,7 @@ const phaseLabel = computed(() => {
     case 'COMPLETED': return '已完成'
     case 'FAILED': return '失败'
     case 'CANCELLED': return '已取消'
-    default: return ''
+    default: return props.isNewTask ? '空闲' : ''
   }
 })
 
@@ -947,9 +982,34 @@ const phaseClass = computed(() => {
   }
 })
 
+/** 已有会话的空闲态继续隐藏徽标（尚无 run，没有轨迹可点）。新建会话要露出「空闲」占位。 */
+const showIdlePlaceholder = computed(() => !!props.isNewTask && phaseClass.value === 'idle')
+
 const displayTitle = computed(() => props.title || '新任务')
 
 const workspaceLabel = computed(() => {
+  if (props.isNewTask) {
+    // 与输入区工作区芯片同一口径：选中哪个就显示哪个。
+    if (props.executionMode === 'LOCAL') {
+      if (!props.workspace) return '选择目录'
+      const parts = props.workspace.replace(/\\/g, '/').split('/').filter(Boolean)
+      return parts[parts.length - 1] || props.workspace
+    }
+    if (props.workspaceMode === 'git') {
+      return extractGitRepoSlug(props.gitCloneUrl || '') || (props.gitCloneUrl ? 'Git 仓库' : 'Git 地址')
+    }
+    if (props.workspace) {
+      if (isChannelWorkspacePath(props.workspace)) {
+        return cloudWorkspaceIndicator('CLOUD', props.workspace, undefined) || workspaceTailLabel(props.workspace)
+      }
+      return workspaceTailLabel(props.workspace)
+    }
+    return cloudWorkspaceIndicator('CLOUD', props.workspace, undefined, {
+      draftProjectKey: props.projectKey,
+      workspaceMode: props.workspaceMode,
+      gitCloneUrl: props.gitCloneUrl,
+    }) || '工作区'
+  }
   if (props.executionMode === 'CLOUD') {
     // 话题多会话下 sessionTitle 是话题标题而非群名，工作区标签不读会话标题。
     return cloudWorkspaceIndicator(props.executionMode, props.workspace, props.projectKey)
@@ -1022,6 +1082,8 @@ const contextTooltip = computed(() => {
 const showSubagentContextBadge = computed(
   () => props.viewType === 'subagent' && !!props.sessionId && !!contextDisplay.value,
 )
+
+const showNewTaskContextBadge = computed(() => !!props.isNewTask && props.viewType !== 'subagent')
 
 const panelEl = ref<HTMLElement | null>(null)
 const panelWidth = ref<number | null>(null)
@@ -1129,6 +1191,26 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .inspector-section {
   margin-bottom: 20px;
+}
+
+.section-header {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.section-header .section-title {
+  margin: 0;
+}
+
+.section-count {
+  color: var(--aw-ink-muted-48);
+  font-family: var(--aw-font-mono);
+  font-size: var(--aw-text-fine);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .section-title {
@@ -1646,6 +1728,12 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   display: none;
 }
 
+.phase-badge.idle.is-placeholder {
+  display: inline-flex;
+  color: var(--aw-ink-muted-48);
+  background: rgba(0, 0, 0, 0.04);
+}
+
 .phase-spinner {
   width: 10px;
   height: 10px;
@@ -1734,6 +1822,10 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 [data-theme="dark"] .phase-badge.cancelled {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="dark"] .phase-badge.idle.is-placeholder {
   background: rgba(255, 255, 255, 0.06);
 }
 

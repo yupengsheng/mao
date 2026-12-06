@@ -59,8 +59,8 @@ test('回归2：退出模式下窗口销毁重建后，新窗口最小化仍刷�
   w2.minimize()
   assert.equal(w2.isVisible(), false)
   assert.equal(h.trayMenuLabel(), '显示主窗', '窗口不可见时托盘文案应为「显示主窗」')
-  h.tray().click()
-  assert.equal(w2.isVisible(), true, '文案为「显示主窗」时点击应把窗口显示出来')
+  h.tray().menuTemplate.find((i) => i.label === '显示主窗').click()
+  assert.equal(w2.isVisible(), true, '文案为「显示主窗」时点菜单项应把窗口显示出来')
   assert.equal(h.trayMenuLabel(), '隐藏主窗', '点击后文案翻回「隐藏主窗」')
 })
 
@@ -82,7 +82,7 @@ test('回归4：退出模式关窗销毁后托盘文案翻「显示主窗」，�
     h.trayMenuLabel(), '显示主窗',
     '窗口销毁后文案应翻为「显示主窗」（修复前停留在「隐藏主窗」，与动作相反）'
   )
-  h.tray().click()
+  h.tray().menuTemplate.find((i) => i.label === '显示主窗').click()
   await h.tick() // 新窗口等 ready-to-show 才 show
   assert.equal(h.win().isDestroyed(), false, '点击后重建窗口')
   assert.equal(h.win().isVisible(), true)
@@ -225,14 +225,17 @@ test('基线：托盘退出走 app.quit + before-quit 全量清理', async () =>
   assert.equal(h.win().isDestroyed(), true, 'quitting 后 close 不再被拦截')
 })
 
-test('基线：托盘单击切换显示/隐藏且文案跟随刷新', async () => {
+test('基线：托盘单击弹出菜单，菜单项切换显示/隐藏且文案跟随刷新', async () => {
   const h = await loadMain({})
   const w = h.win()
   assert.equal(w.isVisible(), true)
   h.tray().click()
+  assert.equal(w.isVisible(), true, '单击只弹菜单，不直接隐藏窗口')
+  assert.equal(h.tray().popups, 1)
+  h.tray().menuTemplate.find((i) => i.label === '隐藏主窗').click()
   assert.equal(w.isVisible(), false)
   assert.equal(h.trayMenuLabel(), '显示主窗')
-  h.tray().click()
+  h.tray().menuTemplate.find((i) => i.label === '显示主窗').click()
   assert.equal(w.isVisible(), true)
   assert.equal(h.trayMenuLabel(), '隐藏主窗')
 })
@@ -243,6 +246,73 @@ test('基线：托盘「新建任务」先唤起窗口再发事件', async () =>
   h.tray().menuTemplate.find((i) => i.label === '新建任务').click()
   assert.equal(h.win().isVisible(), true)
   assert.equal(h.state.sent.filter((s) => s.channel === 'tray-new-task').length, 1)
+})
+
+// ─── 托盘菜单：最近会话 / 未读数 / 书写动画 ───
+
+test('托盘菜单列出最近会话，未读完成数显示在图标旁', async () => {
+  const h = await loadMain({ platform: 'darwin' })
+  h.win().hide()
+  await h.invoke('desktop-tray-menu', {
+    unreadCount: 2,
+    sessions: [
+      { id: '9', title: '部署 App 登录接口', unread: true },
+      { id: '8', title: '已经看过的会话' },
+      { id: '', title: '空 id 丢掉' },
+    ],
+  })
+  assert.equal(h.tray().title, '2')
+  assert.equal(h.tray().menuTemplate[0].label, '未读')
+  assert.equal(h.tray().menuTemplate[0].enabled, false)
+  const item = h.tray().menuTemplate.find((i) => i.label === '部署 App 登录接口')
+  assert.ok(item)
+  assert.equal(h.tray().menuTemplate.some((i) => i.label === '空 id 丢掉'), false)
+  item.click()
+  assert.equal(h.win().isVisible(), true)
+  const opened = h.state.sent.filter((s) => s.channel === 'tray-open-session')
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0].data.sessionId, '9')
+  assert.equal(opened[0].data.parentSessionId, null)
+  await h.invoke('desktop-tray-menu', { unreadCount: 0, sessions: [] })
+  assert.equal(h.tray().title, '')
+})
+
+test('托盘菜单里的未读边路任务带上父会话 id，点击后渲染层能开边路 Tab', async () => {
+  const h = await loadMain({})
+  await h.invoke('desktop-tray-menu', {
+    unreadCount: 1,
+    sessions: [{ id: '12', title: '边路任务', unread: true, parentSessionId: '7' }],
+  })
+  const item = h.tray().menuTemplate.find((i) => i.label === '边路任务')
+  assert.ok(item)
+  item.click()
+  const opened = h.state.sent.filter((s) => s.channel === 'tray-open-session')
+  assert.equal(opened.length, 1)
+  assert.deepEqual(opened[0].data, { sessionId: '12', parentSessionId: '7', title: '边路任务' })
+})
+
+test('有任务在跑时托盘换成书写帧，停下后回到空闲图标', async () => {
+  const h = await loadMain({ platform: 'darwin' })
+  const tray = h.tray()
+  assert.equal(tray.imageSets || 0, 0)
+  await h.invoke('desktop-tray-activity', true)
+  assert.equal(tray.imageSets, 1)
+  const runningIcon = tray.icon
+  await h.invoke('desktop-tray-activity', true)
+  assert.equal(tray.imageSets, 1, '重复上报运行中不重启动画')
+  await h.invoke('desktop-tray-activity', false)
+  assert.equal(tray.imageSets, 2)
+  assert.notEqual(tray.icon, runningIcon)
+})
+
+test('非 macOS 没有书写帧，任务运行也不切图标', async () => {
+  const h = await loadMain({ platform: 'win32' })
+  const tray = h.tray()
+  assert.equal(tray.imageSets || 0, 0)
+  await h.invoke('desktop-tray-activity', true)
+  assert.equal(tray.imageSets || 0, 0)
+  await h.invoke('desktop-tray-activity', false)
+  assert.equal(tray.imageSets || 0, 0)
 })
 
 // ─── 基线：通知 / 角标 ───

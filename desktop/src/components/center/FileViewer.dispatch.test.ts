@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import * as Vue from 'vue'
-import { h, nextTick, ref, defineComponent, createRenderer } from 'vue'
+import { h, nextTick, ref, defineComponent, createRenderer, type Ref } from 'vue'
 import { parse, compileScript } from '@vue/compiler-sfc'
 import { compile } from '@vue/compiler-dom'
 import JSZip from 'jszip'
@@ -24,11 +24,11 @@ vi.mock('vue', async (importOriginal) => {
 })
 
 // ---- mock：Monaco / 子组件 / store / 主题 / 外链（编译模板的 import 绑定只能靠 mock 替换）----
-const monacoCalls: Array<{ enabled: { value: boolean }; filePath: string }> = []
+const monacoCalls: Array<{ enabled: { value: boolean }; filePath: string; content: { value: string } }> = []
 
 vi.mock('../../composables/useMonacoViewer', () => ({
-  useMonacoViewer: (opts: { enabled: { value: boolean }; filePath: { value: string } }) => {
-    monacoCalls.push({ enabled: opts.enabled, filePath: opts.filePath.value })
+  useMonacoViewer: (opts: { enabled: { value: boolean }; filePath: { value: string }; content: { value: string } }) => {
+    monacoCalls.push({ enabled: opts.enabled, filePath: opts.filePath.value, content: opts.content })
   },
 }))
 
@@ -166,7 +166,18 @@ function nodeOps() {
     createComment: () => createText(''),
     setText: (n: StubNode, t: string) => { if ('text' in n) n.text = String(t) },
     setElementText: (el: StubEl, t: string) => { el.children = [{ text: t, parent: el }] },
-    insert: (child: StubNode, parent: StubEl) => { child.parent = parent; parent.children.push(child) },
+    insert: (child: StubNode, parent: StubEl, anchor?: StubNode | null) => {
+      // Vue 对已有节点调用 insert 表示「移动」：先摘掉旧位置，否则同一节点会在父数组里重复出现
+      const prev = child.parent
+      if (prev) {
+        const i = prev.children.indexOf(child)
+        if (i >= 0) prev.children.splice(i, 1)
+      }
+      child.parent = parent
+      const at = anchor == null ? -1 : parent.children.indexOf(anchor)
+      if (at >= 0) parent.children.splice(at, 0, child)
+      else parent.children.push(child)
+    },
     remove: (child: StubNode) => {
       const p = child.parent
       if (p && !('text' in child)) {
@@ -207,6 +218,20 @@ function findAllByClass(node: StubNode | null, cls: string): StubEl[] {
   if (node == null || 'text' in node) return []
   const self = typeof node.props.class === 'string' && node.props.class.split(' ').includes(cls) ? [node] : []
   return [...self, ...node.children.flatMap((child) => findAllByClass(child, cls))]
+}
+
+/** 当前模板的预览 / 源码按钮只有可见文本，没有 aria-label：按按钮文本查找。 */
+function findButtonByText(root: StubEl, label: string): StubEl | undefined {
+  const walk = (node: StubNode | null): StubEl | undefined => {
+    if (node == null || 'text' in node) return undefined
+    if (node.tag === 'button' && collectText(node).trim() === label) return node
+    for (const child of node.children) {
+      const found = walk(child)
+      if (found) return found
+    }
+    return undefined
+  }
+  return walk(root)
 }
 
 interface ProviderImpl {
@@ -266,6 +291,52 @@ async function mountViewer(filePath: string, provider: WorkspaceFileProvider | n
 
 function lastMonacoEnabled(): boolean {
   return monacoCalls.length > 0 ? monacoCalls[monacoCalls.length - 1].enabled.value : false
+}
+
+function lastMonacoContent(): string {
+  return monacoCalls.length > 0 ? monacoCalls[monacoCalls.length - 1].content.value : ''
+}
+
+function installBlobUrl() {
+  const blobs: Blob[] = []
+  const createObjectURL = vi.fn((blob: Blob) => {
+    blobs.push(blob)
+    return `blob:mock-${blobs.length}`
+  })
+  const revokeObjectURL = vi.fn()
+  const url = URL as unknown as Record<string, unknown>
+  const prevCreate = url.createObjectURL
+  const prevRevoke = url.revokeObjectURL
+  url.createObjectURL = createObjectURL
+  url.revokeObjectURL = revokeObjectURL
+  return {
+    blobs,
+    createObjectURL,
+    revokeObjectURL,
+    restore() {
+      if (prevCreate) url.createObjectURL = prevCreate
+      else delete url.createObjectURL
+      if (prevRevoke) url.revokeObjectURL = prevRevoke
+      else delete url.revokeObjectURL
+    },
+  }
+}
+
+/** 可切换 filePath 的挂载（用于换文件释放 blob、过期响应守卫）。 */
+function mountViewerWithRef(filePath: Ref<string>, provider: WorkspaceFileProvider) {
+  const Host = defineComponent({
+    render: () => h(ClientViewer as never, { filePath: filePath.value, provider } as never),
+  })
+  const ops = nodeOps()
+  const { createApp } = createRenderer(ops)
+  const root = ops.createElement('root')
+  const app = createApp(Host)
+  const errors: unknown[] = []
+  app.config.warnHandler = () => {}
+  app.config.errorHandler = (err) => { errors.push(err) }
+  app.directive('loading', {})
+  app.mount(root as never)
+  return { root, app, errors }
 }
 
 describe('FileViewer dispatch：新增预览格式', () => {
@@ -654,6 +725,168 @@ describe('FileViewer dispatch：新增预览格式', () => {
 
     expect(archiveProps).toHaveLength(1)
     expect(pdfProps).toHaveLength(0)
+  })
+
+  it('svg 走 readFileBytes 出图：不进 5000 行文本分支，预览与源码可切换', async () => {
+    const blobUrl = installBlobUrl()
+    try {
+      const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>')
+      const { provider, calls } = makeProvider({
+        readFile: async () => ({ content: 'truncated-source', total_lines: 1 }),
+        readFileBytes: async () => ({ bytes, size: bytes.byteLength }),
+      })
+      const root = await mountViewer('附图/图1-流程.SVG', provider)
+
+      expect(calls).toEqual(['readFileBytes:附图/图1-流程.SVG'])
+      expect(blobUrl.blobs).toHaveLength(1)
+      expect(blobUrl.blobs[0].type).toBe('image/svg+xml')
+      expect(blobUrl.blobs[0].size).toBe(bytes.byteLength)
+      const img = findAllByClass(root, 'svg-preview')
+      expect(img).toHaveLength(1)
+      expect(img[0].props.src).toBe('blob:mock-1')
+      expect(img[0].props.alt).toBe('图1-流程.SVG')
+      expect(findAllByClass(root, 'svg-scroll')).toHaveLength(1)
+      expect(findButtonByText(root, '预览')?.props['aria-pressed']).toBe(true)
+      expect(lastMonacoEnabled()).toBe(false)
+      expect(findAllByClass(root, 'truncation-notice')).toHaveLength(0)
+
+      ;(findButtonByText(root, '源码')!.props.onClick as () => void)()
+      await flush()
+      expect(findButtonByText(root, '源码')?.props['aria-pressed']).toBe(true)
+      expect(lastMonacoEnabled()).toBe(true)
+      expect(lastMonacoContent()).toContain('<rect width="10" height="10"/>')
+      expect(findButtonByText(root, '换行')).toBeTruthy()
+    } finally {
+      blobUrl.restore()
+    }
+  })
+
+  it('svg 超过 5000 行只截断源码，预览仍用完整字节', async () => {
+    const blobUrl = installBlobUrl()
+    try {
+      const paths = Array.from({ length: 4999 }, (_, i) => `<path d="M${i} 0"/>`)
+      paths.push('<!--TAIL-->')
+      const text = `<svg xmlns="http://www.w3.org/2000/svg">\n${paths.join('\n')}\n</svg>`
+      const bytes = new TextEncoder().encode(text)
+      const { provider, calls } = makeProvider({
+        readFileBytes: async () => ({ bytes, size: bytes.byteLength }),
+      })
+      const root = await mountViewer('图1-流程.svg', provider)
+
+      expect(calls).toEqual(['readFileBytes:图1-流程.svg'])
+      expect(blobUrl.blobs[0].size).toBe(bytes.byteLength)
+      expect(findAllByClass(root, 'truncation-notice')).toHaveLength(0)
+      expect(lastMonacoContent()).not.toContain('<!--TAIL-->')
+      expect(lastMonacoContent().split('\n')).toHaveLength(5000)
+
+      ;(findButtonByText(root, '源码')!.props.onClick as () => void)()
+      await flush()
+      expect(flatText(root)).toContain('仅显示前 5000 行')
+      expect(lastMonacoContent().split('\n')).toHaveLength(5000)
+      expect(lastMonacoContent()).not.toContain('<!--TAIL-->')
+    } finally {
+      blobUrl.restore()
+    }
+  })
+
+  it('无 readFileBytes 时 svg 退回文本源码，不出半截图', async () => {
+    const { provider, calls } = makeProvider({
+      readFile: async () => ({ content: '<svg xmlns="http://www.w3.org/2000/svg"/>', total_lines: 1 }),
+    })
+    const root = await mountViewer('图1-流程.svg', provider)
+
+    expect(calls).toEqual(['readFile:图1-流程.svg'])
+    expect(findAllByClass(root, 'svg-preview')).toHaveLength(0)
+    expect(findButtonByText(root, '预览')).toBeUndefined()
+    expect(findButtonByText(root, '源码')).toBeUndefined()
+    expect(lastMonacoEnabled()).toBe(true)
+    expect(lastMonacoContent()).toContain('<svg')
+  })
+
+  it('扩展名不是 svg 时不走出图分支', async () => {
+    const bytes = new TextEncoder().encode('<svg/>')
+    const { provider, calls } = makeProvider({
+      readFile: async () => ({ content: '<svg/>', total_lines: 1 }),
+      readFileBytes: async () => ({ bytes, size: bytes.byteLength }),
+    })
+    await mountViewer('notes.svg.txt', provider)
+    expect(calls).toEqual(['readFile:notes.svg.txt'])
+  })
+
+  it('svg readFileBytes 失败：转 error 态，不退回截断文本', async () => {
+    const { provider, calls } = makeProvider({
+      readFile: async () => ({ content: '<svg/>', total_lines: 1 }),
+      readFileBytes: async () => ({ error: '文件过大（70.0 MB），预览上限为 64.0 MB' }),
+    })
+    const root = await mountViewer('图1-流程.svg', provider)
+    expect(calls).toEqual(['readFileBytes:图1-流程.svg'])
+    expect(flatText(root)).toContain('文件过大（70.0 MB），预览上限为 64.0 MB')
+    expect(findAllByClass(root, 'svg-preview')).toHaveLength(0)
+  })
+
+  it('换文件与卸载时释放 svg blob URL', async () => {
+    const blobUrl = installBlobUrl()
+    try {
+      const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>')
+      const { provider, calls } = makeProvider({
+        readFile: async () => ({ content: 'plain', total_lines: 1 }),
+        readFileBytes: async () => ({ bytes, size: bytes.byteLength }),
+      })
+      const filePath = ref('图1-流程.svg')
+      const { root, app } = mountViewerWithRef(filePath, provider)
+      await flush()
+
+      expect(blobUrl.createObjectURL).toHaveBeenCalledTimes(1)
+      expect(blobUrl.revokeObjectURL).not.toHaveBeenCalled()
+
+      filePath.value = 'notes.txt'
+      await flush()
+      expect(blobUrl.revokeObjectURL).toHaveBeenCalledWith('blob:mock-1')
+      expect(findAllByClass(root, 'svg-preview')).toHaveLength(0)
+      expect(lastMonacoEnabled()).toBe(true)
+
+      filePath.value = '图2-流程.svg'
+      await flush()
+      expect(calls).toEqual(['readFileBytes:图1-流程.svg', 'readFile:notes.txt', 'readFileBytes:图2-流程.svg'])
+      expect(blobUrl.createObjectURL).toHaveBeenCalledTimes(2)
+      app.unmount()
+      expect(blobUrl.revokeObjectURL).toHaveBeenCalledWith('blob:mock-2')
+    } finally {
+      blobUrl.restore()
+    }
+  })
+
+  it('过期响应守卫：svg 字节迟到时已切到 csv，旧图不覆盖新状态', async () => {
+    const blobUrl = installBlobUrl()
+    try {
+      let resolveSvg: (v: { bytes?: Uint8Array; size?: number }) => void = () => {}
+      const svgDeferred = new Promise<{ bytes?: Uint8Array; size?: number }>((resolve) => {
+        resolveSvg = resolve
+      })
+      const provider = {
+        listDirectory: async () => ({ entries: [] }),
+        searchFiles: async () => ({}),
+        readFile: async () => ({ content: 'x,y\n3,4', total_lines: 2 }),
+        readFileBytes: (path: string) =>
+          path.endsWith('.svg') ? svgDeferred : Promise.resolve({ bytes: new Uint8Array([7]), size: 1 }),
+      } as unknown as WorkspaceFileProvider
+
+      const filePath = ref('slow.svg')
+      const { root, errors } = mountViewerWithRef(filePath, provider)
+      await flush()
+      if (errors.length) throw errors[0]
+
+      filePath.value = 'fast.csv'
+      await flush()
+      resolveSvg({ bytes: new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'), size: 8 })
+      await flush()
+
+      expect(findAllByClass(root, 'csv-stub')).toHaveLength(1)
+      expect(findAllByClass(root, 'svg-preview')).toHaveLength(0)
+      expect(blobUrl.createObjectURL).not.toHaveBeenCalled()
+    } finally {
+      blobUrl.restore()
+    }
   })
 })
 

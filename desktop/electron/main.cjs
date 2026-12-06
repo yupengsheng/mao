@@ -1388,6 +1388,24 @@ function initTray() {
       }
       sendToRenderer('tray-new-task', {})
     },
+    onOpenSession: (session) => {
+      // 托盘菜单的会话项：先唤起窗口，再让渲染层按 id 跳转（边路任务带 parentSessionId）
+      const win = mainWindow
+      if (!win || win.isDestroyed()) {
+        createWindow()
+      } else {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+      }
+      const sessionId = session && typeof session === 'object' ? session.id : session
+      sendToRenderer('tray-open-session', {
+        sessionId,
+        parentSessionId: session && typeof session === 'object' ? (session.parentSessionId || null) : null,
+        title: session && typeof session === 'object' ? (session.title || '') : '',
+      })
+      appTray?.refresh()
+    },
     onQuit: () => {
       // before-quit 置 quitting → close 不再拦截 → 全量清理后退出
       app.quit()
@@ -1573,6 +1591,18 @@ ipcMain.handle('desktop-notification-click-ack', () => {
   // 渲染层已收到立即派发的点击深链：清除待派发队列，防止页面重载后
   // 桥接重新就绪时拿陈旧点击重复跳转。
   pendingNotificationClick = null
+  return { ok: true }
+})
+
+ipcMain.handle('desktop-tray-activity', (_event, active) => {
+  // 有任务在跑 → macOS 菜单栏羽毛播书写动画；全部停下回到单色剪影
+  appTray?.setActive(!!active)
+  return { ok: true }
+})
+
+ipcMain.handle('desktop-tray-menu', (_event, payload) => {
+  // 未读完成数 + 最近会话（渲染层按 session store 投影，主进程只负责展示）
+  appTray?.setMenuState(payload && typeof payload === 'object' ? payload : {})
   return { ok: true }
 })
 

@@ -92,9 +92,17 @@
     <!-- Content -->
     <div v-else-if="state === 'ready'" class="file-content">
       <div class="viewer-toolbar">
-        <template v-if="isMarkdown">
-          <button :class="['tool-btn', { active: viewMode === 'rendered' }]" @click="viewMode = 'rendered'">预览</button>
-          <button :class="['tool-btn', { active: viewMode === 'source' }]" @click="viewMode = 'source'">源码</button>
+        <template v-if="hasPreviewToggle">
+          <button
+            :class="['tool-btn', { active: viewMode === 'rendered' }]"
+            :aria-pressed="viewMode === 'rendered'"
+            @click="viewMode = 'rendered'"
+          >预览</button>
+          <button
+            :class="['tool-btn', { active: viewMode === 'source' }]"
+            :aria-pressed="viewMode === 'source'"
+            @click="viewMode = 'source'"
+          >源码</button>
         </template>
         <button v-if="showSource" :class="['tool-btn', { active: wordWrapOn }]" title="自动换行" @click="toggleWordWrap">换行</button>
         <button class="tool-btn" title="复制全文" @click="copyAll">复制</button>
@@ -108,12 +116,13 @@
           ref="monacoContainer"
           class="monaco-container"
         ></div>
-        <div v-show="!showSource" class="file-scroll" @click="handleMarkdownClick">
-          <MarkdownContent :content="content" body-class="markdown-body" />
+        <div v-show="!showSource" :class="['file-scroll', { 'svg-scroll': isSvg }]" @click="handleMarkdownClick">
+          <img v-if="svgBlobUrl" class="svg-preview" :src="svgBlobUrl" :alt="svgFileName" />
+          <MarkdownContent v-else-if="!isSvg" :content="content" body-class="markdown-body" />
         </div>
       </div>
-      <div v-if="truncated" class="truncation-notice">
-        仅显示前 5000 行
+      <div v-if="showTruncation" class="truncation-notice">
+        仅显示前 {{ SOURCE_LINE_LIMIT }} 行
       </div>
     </div>
   </div>
@@ -159,11 +168,16 @@ const { openFileTab } = useCenterTabs(activeSessionIdRef)
 
 type LoadState = 'loading' | 'ready' | 'error' | 'binary' | 'empty' | 'image' | 'pdf' | 'csv' | 'zip' | 'xlsx' | 'docx' | 'media'
 
+/** 文本 / 源码预览行数上限。SVG 出图用完整字节，只有源码视图受此限制。 */
+const SOURCE_LINE_LIMIT = 5000
+
 const state = ref<LoadState>('loading')
 const content = ref('')
 const imageDataUri = ref('')
 const pdfBlobUrl = ref('')
 const pdfFileName = ref('')
+/** SVG 预览 blob: URL。用 <img> 加载，图内脚本不会执行。 */
+const svgBlobUrl = ref('')
 /** 字节分支数据：zip / xlsx 共用，readFileBytes 成功后驻留，供 ArchiveBrowser / SpreadsheetView 消费（A1 早返回分支） */
 const bytesData = ref<{ bytes: Uint8Array; name: string } | null>(null)
 const monacoContainer = ref<HTMLElement>()
@@ -186,7 +200,12 @@ const isMarkdown = computed(() => {
   return ext === 'md' || ext === 'markdown'
 })
 
-const showSource = computed(() => !isMarkdown.value || viewMode.value === 'source')
+const isSvg = computed(() => isSvgPath(props.filePath))
+const svgFileName = computed(() => props.filePath.split(/[/\\]/).pop() || props.filePath)
+/** Markdown，以及已经拿到完整字节的 SVG，才有预览 / 源码开关。 */
+const hasPreviewToggle = computed(() => isMarkdown.value || (isSvg.value && svgBlobUrl.value !== ''))
+
+const showSource = computed(() => !hasPreviewToggle.value || viewMode.value === 'source')
 
 const monacoEnabled = computed(() => state.value === 'ready' && showSource.value)
 
@@ -257,6 +276,8 @@ async function handleMarkdownClick(e: MouseEvent) {
 const totalLines = ref(0)
 const errorMsg = ref('')
 const truncated = ref(false)
+/** SVG 的截断只发生在源码；图本身是完整文件，预览态不提示截断。 */
+const showTruncation = computed(() => truncated.value && (showSource.value || !isSvg.value))
 
 function isBinaryContent(text: string): boolean {
   // Check first 8KB for null bytes
@@ -277,6 +298,64 @@ function releasePdfBlobUrl() {
 function isPdfPath(filePath: string): boolean {
   const ext = filePath.split('.').pop()?.toLowerCase()
   return ext === 'pdf'
+}
+
+function isSvgPath(filePath: string): boolean {
+  const base = filePath.split(/[/\\]/).pop() ?? filePath
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0) return false
+  return base.slice(dot + 1).toLowerCase() === 'svg'
+}
+
+function releaseSvgBlobUrl() {
+  if (!svgBlobUrl.value) return
+  URL.revokeObjectURL(svgBlobUrl.value)
+  svgBlobUrl.value = ''
+}
+
+function decodeSvgSource(bytes: Uint8Array): { content: string; totalLines: number; truncated: boolean } {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  const lines = text.split(/\r?\n/)
+  if (lines.length <= SOURCE_LINE_LIMIT) {
+    return { content: text, totalLines: lines.length, truncated: false }
+  }
+  return {
+    content: lines.slice(0, SOURCE_LINE_LIMIT).join('\n'),
+    totalLines: lines.length,
+    truncated: true,
+  }
+}
+
+/**
+ * SVG 出图。有字节通道时读全文做成 image/svg+xml blob，交给 <img>；
+ * 不内联进页面，避免图里的脚本执行。没有字节通道（新建态 project provider）返回 false，
+ * 交给既有文本路径，至少能看源码。
+ */
+async function loadSvgPreview(seq: number): Promise<boolean> {
+  if (!props.provider?.readFileBytes) return false
+  const revisionAtRead = currentQuoteRev()
+  const result = await props.provider.readFileBytes(props.filePath)
+  if (isStaleLoad(seq)) return true
+  if (result.error) {
+    state.value = 'error'
+    errorMsg.value = result.error
+    return true
+  }
+  if (!result.bytes || result.bytes.byteLength === 0) {
+    state.value = 'empty'
+    totalLines.value = 0
+    return true
+  }
+  // await 之后到赋值之间没有再让出，过期响应已在上面返回，这里不会盖住新文件。
+  const decoded = decodeSvgSource(result.bytes)
+  releaseSvgBlobUrl()
+  svgBlobUrl.value = URL.createObjectURL(new Blob([result.bytes as BlobPart], { type: 'image/svg+xml' }))
+  content.value = decoded.content
+  totalLines.value = decoded.totalLines
+  truncated.value = decoded.truncated
+  displayedQuoteRev.value = revisionAtRead
+  state.value = 'ready'
+  return true
 }
 
 // 文件读取请求序号：路径切换 / 重载时丢弃过期响应，防止旧响应覆盖当前标签内容。
@@ -352,11 +431,17 @@ async function loadFile() {
   bytesData.value = null
   errorMsg.value = ''
   truncated.value = false
+  releaseSvgBlobUrl()
 
   try {
     if (isPdfPath(props.filePath)) {
       await loadPdfPreview(seq)
       return
+    }
+
+    if (isSvgPath(props.filePath)) {
+      const handled = await loadSvgPreview(seq)
+      if (isStaleLoad(seq) || handled) return
     }
 
     const kind = resolvePreviewKind(props.filePath)
@@ -369,7 +454,7 @@ async function loadFile() {
     }
 
     const revisionAtRead = currentQuoteRev()
-    const result = await props.provider.readFile(props.filePath, { limit: 5000 })
+    const result = await props.provider.readFile(props.filePath, { limit: SOURCE_LINE_LIMIT })
     if (isStaleLoad(seq)) return
 
     if (result.error) {
@@ -411,7 +496,7 @@ async function loadFile() {
 
     content.value = result.content
     totalLines.value = result.total_lines
-    truncated.value = result.total_lines > 5000
+    truncated.value = result.total_lines > SOURCE_LINE_LIMIT
     displayedQuoteRev.value = revisionAtRead
     // 文本类新格式（csv）只在 readFile 成功后的分支点改道表格渲染（技术方案 §6-A1）
     state.value = kind === 'csv' ? 'csv' : 'ready'
@@ -433,6 +518,7 @@ watch(() => [props.filePath, props.provider] as const, () => {
     changeDebounceTimer = null
   }
   releasePdfBlobUrl()
+  releaseSvgBlobUrl()
   loadFile()
 })
 
@@ -465,6 +551,7 @@ onUnmounted(() => {
     changeDebounceTimer = null
   }
   releasePdfBlobUrl()
+  releaseSvgBlobUrl()
 })
 </script>
 
@@ -513,6 +600,20 @@ onUnmounted(() => {
   margin: 12px 0 0 !important;
   font-size: var(--aw-text-caption);
   color: var(--aw-ink-muted-48);
+}
+
+.svg-scroll {
+  box-sizing: border-box;
+  padding: 48px 24px 24px;
+}
+
+.svg-preview {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  background: #fff;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
 }
 
 .retry-btn {
