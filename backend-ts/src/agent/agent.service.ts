@@ -94,6 +94,8 @@ export class AgentService {
     clientVisible?: boolean | null,
     experienceLibraryEnabled?: boolean | null,
     gitAllowedDomains?: string[] | null,
+    /** 问题上报按 Agent 开关（2026-11-27）：false=关闭；缺省开启。追加在参数表末尾。 */
+    reportIssueEnabled?: boolean | null,
   ): Promise<Agent> {
     validateAgentAvatarUrl(avatarUrl);
     const clientVisibleFlag = clientVisible === false ? 0 : 1;
@@ -115,6 +117,7 @@ export class AgentService {
       enabled: 1,
       clientVisible: clientVisibleFlag,
       experienceLibraryEnabled: experienceLibraryEnabled === false ? 0 : 1,
+      reportIssueEnabled: reportIssueEnabled === false ? 0 : 1,
     };
     if (skillNames != null && skillNames.length > 0) {
       agent.skillNames = JSON.stringify(skillNames);
@@ -158,6 +161,8 @@ export class AgentService {
     clientVisible?: boolean | null,
     experienceLibraryEnabled?: boolean | null,
     gitAllowedDomains?: string[] | null,
+    /** 问题上报按 Agent 开关（2026-11-27）：undefined/null=不修改；false=关闭；true=开启。 */
+    reportIssueEnabled?: boolean | null,
   ): Promise<Agent> {
     validateAgentAvatarUrl(avatarUrl);
     const agent = await this.getAgent(id);
@@ -195,6 +200,9 @@ export class AgentService {
     if (gitAllowedDomains !== undefined) {
       // 四态：undefined=不修改；null=清空；[]=显式禁止；非空=白名单。
       agent.gitAllowedDomains = gitAllowedDomains == null ? null : JSON.stringify(gitAllowedDomains);
+    }
+    if (reportIssueEnabled != null) {
+      agent.reportIssueEnabled = reportIssueEnabled ? 1 : 0;
     }
     if (isDefault != null) {
       if (isDefault === 1) {

@@ -35,6 +35,11 @@ export interface ShellEcpInjector {
   injectForUser(userId: number): Promise<string | null>;
 }
 
+/** 公司 SSO 换票凭证（CLOUD shell 每条命令前刷新 COMPANY_SSO_TOKEN）。 */
+export interface ShellCompanySsoInjector {
+  injectForUser(userId: number): Promise<string | null>;
+}
+
 export interface ShellLarkUatCredentials {
   uat: string;
   appId: string;
@@ -77,6 +82,7 @@ export class ShellSessionTool extends BaseTool {
     private readonly ecpInjector?: ShellEcpInjector | null,
     private readonly larkUatInjector?: ShellLarkUatInjector | null,
     private readonly baseUrlProvider?: ShellBaseUrlProvider | null,
+    private readonly companySsoInjector?: ShellCompanySsoInjector | null,
   ) { super(); }
 
   getName(): string { return 'shell'; }
@@ -97,7 +103,8 @@ export class ShellSessionTool extends BaseTool {
       + '工作区内的任务不要在 command 里 cd 到绝对路径，直接用相对路径即可。'
       + '环境变量 MAO_SESSION_WORKSPACE 是当前会话工作区的绝对路径。命令的 workdir 和 shell 里的 cd 只改变当前目录，这个变量始终指向会话工作区；没有工作区时会 unset。'
       + '常驻会话里不要用 exit/exec 结束循环（会杀掉整个 bash）；应使用 break。'
-      + '若进程已退出，await_async 会交付剩余输出并 completed=true，不要再续等。';
+      + '若进程已退出，await_async 会交付剩余输出并 completed=true，不要再续等。'
+      + 'CLOUD 执行时，若当前用户有未过期的公司 SSO 换票凭证，环境变量 COMPANY_SSO_TOKEN 即该凭证，每条命令前刷新为最近一次换票的值。';
   }
   getInputSchema(): Record<string, unknown> {
     return {
@@ -484,6 +491,19 @@ export class ShellSessionTool extends BaseTool {
         }
       } catch (e) {
         harnessLog('warn', `Failed to inject ECP credentials for userId=${userId}: ${(e as Error).message}`);
+      }
+    }
+    if (this.companySsoInjector) {
+      try {
+        const ssoToken = await this.companySsoInjector.injectForUser(userId);
+        // 查到空值才 unset：查询失败保留上一条命令注入的票，避免一次库抖动把仍有效的凭证清掉。
+        if (ssoToken) {
+          session.writeStdin('export COMPANY_SSO_TOKEN=' + shellSingleQuote(ssoToken) + '\n');
+        } else {
+          session.writeStdin('unset COMPANY_SSO_TOKEN\n');
+        }
+      } catch (e) {
+        harnessLog('warn', `Failed to inject COMPANY_SSO_TOKEN for userId=${userId}: ${(e as Error).message}`);
       }
     }
     if (this.larkUatInjector) {

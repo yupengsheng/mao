@@ -15,7 +15,7 @@ export interface Tool {
   getToolPrompt?(): string | null;
   /** 可选：静态描述元数据（来源/执行器）。缺省时由调用方按 builtin/server 兜底。 */
   getDescriptor?(): ToolDescriptor;
-  execute(argumentsJson: string, a?: unknown, b?: unknown, c?: unknown): string | Promise<string>;
+  execute(argumentsJson: string, a?: unknown, b?: unknown, c?: unknown, d?: unknown): string | Promise<string>;
 }
 
 export abstract class BaseTool implements Tool {
@@ -31,7 +31,7 @@ export abstract class BaseTool implements Tool {
     return { name: this.getName(), source: 'builtin', executor: 'server' };
   }
 
-  execute(argumentsJson: string, a?: unknown, b?: unknown, c?: unknown): string | Promise<string> {
+  execute(argumentsJson: string, a?: unknown, b?: unknown, c?: unknown, d?: unknown): string | Promise<string> {
     const argc = arguments.length;
     if (argc <= 1) {
       return this.executeWithUser(argumentsJson, null, null, null);
@@ -47,23 +47,30 @@ export abstract class BaseTool implements Tool {
         (b as string | null) ?? null,
       );
     }
+    // 4 参（sessionId, userId, workspace）与 5 参（+ agentId）同路：少传一个位置参数时
+    // agentId 落成 null，与「无 agent 归属」同义（report_issue 归因需要）。
     return this.executeWithUser(
       argumentsJson,
       (a as number | null) ?? null,
       (b as number | null) ?? null,
       (c as string | null) ?? null,
+      (d as number | null) ?? null,
     );
   }
 
   /**
-   * Java Tool defaults chain down in arity (4→3→2→1) to avoid StackOverflow.
+   * Java Tool defaults chain down in arity (5→4→3→2→1) to avoid StackOverflow.
    * Subclasses override the highest arity they need; lower arities fall through.
+   *
+   * agentId：dispatcher 按轮快照透传（供 report_issue 等需要 Agent 归属的工具使用）；
+   * 不需要的工具忽略该参即可（基类实现即如此）。
    */
   protected executeWithUser(
     argumentsJson: string,
     sessionId: number | null,
     _userId: number | null,
     workspace: string | null,
+    _agentId: number | null = null,
   ): string | Promise<string> {
     return this.executeWithSession(argumentsJson, sessionId, workspace);
   }
@@ -91,7 +98,11 @@ export async function callTool(
   sessionId?: number | null,
   userId?: number | null,
   workspace?: string | null,
+  agentId?: number | null,
 ): Promise<string> {
+  if (agentId !== undefined && agentId !== null) {
+    return await tool.execute(argumentsJson, sessionId ?? null, userId ?? null, workspace ?? null, agentId);
+  }
   if (sessionId !== undefined || userId !== undefined) {
     return await tool.execute(argumentsJson, sessionId ?? null, userId ?? null, workspace ?? null);
   }

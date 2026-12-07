@@ -65,6 +65,8 @@ export interface Agent {
   deleted?: number | null;
   /** 团队经验库开关（V169）：0-不注入路标；缺省或 1 为启用 */
   experienceLibraryEnabled?: number | null;
+  /** 问题上报（report_issue）按 Agent 开关（2026-11-27）：1 开 0 关；缺省视为开启（与全局开关 AND） */
+  reportIssueEnabled?: number | null;
   compactionEnabled?: number | boolean | null;
   compactionContextWindowTokens?: number | null;
   compactionTriggerRatio?: number | null;

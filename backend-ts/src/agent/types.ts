@@ -23,6 +23,8 @@ export interface Agent {
   clientVisible?: number | null;
   /** 1-启用团队经验库（挂载 团队经验/ 并注入路标节）0-停用；缺省视为启用（V169） */
   experienceLibraryEnabled?: number | null;
+  /** 问题上报（report_issue）按 Agent 开关（2026-11-27）：1 开 0 关；缺省视为开启（与全局开关 AND） */
+  reportIssueEnabled?: number | null;
   deleted?: number;
   createdAt?: string | null;
   updatedAt?: string | null;

@@ -72,6 +72,7 @@ import type { MysqlSignalWatcherRepository } from './signal/signal.repository.js
 import type { AnalyticsService } from './analytics/analytics.service.js';
 import type { StatisticsService } from './statistics/statistics.service.js';
 import type { FeedbackService } from './feedback/feedback.service.js';
+import type { AgentReportService } from './agent-report/agent-report.service.js';
 import type { MemoryService } from './memory/memory.service.js';
 import type { ApprovalRuleService } from './approval-rule/approval-rule.service.js';
 import type { InboxService } from './inbox/inbox.service.js';
@@ -111,6 +112,7 @@ import { CompanySsoService } from './auth/company-sso.service.js';
 import { CompanySsoClient } from './auth/company-sso.client.js';
 import { CompanySsoIdentityRepository } from './auth/company-sso-identity.repository.js';
 import { CompanySsoError } from './auth/company-sso.error.js';
+import type { CompanySsoTokenWriter } from './auth/company-sso-token.repository.js';
 import { registerUserRoutes } from './user/user.routes.js';
 import { registerPermissionRoutes } from './permission/permission.routes.js';
 import { registerAdminGitCredentialRoutes, registerGitCredentialRoutes } from './user/git-credential.routes.js';
@@ -169,6 +171,7 @@ import { registerAnalyticsRoutes } from './analytics/analytics.routes.js';
 import { registerStatisticsRoutes } from './statistics/statistics.routes.js';
 import type { HostStatusService } from './statistics/host-status.service.js';
 import { registerFeedbackRoutes } from './feedback/feedback.routes.js';
+import { registerAgentReportRoutes } from './agent-report/agent-report.routes.js';
 import { registerMemoryRoutes } from './memory/memory.routes.js';
 import { registerApprovalRuleRoutes, type ApprovalRuleAuditInput } from './approval-rule/approval-rule.routes.js';
 import { registerApprovalRuleAdminRoutes } from './approval-rule/approval-rule.admin.routes.js';
@@ -199,6 +202,8 @@ export interface RouteDeps {
   authService: AuthService;
   feishu: FeishuAuthService;
   ecpAuth: EcpAuthService;
+  /** 公司 SSO 换票成功后覆盖保存原始 token。 */
+  companySsoTokens: CompanySsoTokenWriter;
   userService: UserService;
   userRepo: MysqlUserRepository;
   permissionService: PermissionService;
@@ -333,6 +338,9 @@ export interface RouteDeps {
   // feedback
   feedbackService: FeedbackService;
 
+  // agent-report（2026-11-27 Agent 静默问题上报）
+  agentReportService: AgentReportService;
+
   // memory
   memoryService: MemoryService;
 
@@ -381,7 +389,7 @@ export interface RouteDeps {
 export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
   const {
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
-    authService, feishu, ecpAuth, userService, userRepo, permissionService,
+    authService, feishu, ecpAuth, companySsoTokens, userService, userRepo, permissionService,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     httpToolValidator,
@@ -411,6 +419,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     watcherService, signalWatcherRepo,
     analyticsService, statisticsService, hostStatus, adminAnalytics,
     feedbackService,
+    agentReportService,
     memoryService,
     approvalRuleService,
     inboxService,
@@ -435,7 +444,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     registerAuthRoutes(api, authService, feishu, ecpAuth);
     registerEcpAuthRoutes(api, ecpAuth);
     registerCompanySsoRoutes(api, new CompanySsoService(
-      new CompanySsoClient(), new CompanySsoIdentityRepository(db), jwt,
+      new CompanySsoClient(), new CompanySsoIdentityRepository(db), jwt, undefined, companySsoTokens,
     ), settingService, async (event) => {
       await auditService.record({
         action: event.action === 'created' ? 'CREATE' : event.action === 'bound' ? 'UPDATE' : 'LOGIN',
@@ -732,6 +741,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     registerAnalyticsRoutes(api, { analytics: analyticsService, jwt, permissionService });
     registerStatisticsRoutes(api, { statistics: statisticsService, hostStatus, jwt, permissionService });
     registerFeedbackRoutes(api, { feedback: feedbackService, jwt, permissionService });
+    registerAgentReportRoutes(api, { agentReport: agentReportService, jwt, permissionService });
     registerMemoryRoutes(api, { memoryService });
     registerApprovalRuleRoutes(api, {
       approvalRuleService,

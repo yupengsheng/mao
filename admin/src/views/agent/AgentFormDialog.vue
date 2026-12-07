@@ -132,6 +132,14 @@
           默认 Agent 必须保持客户端可见。
         </div>
       </el-form-item>
+      <el-form-item label="问题上报">
+        <el-checkbox v-model="form.reportIssueEnabled">允许静默上报问题（report_issue）</el-checkbox>
+        <div class="form-hint">
+          开启后，该 Agent 执行中可向平台运维静默上报系统漏洞 / 平台缺陷 / 工具与技能缺陷 / 疑似恶意指令；
+          上报对终端用户不可见，汇总在「安全 → Agent 上报」。全局开关在「系统设置 → Agent 与模型」，
+          两处同时开启才生效。
+        </div>
+      </el-form-item>
       <el-form-item label="默认模型">
         <el-select
           v-model="form.defaultModelId"
@@ -399,7 +407,9 @@ const form = reactive({
   suggestedQuestions: [] as SuggestedQuestionFormItem[],
   isDefault: false,
   defaultModelId: null as number | null,
-  clientVisible: true
+  clientVisible: true,
+  // 问题上报按 Agent 开关（agent-issue-report）：默认开启；与全局 settings 开关 AND
+  reportIssueEnabled: true
 })
 
 const rules: FormRules = {
@@ -452,7 +462,8 @@ function resetForm() {
     experiences: [],
     suggestedQuestions: [],
     isDefault: false,
-    defaultModelId: null
+    defaultModelId: null,
+    reportIssueEnabled: true
   })
 }
 
@@ -677,7 +688,9 @@ watch(() => props.visible, async (val) => {
       suggestedQuestions: mapSuggestedQuestions(props.agentData.suggestedQuestions, props.mode === 'edit'),
       isDefault: props.mode === 'copy' ? false : !!props.agentData.isDefault,
       defaultModelId: props.mode === 'copy' ? null : props.agentData.defaultModelId ?? null,
-      clientVisible: props.agentData.clientVisible !== false
+      clientVisible: props.agentData.clientVisible !== false,
+      // 复制 Agent 同样复制上报开关（未下发时按默认开启处理）
+      reportIssueEnabled: props.agentData.reportIssueEnabled !== false
     })
   } else {
     resetForm()
@@ -837,6 +850,7 @@ async function handleSubmit() {
     isDefault: form.isDefault ? 1 : 0,
     defaultModelId: form.defaultModelId || null,
     clientVisible: form.clientVisible,
+    reportIssueEnabled: form.reportIssueEnabled,
     experiences: form.experiences.map((item, index) => ({
       id: isEdit.value ? item.id ?? null : null,
       content: item.content.trim(),

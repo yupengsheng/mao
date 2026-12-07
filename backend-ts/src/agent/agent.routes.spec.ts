@@ -122,12 +122,12 @@ describe('CRUD routes', () => {
     expect((await app.inject({
       method: 'POST', url: '/v1/agents', payload: { name: 'A', systemPrompt: 'p', avatarUrl: agent.avatarUrl },
     })).json().data.avatarUrl).toBe(agent.avatarUrl);
-    expect(agentService.createAgent.mock.calls[0]?.at(-4)).toBe(agent.avatarUrl);
+    expect(agentService.createAgent.mock.calls[0]?.at(-5)).toBe(agent.avatarUrl);
     expect(agentService.createAgent.mock.calls[0]?.at(-1)).toBeUndefined();
     expect((await app.inject({
       method: 'PUT', url: '/v1/agents/1', payload: { name: 'B', avatarUrl: null },
     })).statusCode).toBe(200);
-    expect(agentService.updateAgent.mock.calls[0]?.at(-4)).toBeNull();
+    expect(agentService.updateAgent.mock.calls[0]?.at(-5)).toBeNull();
     expect((await app.inject({ method: 'DELETE', url: '/v1/agents/1' })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/v1/agents/1/experiences' })).statusCode).toBe(200);
     expect((await app.inject({
@@ -167,7 +167,7 @@ describe('CRUD routes', () => {
       const cleared = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { mcpServerIds: [] } });
       expect(cleared.statusCode).toBe(200);
       expect(agentService.updateAgent).toHaveBeenCalledWith(
-        7, 1, undefined, undefined, undefined, undefined, [], undefined, null, null, undefined, undefined, undefined, undefined, undefined, undefined,
+        7, 1, undefined, undefined, undefined, undefined, [], undefined, null, null, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       );
       expect(mcpServerValidator.validateForAgent).not.toHaveBeenCalled();
 
@@ -538,15 +538,15 @@ describe('CRUD routes', () => {
         payload: { gitAllowedDomains: ['https://Git.ACG.Team/foo', 'git.acg.team'] },
       });
       expect(normalized.statusCode).toBe(200);
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toEqual(['git.acg.team']);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toEqual(['git.acg.team']);
 
       // null 清空 / [] 显式禁止 / 未传不改
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { gitAllowedDomains: null } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toBeNull();
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBeNull();
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { gitAllowedDomains: [] } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toEqual([]);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toEqual([]);
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { name: 'B' } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toBeUndefined();
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBeUndefined();
 
       const callsBefore = agentService.updateAgent.mock.calls.length;
       for (const payload of [

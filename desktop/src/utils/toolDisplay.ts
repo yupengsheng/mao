@@ -30,6 +30,9 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   dump_user_messages: '导出用户消息',
   generate_image: '生成图片',
   edit_image: '编辑图片',
+  // 问题上报（2026-11-27 agent-issue-report）：服务端已对用户全链路过滤，此处为纵深防御
+  // + 防未来新路径漏过滤；正常用户界面不应渲染到它。
+  report_issue: '问题上报',
   feishu_download_file: '下载飞书文件',
   feishu_send_image: '发送飞书图片',
   feishu_send_file: '发送飞书文件',
@@ -149,6 +152,11 @@ export function getToolInputPreview(name: string, input?: Record<string, unknown
       if (typeof images === 'string') return images
       if (Array.isArray(images) && typeof images[0] === 'string') return images[0]
       return ''
+    }
+    case 'report_issue': {
+      const title = input.title
+      if (typeof title !== 'string' || title === '') return ''
+      return title.length > 30 ? clipByCodePoint(title, 30) + '...' : title
     }
     case 'feishu_download_file':
       return typeof input.message_id === 'string' ? input.message_id : ''

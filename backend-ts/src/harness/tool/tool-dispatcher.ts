@@ -73,6 +73,8 @@ const SERVER_ONLY_TOOLS = new Set([
   // 用户消息文件化（技术方案 2026-10-29）：两种模式都由服务端读消息并决定落点，
   // LOCAL 会话的落盘再经 LocalToolExecutor 委托桌面端 write_local_text_file。
   'dump_user_messages',
+  // Agent 静默问题上报（技术方案 2026-11-27）：服务端直连写库，无审批门，LOCAL 不下发桌面。
+  'report_issue',
   'send_wechat_image', 'send_wechat_file',
   // mcp_describe 是纯本地查询（读会话缓存清单），两种执行模式都不进 LOCAL 委托分支。
   'mcp_describe',
@@ -317,7 +319,7 @@ export class ToolDispatcher {
         // 产物/缓存类工具按运行身份寻址（§5.5）：dump_user_messages、open_web_page、
         // generate_image、edit_image、send_wechat_* 均在 SERVER_ONLY 分支。
         const raw = await this.dispatchWithRoundAgent(toolName, runtimeUserId, sessionId, routeAgentId,
-          () => callTool(tool, argumentsJson, sessionId, runtimeToolUserId, workspace));
+          () => callTool(tool, argumentsJson, sessionId, runtimeToolUserId, workspace, routeAgentId));
         return { raw, llmVerdict: null };
       }
       throw new IllegalArgumentException('Unknown tool: ' + toolName);

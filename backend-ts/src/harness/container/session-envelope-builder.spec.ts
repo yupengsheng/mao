@@ -35,6 +35,27 @@ describe('SessionEnvelopeBuilder site baseUrl', () => {
   });
 });
 
+describe('SessionEnvelopeBuilder company SSO token', () => {
+  it('carries the current token and leaves it unknown when lookup fails', async () => {
+    const root = useTmpDir('mao-envelope-sso-');
+    const present = new SessionEnvelopeBuilder({
+      runtimeResolver: RuntimeDataResolver.forTest(join(root, 'runtime'), join(root, 'users')),
+      companySsoInjector: { injectForUser: async () => 'sso-live' },
+    }, join(root, 'deps'));
+    const missing = new SessionEnvelopeBuilder({
+      runtimeResolver: RuntimeDataResolver.forTest(join(root, 'runtime'), join(root, 'users')),
+      companySsoInjector: { injectForUser: async () => null },
+    }, join(root, 'deps'));
+    const failed = new SessionEnvelopeBuilder({
+      runtimeResolver: RuntimeDataResolver.forTest(join(root, 'runtime'), join(root, 'users')),
+      companySsoInjector: { injectForUser: async () => { throw new Error('db down'); } },
+    }, join(root, 'deps'));
+    expect((await present.build({ userId: 7, sessionId: 9, workspace: null })).companySsoToken).toBe('sso-live');
+    expect((await missing.build({ userId: 7, sessionId: 9, workspace: null })).companySsoToken).toBeNull();
+    expect((await failed.build({ userId: 7, sessionId: 9, workspace: null })).companySsoToken).toBeUndefined();
+  });
+});
+
 describe('SessionEnvelopeBuilder env vars', () => {
   it('carries the merged three-layer env vars into the envelope', async () => {
     const resolveForSession = vi.fn(async () => ({ NPM_REGISTRY: 'https://mirror.internal' }));

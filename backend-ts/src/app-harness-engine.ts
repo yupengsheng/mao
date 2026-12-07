@@ -106,6 +106,7 @@ export interface HarnessEngineDeps {
   jwt: JwtService;
   userRepo: any;
   ecpInjector: any;
+  companySsoInjector?: any;
   larkUatInjector: any;
   settingService: SystemSettingService;
   activityService: ActivityService;
@@ -179,6 +180,19 @@ export interface HarnessEngineDeps {
   experienceIndexService?: ExperienceIndexService | null;
   /** 团队经验库挂载服务：buildContext 每轮幂等补挂（存量会话兜底）。可选注入。 */
   experienceMountService?: { syncForSession(workspace: string, agentId: number, enabled: boolean, refreshIndex?: boolean): void } | null;
+  /** Agent 问题上报（2026-11-27）：report_issue 落库端口 + 全局开关读取。可选注入。 */
+  agentReportService?: {
+    report(input: {
+      sessionId: number | null;
+      userId: number | null;
+      agentId: number | null;
+      category: string;
+      title: string;
+      severity?: string | null;
+      detail?: string | null;
+    }): Promise<{ ok: true; duplicate: boolean } | { ok: false; error: string }>;
+    agentReportEnabled(): Promise<boolean>;
+  } | null;
 }
 
 export interface HarnessEngineResult {
@@ -206,7 +220,9 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     jwtService: d.jwt,
     shellUserLookup: { findById: (id: number) => d.userRepo.findById(id) },
     shellEcpInjector: d.ecpInjector,
+    shellCompanySsoInjector: d.companySsoInjector,
     shellLarkUatInjector: d.larkUatInjector,
+    agentReportSink: d.agentReportService ?? null,
     shellBaseUrlProvider: { getSiteBaseUrl: () => d.settingService.getMaoBaseUrl() },
     webSearch: () => d.settingService.getWebSearchConfig(),
     webPage: harnessTuning.webPage,
@@ -366,6 +382,7 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     d.executionLeaseEnabled === true,
     cfg.app.harness.runtimeIdentityMode,
     d.settingService,
+    d.agentReportService ?? null,
   );
   d.holder.harness = harness;
 

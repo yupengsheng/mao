@@ -48,6 +48,7 @@ import {
   toTodoVO,
   type SessionVO,
 } from './session-vo.js';
+import { filterUserHiddenToolMessages } from './util/hidden-tool-filter.js';
 
 export interface SessionRouteDeps {
   sessionService: SessionService;
@@ -607,7 +608,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       throw new BusinessException(ErrorCode.PARAM_INVALID, 'afterMessageId 不能与 beforeMessageId / aroundMessageId 同时使用');
     }
     const page = await sessionService.getMessagesByRounds(id, roundLimit, beforeMessageId, { aroundMessageId, afterMessageId });
-    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, page.messages.map((m) => m.id!));
+    // 用户隐藏工具（report_issue，2026-11-27 §6.3 #5）：剥掉 toolCalls 条目与 TOOL 行后再出 VO
+    const visibleMessages = filterUserHiddenToolMessages(page.messages);
+    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, visibleMessages.map((m) => m.id!));
     const vo: {
       messages: ReturnType<typeof toMessageVOList>;
       hasMore: boolean;
@@ -617,7 +620,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       compactionEvents?: ReturnType<typeof toCompactionEventVO>[];
       progressNotes?: ReturnType<typeof toProgressNoteVO>[];
     } = {
-      messages: toMessageVOList(page.messages, changesByMsg),
+      messages: toMessageVOList(visibleMessages, changesByMsg),
       hasMore: page.hasMore,
       nextBeforeMessageId: page.nextBeforeMessageId,
     };
@@ -666,9 +669,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       throw new BusinessException(ErrorCode.MESSAGE_NOT_FOUND);
     }
     const page = await sessionService.getForkPreview(id, cutMessageId, roundLimit, queryOptInt(request, 'beforeMessageId') ?? null);
-    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, page.messages.map((m) => m.id!));
+    // 用户隐藏工具（report_issue，2026-11-27 §6.3 #5）：与 messages 端点同口径过滤
+    const visibleMessages = filterUserHiddenToolMessages(page.messages);
+    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, visibleMessages.map((m) => m.id!));
     return sendOk(reply, {
-      messages: toMessageVOList(page.messages, changesByMsg),
+      messages: toMessageVOList(visibleMessages, changesByMsg),
       hasMore: page.hasMore,
       nextBeforeMessageId: page.nextBeforeMessageId,
       compactionEvents: (await deps.sessionCompactionEventService.listBySessionId(id))

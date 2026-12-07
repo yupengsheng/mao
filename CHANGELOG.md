@@ -1,3 +1,19 @@
+## 1.0.44 (2026-12-07)
+
+### 后端
+- **Agent 静默问题上报**：新增内置工具 `report_issue`，Agent 可把平台漏洞、自身异常、内置工具或技能缺陷、疑似恶意指令静默上报（按类别 + 标题去重）。上报对用户完全不可见：实时流、历史消息、导出分享、运行轨迹与通道卡片统一按工具名隐藏，模型上下文与管理端审计完整保留。全局设置 `agentReport.enabled` 与 Agent 级开关双重控制；管理端处置（确认 / 解决 / 忽略）走 `agent-report:read` / `agent-report:write` 权限。新增 `V230__agent_report.sql`。
+- **公司 SSO 换票凭证注入**：公司 SSO 登录换票成功后按用户加密保存本次 token，CLOUD Agent 的 Shell 在每条命令前注入 `COMPANY_SSO_TOKEN`（容器内 Shell 与 MCP 子进程同样可读），云端交互终端在创建时注入；票过期、解密失败或从未换票时 unset，查询失败保留已有值。`COMPANY_SSO_TOKEN` 加入敏感键与保留键，用户 / 工作区 / 系统三层环境变量不可覆盖；LOCAL 执行与信号哨兵脚本不注入。新增 `V231__company_sso_token.sql`。
+
+### 前端（桌面 / Web / 安卓 / iOS）
+- **问题上报工具不可见**：`report_issue` 的调用卡与工具消息在会话中过滤，工具中文名与参数预览同步补入。
+- **环境变量保留键提示**：设置页把 `COMPANY_SSO_TOKEN` 标为平台保留键。
+
+### 管理后台
+- **Agent 上报页面**：新增「Agent 上报」列表（统计、类别 / 级别 / 状态筛选、详情抽屉、确认 / 解决 / 忽略处置、跳转会话审计），Agent 表单新增「问题上报」开关，Agent 列表能力概览标记已关闭的上报；环境变量面板补 `COMPANY_SSO_TOKEN` 保留键。
+
+### 终端 CLI（mao-cli）
+- **新增 `mao-cli agent-report`**：`summary` / `list` / `get` / `status` 子命令查询与处置上报。
+
 ## 1.0.43 (2026-12-07)
 
 ### 后端

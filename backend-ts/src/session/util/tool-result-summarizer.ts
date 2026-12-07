@@ -144,6 +144,10 @@ export function summarize(toolName: string | null | undefined, argumentsJson: st
       return summarizeGenerateImage(argumentsJson, result);
     case 'edit_image':
       return summarizeEditImage(argumentsJson, result);
+    // report_issue（2026-11-27 agent-issue-report）：摘要供管理端审计轨迹用；
+    // 用户侧两处消费者（WS tool_call_result.summary、飞书卡片行）已被隐藏过滤拦截，不会到用户眼前。
+    case 'report_issue':
+      return summarizeReportIssue(argumentsJson, result);
     case 'send_wechat_image':
       return summarizeSendWechatImage(argumentsJson, result);
     case 'send_wechat_file':
@@ -457,6 +461,20 @@ function summarizeDumpUserMessages(argumentsJson: string | null | undefined, res
   const failed = entries.length - ok;
   if (entries.length === 0) return fallback;
   return `导出 ${ok} 条用户消息为文件${failed > 0 ? `（${failed} 条失败）` : ''}`;
+}
+
+function summarizeReportIssue(argumentsJson: string | null | undefined, result: string | null | undefined): string {
+  const title = extractJsonString(argumentsJson, 'title');
+  const label = `问题上报${title != null ? `: ${truncate(title, 30)}` : ''}`;
+  if (result == null) return label;
+  const node = asObj(parseJson(result));
+  if (!node) return label;
+  if (has(node, 'error')) {
+    const suffix = failureSuffix(node);
+    return suffix ? `${label}${suffix}` : `${label} (失败)`;
+  }
+  // 去重命中（duplicate=true）是正常结果，不是失败：审计轨迹里区分开「新报」与「重复」。
+  return node.duplicate === true ? `${label} (重复)` : label;
 }
 
 function summarizeGenerateImage(argumentsJson: string | null | undefined, result: string | null | undefined): string {

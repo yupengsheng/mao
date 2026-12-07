@@ -42,6 +42,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 安卓壳、远程前端、APK OTA | [reference/android.md](reference/android.md) |
 | 审批规则（工具「总是允许」） | [reference/approval-rule.md](reference/approval-rule.md) |
 | 每日运营摘要（偏好与试发） | [reference/digest.md](reference/digest.md) |
+| Agent 静默问题上报（report_issue / 管理端处置） | [reference/agent-report.md](reference/agent-report.md) |
 | iOS 壳、远程前端、Xcode 签名与 TestFlight / Ad Hoc 分发 | [reference/ios.md](reference/ios.md) |
 | 终端对话客户端 mao-agent（含常驻本地执行端 `local --serve`） | [reference/mao-agent.md](reference/mao-agent.md) |
 | Web 页面嵌入对话浮窗（Embed SDK 接入，含管理后台内置浮窗助手） | [reference/embed-sdk.md](reference/embed-sdk.md)（设计细节见仓库 [docs/plan/2026-09-04-embed-sdk-technical-design.md](../../docs/plan/2026-09-04-embed-sdk-technical-design.md)；管理后台接入见 [docs/plan/2026-10-16-admin-embed-chat-technical-design.md](../../docs/plan/2026-10-16-admin-embed-chat-technical-design.md)） |
@@ -57,6 +58,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 - 管理信号哨兵：定时探测外部接口、变化触发 Agent 的 CRUD / 启停 / 轮询记录 / 试运行，以及管理端只读清单 `admin-list`（需 `signal:read`，见 [reference/signal-watcher.md](reference/signal-watcher.md)）
 - 管理工具审批规则：本人规则增删改查、启停、会话级规则提升，以及管理端只读清单（见 [reference/approval-rule.md](reference/approval-rule.md)）
 - 配置每日运营摘要：读取 / 修改本人偏好，按 `Asia/Shanghai` 时间立即试发昨日摘要（见 [reference/digest.md](reference/digest.md)）
+- 管理 Agent 问题上报：管理端列表 / 详情 / 状态处置（需 `agent-report:read` / `agent-report:write`，见 [reference/agent-report.md](reference/agent-report.md)）
 - 管理自定义 HTTP 工具：清单 / 新建 / 编辑 / 启停 / 删除 / 试运行与调用统计（需 `http_tool:read` / `http_tool:write`，见 [reference/http-tool.md](reference/http-tool.md)）
 - 管理用量预算：全局 / 用户 / Agent 月度预算，金额或 token 口径，超额提醒或拦截（见 [reference/budget.md](reference/budget.md)）
 - 管理三级 Shell 环境变量：用户 `env user`、工作区 `env workspace`、系统全局 `env system`（见 [reference/env.md](reference/env.md)）
@@ -161,3 +163,4 @@ mao auth login --username <用户名> --password <密码>
 | 审计日志 | [reference/audit.md](reference/audit.md) |
 | 系统设置 | [reference/settings.md](reference/settings.md) |
 | 用量预算（全局 / 用户 / Agent 月度预算，超额提醒或拦截） | [reference/budget.md](reference/budget.md) |
+| Agent 问题上报（管理端） | [reference/agent-report.md](reference/agent-report.md) |

@@ -31,12 +31,13 @@ import { WriteFileTool } from './impl/write-file-tool.js';
 import { EditFileTool } from './impl/edit-file-tool.js';
 import { GlobSearchTool } from './impl/glob-search-tool.js';
 import { GrepSearchTool } from './impl/grep-search-tool.js';
-import { ShellSessionTool, type ShellBaseUrlProvider, type ShellEcpInjector, type ShellLarkUatInjector, type ShellTokenIssuer, type ShellUserLookup } from './impl/shell-session-tool.js';
+import { ShellSessionTool, type ShellBaseUrlProvider, type ShellEcpInjector, type ShellLarkUatInjector, type ShellTokenIssuer, type ShellUserLookup, type ShellCompanySsoInjector } from './impl/shell-session-tool.js';
 import { WebSearchTool } from './impl/web-search-tool.js';
 import { OpenWebPageTool } from './impl/open-web-page-tool.js';
 import { DumpUserMessagesTool } from './impl/dump-user-messages-tool.js';
 import { GenerateImageTool } from './impl/generate-image-tool.js';
 import { EditImageTool } from './impl/edit-image-tool.js';
+import { ReportIssueTool, type AgentReportSink } from './impl/report-issue-tool.js';
 import { TaskCreateTool, TaskDeleteTool, TaskListTool, TaskUpdateTool } from './impl/task-tools.js';
 import {
   CreateScheduledTaskTool, DeleteScheduledTaskTool, ListScheduledTasksTool, UpdateScheduledTaskTool,
@@ -83,10 +84,18 @@ export interface DefaultToolRegistryDeps {
   shellEcpInjector?: ShellEcpInjector | null;
   shellLarkUatInjector?: ShellLarkUatInjector | null;
   shellBaseUrlProvider?: ShellBaseUrlProvider | null;
+  /** 公司 SSO 换票凭证（注入 shell 的 COMPANY_SSO_TOKEN）；未注入时不写该变量。 */
+  shellCompanySsoInjector?: CompanySsoTokenInjector | null;
   webSearch: () => Promise<WebSearchConfig>;
   webPage: WebPageConfig;
   runtimeDataResolver: RuntimeDataResolver;
   imageModelLookup: ImageModelLookup;
+  /**
+   * Agent 问题上报落库端口（report_issue，技术方案 2026-11-27）。
+   * 条件注册（同信号哨兵口径）：未注入（精简装配/单测）时工具不进注册表，
+   * 缺省装配工具集不变；生产装配必注入。可用性的运行时开关走 HarnessService 两级门控。
+   */
+  agentReportSink?: AgentReportSink | null;
   uploadDir: string;
   getUploadBaseUrl?: () => Promise<string>;
   /** servlet contextPath（默认 /api）：图片产物 image_url 派生静态 origin 用。 */
@@ -180,7 +189,7 @@ export function createDefaultToolRegistry(deps: DefaultToolRegistryDeps): ToolRe
       deps.pathSandbox, deps.shellSessionManager, deps.outputManager,
       deps.backgroundTaskManager, deps.gitTokenResolver,
       deps.jwtService, deps.shellUserLookup, deps.shellEcpInjector,
-      deps.shellLarkUatInjector, deps.shellBaseUrlProvider,
+      deps.shellLarkUatInjector, deps.shellBaseUrlProvider, deps.shellCompanySsoInjector,
     ),
     new WebSearchTool(deps.webSearch),
     new OpenWebPageTool(
@@ -215,6 +224,8 @@ export function createDefaultToolRegistry(deps: DefaultToolRegistryDeps): ToolRe
     // 通道推送逻辑移进策略（send-media-tool.ts）。
     ...createSendMediaTools(deps),
     new SpawnSubagentTool(deps.backgroundSubagentManager, deps.definitionRegistry),
+    // Agent 静默问题上报（2026-11-27）：同信号哨兵口径条件注册；可用性开关在 HarnessService 门控。
+    ...(deps.agentReportSink != null ? [new ReportIssueTool(deps.agentReportSink)] : []),
     new SubagentFollowupTool(deps.backgroundSubagentManager),
     new CheckSubagentTool(deps.backgroundSubagentManager),
     new CancelSubagentTool(deps.backgroundSubagentManager),

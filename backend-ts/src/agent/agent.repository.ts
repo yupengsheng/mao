@@ -143,6 +143,7 @@ export class MysqlAgentRepository implements AgentRepository {
         enabled: agent.enabled ?? 1,
         clientVisible: agent.clientVisible ?? 1,
         experienceLibraryEnabled: agent.experienceLibraryEnabled ?? 1,
+        reportIssueEnabled: agent.reportIssueEnabled ?? 1,
         deleted: 0,
       });
       await tx.insert('agent_prompt_versions', {
@@ -179,6 +180,7 @@ export class MysqlAgentRepository implements AgentRepository {
         isDefault: agent.isDefault,
         clientVisible: agent.clientVisible ?? 1,
         experienceLibraryEnabled: agent.experienceLibraryEnabled ?? 1,
+        reportIssueEnabled: agent.reportIssueEnabled ?? 1,
       });
       if (agent.systemPrompt !== current.systemPrompt) {
         await this.appendPromptVersion(tx, agent.id!, agent.systemPrompt, operatorId, null);

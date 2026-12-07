@@ -35,6 +35,8 @@ export interface AgentVO {
   clientVisible?: boolean;
   /** false = 不启用团队经验库（不挂载 团队经验/、不注入路标节）；true = CLOUD 会话挂载并注入 */
   experienceLibraryEnabled?: boolean;
+  /** 问题上报（report_issue）按 Agent 开关；缺省视为开启（与全局开关 AND） */
+  reportIssueEnabled?: boolean;
   /** Agent 默认模型 ID：会话未显式选模型时的优先回退（null=未配置，再回退全局默认模型） */
   defaultModelId?: number | null;
   skillNames?: string[];

@@ -26,6 +26,8 @@ import { EcpIdentityRepository } from './auth/ecp-identity.repository.js';
 import { createLarkUatInjector } from './auth/lark-uat-injector.js';
 import { MysqlEcpOauthStateRepository } from './auth/ecp-oauth.repository.js';
 import { MysqlEcpSessionRepository } from './auth/ecp-session.repository.js';
+import { MysqlCompanySsoTokenRepository } from './auth/company-sso-token.repository.js';
+import { createCompanySsoTokenInjector } from './auth/company-sso-token-injector.js';
 import { MysqlUserRepository } from './user/user.repository.js';
 import { UserService } from './user/user.service.js';
 import { GitCredentialService, assertGitCredentialSecret } from './user/git-credential.service.js';
@@ -122,6 +124,8 @@ import { StatisticsDbStore, StatisticsService } from './statistics/statistics.se
 import { createHostIo, HostStatusService, hostDiskProbes } from './statistics/host-status.service.js';
 import { FEISHU_DISLIKE_SOURCE, FeedbackRepository } from './feedback/feedback.repository.js';
 import { FeedbackDbLookup, FeedbackService } from './feedback/feedback.service.js';
+import { AgentReportRepository } from './agent-report/agent-report.repository.js';
+import { AgentReportService } from './agent-report/agent-report.service.js';
 import { AdminAnalyticsDbStore, AdminAnalyticsService } from './admin/admin-analytics.service.js';
 import { McpServerMapper, UserMcpPreferenceMapper } from './harness/mcp/mapper/mcp-server.mapper.js';
 import { McpSyncService } from './harness/mcp/local/mcp-sync-service.js';
@@ -387,6 +391,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const ecpOAuthRepo = new MysqlEcpOauthStateRepository(db);
   const ecpIdentityRepo = new EcpIdentityRepository(db);
   const ecpSessionRepo = new MysqlEcpSessionRepository(db, settingsSecret);
+  const companySsoTokenRepo = new MysqlCompanySsoTokenRepository(db, settingsSecret);
   const ecpAuth = new EcpAuthService(
     userRepo,
     ecpOAuthRepo,
@@ -595,7 +600,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     },
     // 事务内回写反馈状态必须同事务（db.transaction 把连接包成新 Db 传回调）
     db,
-  );  const fileChangeRepo = new FileChangeRepository(db);
+  );
+  // Agent 静默问题上报（技术方案 2026-11-27）：report_issue 工具落库 + admin 处置。
+  const agentReportRepository = new AgentReportRepository(db);
+  const agentReportService = new AgentReportService(agentReportRepository);
+  const fileChangeRepo = new FileChangeRepository(db);
   const compactionRepo = new SessionCompactionRepository(db);
   const sessionCompactionService = new SessionCompactionService(compactionRepo, messageRepo, sessionRepo);
   const sessionCompactionEventService = new SessionCompactionEventService(new SessionCompactionEventRepository(db));
@@ -741,6 +750,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     ecpSessionRepo,
     (userId) => runtimeResolver.resolveUserHomeDir(userId),
   );
+  const companySsoInjector = createCompanySsoTokenInjector(companySsoTokenRepo);
   const larkUatInjector = createLarkUatInjector({
     ecpInjector,
     ecpClient: new EcpClient(),
@@ -826,7 +836,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const containerRuntime = await assembleContainerRuntime({
     cfg, ctx, jwt, sessionRepo, userRepo, settingService, runtimeResolver, gitTokenResolver,
     envVariableService, uploadDir, userSkillsDir, shareDir, mcpClient, activityHeartbeat,
-    ecpInjector, larkUatInjector,
+    ecpInjector, companySsoInjector, larkUatInjector,
   });
   const { cloudRuntimeCfg, containerChannelHolder, channelServer, containerRegistry, containerHostsResolver, runtimeModeResolver, containerAutoUpgradeResolver, activateContainerRuntime, envelopeBuilder, dockerRouter, sendBytesBridge, mcpRuntimeProbe, routingMcpClient, ptyChannelHubs, ptyHubGeneration, containerPtyFactory, bootRuntimeMode, notifyAgentSwitched } = containerRuntime;
   // 会话内切换 Agent → 预热新 (userId, agentId) 容器（2026-11-07 复合容器方案 §5.8）
@@ -839,6 +849,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     shellToken: jwt,
     userLookup: { findById: (id: number) => userRepo.findById(id) as Promise<{ username: string } | null> },
     ecpInjector,
+    companySsoInjector,
     larkUatInjector,
     baseUrlProvider: { getSiteBaseUrl: () => settingService.getMaoBaseUrl() },
     // §5.13：仅容器用户注入 deps env（npm/pip 安装落到每用户 /deps 挂载），host 用户零变化
@@ -1026,7 +1037,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       return signalWatcherServiceRef;
     },
     sessionSvc, sessionMap, shellManager, outputManager, backgroundTasks, gitTokenResolver, jwt,
-    userRepo, ecpInjector, larkUatInjector, settingService, runtimeResolver, modelService,
+    userRepo, ecpInjector, companySsoInjector, larkUatInjector, settingService, runtimeResolver, modelService,
     wechatBridges, feishuMessageService, feishuMessageRepository, getFeishuClient,
     sendBytesBridge, sendFileStore: sendFileService,
     localDeliveryFetchService, sendDownloadTickets,
@@ -1200,7 +1211,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   });
   await registerAllRoutes({
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
-    authService, feishu, ecpAuth, userService, userRepo, permissionService,
+    authService, feishu, ecpAuth, companySsoTokens: companySsoTokenRepo, userService, userRepo, permissionService,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     fileService, sendFileService, sendDownloadTickets,
@@ -1231,6 +1242,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     watcherService, signalWatcherRepo,
     analyticsService, statisticsService, hostStatus, adminAnalytics,
     feedbackService,
+    agentReportService,
     memoryService,
     approvalRuleService,
     inboxService,

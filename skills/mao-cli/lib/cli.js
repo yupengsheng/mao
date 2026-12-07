@@ -36,6 +36,7 @@ const httpTool = require('./commands/http-tool');
 const signalWatcher = require('./commands/signal-watcher');
 const approvalRule = require('./commands/approval-rule');
 const digest = require('./commands/digest');
+const agentReport = require('./commands/agent-report');
 
 const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
 
@@ -89,6 +90,7 @@ const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
   system-command  指令管理：系统指令 CRUD、跨用户个人指令，以及提升为系统指令（管理员）
   budget          用量预算：全局 / 用户 / Agent 月度预算的增改删查
   http-tool       自定义 HTTP 工具：管理员配置（清单 / 新建 / 编辑 / 启停 / 删除 / 试运行）与调用统计（需 http_tool:read / http_tool:write）
+  agent-report    Agent 静默问题上报：管理端列表 / 详情 / 状态处置（需 agent-report:read / agent-report:write）
 
 环境变量:
   MAO_BASE_URL         私有化请设为自己的站点，如 https://mao.example.com
@@ -171,6 +173,7 @@ const MODULES = {
   'signal-watcher': signalWatcher,
   'approval-rule': approvalRule,
   digest,
+  'agent-report': agentReport,
 };
 
 const ADMIN_COMPAT = {

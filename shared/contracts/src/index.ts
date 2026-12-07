@@ -22,6 +22,7 @@ export type {
   InboxPreference,
 } from './inbox';
 export type { QuickCommandItem, QuickCommandsVO } from './command';
+export type { AgentReportCategory, AgentReportSeverity, AgentReportStatus } from './agent-report';
 export type {
   LlmCallScene,
   UsageRange,

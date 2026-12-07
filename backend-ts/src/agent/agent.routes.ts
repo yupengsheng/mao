@@ -50,6 +50,8 @@ interface CreateAgentRequest {
   defaultModelId?: number | null;
   clientVisible?: boolean | null;
   experienceLibraryEnabled?: boolean | null;
+  /** 问题上报按 Agent 开关：false=关闭；缺省开启。 */
+  reportIssueEnabled?: boolean | null;
 }
 
 interface UpdateAgentRequest {
@@ -68,6 +70,8 @@ interface UpdateAgentRequest {
   defaultModelId?: number | null;
   clientVisible?: boolean | null;
   experienceLibraryEnabled?: boolean | null;
+  /** 问题上报按 Agent 开关：undefined/null=不修改；false=关闭；true=开启。 */
+  reportIssueEnabled?: boolean | null;
 }
 
 interface ExperienceRequest {
@@ -194,6 +198,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       body.clientVisible,
       body.experienceLibraryEnabled,
       gitAllowedDomains,
+      body.reportIssueEnabled,
     );
     return sendOk(reply, await toVO(agent, agentService, userRepo));
   });
@@ -232,6 +237,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       body.clientVisible,
       body.experienceLibraryEnabled,
       gitAllowedDomains,
+      body.reportIssueEnabled,
     );
     return sendOk(reply, await toVO(agent, agentService, userRepo));
   });
@@ -389,6 +395,7 @@ async function toVO(
     enabled: agent.enabled !== 0,
     clientVisible: agent.clientVisible !== 0,
     experienceLibraryEnabled: agent.experienceLibraryEnabled !== 0,
+    reportIssueEnabled: agent.reportIssueEnabled !== 0,
     defaultModelId: agent.defaultModelId ?? null,
     createdAt: agent.createdAt ?? null,
     experiences: [],
