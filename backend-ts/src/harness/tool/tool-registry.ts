@@ -85,7 +85,7 @@ export interface DefaultToolRegistryDeps {
   shellLarkUatInjector?: ShellLarkUatInjector | null;
   shellBaseUrlProvider?: ShellBaseUrlProvider | null;
   /** 公司 SSO 换票凭证（注入 shell 的 COMPANY_SSO_TOKEN）；未注入时不写该变量。 */
-  shellCompanySsoInjector?: CompanySsoTokenInjector | null;
+  shellCompanySsoInjector?: ShellCompanySsoInjector | null;
   webSearch: () => Promise<WebSearchConfig>;
   webPage: WebPageConfig;
   runtimeDataResolver: RuntimeDataResolver;
