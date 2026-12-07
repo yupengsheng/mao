@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { utf8Prefix } from './utf8.js';
+import { clipByCodePoints, utf8Prefix } from './utf8.js';
 
 describe('utf8Prefix', () => {
   it('keeps a complete multibyte character that fits exactly', () => {
@@ -25,5 +25,21 @@ describe('utf8Prefix', () => {
     const source = Buffer.from('abc', 'utf8');
     expect(utf8Prefix(source, -1)).toBe('');
     expect(utf8Prefix(source, Number.NaN)).toBe('');
+  });
+});
+
+describe('clipByCodePoints', () => {
+  it('returns the source unchanged when it fits', () => {
+    expect(clipByCodePoints('abc', 3)).toBe('abc');
+    expect(clipByCodePoints('abc', 10)).toBe('abc');
+  });
+
+  it('falls back one code unit instead of splitting a surrogate pair', () => {
+    expect(clipByCodePoints('a😀b', 2)).toBe('a');
+    expect(clipByCodePoints('a😀b', 3)).toBe('a😀');
+  });
+
+  it('normalizes negative limits to an empty string', () => {
+    expect(clipByCodePoints('abc', -1)).toBe('');
   });
 });

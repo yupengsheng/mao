@@ -20,7 +20,7 @@
 | `harness.progressNote.cooldownRounds` | `5` | 两次播报的最小间隔轮数，范围 1–50 |
 | `harness.progressNote.maxPerExecution` | `20` | 单次执行最多触发的播报调用数 |
 
-播报使用 `session_progress` LLM 调用场景，旁路调用复用主请求参数，不写入会话消息；桌面/Web、终端 TUI 与飞书/钉钉进度卡展示，历史播报随会话首屏返回；输出超过 500 字时由后端按 Unicode 码点截断并追加省略号。设置保存后下一次执行生效。
+播报使用 `session_progress` LLM 调用场景，每次生成一句第一人称说明（已得到的结果与下一步打算），旁路调用复用主请求参数，不写入会话消息；桌面/Web、终端 TUI 与飞书/钉钉进度卡展示，历史播报随会话首屏返回；输出超过 500 字时由后端按 Unicode 码点截断并追加省略号。设置保存后下一次执行生效。
 
 Shell 环境变量的注入总开关是 `shell.envVars.enabled`（`true` / `false`，缺省视为开启）。三层变量本身不在本模块，用 `mao env`，见 [env.md](env.md)。
 

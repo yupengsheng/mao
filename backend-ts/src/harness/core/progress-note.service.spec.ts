@@ -105,7 +105,8 @@ describe('progress-note.service', () => {
     expect(sent?.stream).toBe(false);
     expect(sent?.messages).toHaveLength(REQUEST.messages!.length + 1);
     const tail = sent!.messages![sent!.messages!.length - 1];
-    expect(String(tail.content)).toContain('当前任务进展');
+    expect(String(tail.content)).toContain('当前进展');
+    expect(String(tail.content)).toContain('不要用「正在……」');
   });
 
   it('增量播报：上次文本与覆盖轮次进入尾部 prompt，成功后回传文本', async () => {

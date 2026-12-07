@@ -133,6 +133,7 @@ function makeService(options: {
     undefined,
     undefined,
     undefined,
+    undefined,
     options.searchLimiter,
   );
   return { service, sessionRepo, messageRepo, fileChangeRepo, agentLookup, modelLookup, txDb, sessionCompactionService, sessionCompactionEventService };
