@@ -2,7 +2,7 @@
   <div class="side-chat-panel">
     <!-- 消息列表 -->
     <div class="messages" ref="messagesContainer"
-      @touchstart.passive="handleTouchStart" @touchmove.passive="handleTouchMove"
+      @touchstart.passive="handleTouchStart" @touchmove="handleTouchMove"
       @pointerdown="handlePointerDown">
       <!-- LOCAL 边路会话执行端提示：当前设备即绑定执行端时组件内部不渲染 -->
       <LocalTargetBanner
@@ -1255,7 +1255,10 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
 
 .messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding-top: 16px;
   margin-bottom: 10px;
   scrollbar-width: none;

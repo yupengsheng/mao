@@ -132,11 +132,41 @@ describe('会话切换自动定位', () => {
     const s = setup()
     const generation = s.beginRestore()
     s.handleTouchStart({ touches: [{ clientY: 100 }] } as unknown as TouchEvent)
-    s.handleTouchMove({ touches: [{ clientY: 150 }] } as unknown as TouchEvent)
+    s.handleTouchMove({ touches: [{ clientY: 150 }], preventDefault: vi.fn() } as unknown as TouchEvent)
     s.el.scrollTop = 600
     s.completeRestore(generation)
     await frame()
     expect(s.el.scrollTop).toBe(600)
+  })
+
+  it('触摸到消息框边界时阻止 iOS 把剩余手势传给外层页面', () => {
+    const s = setup()
+    const preventDefault = vi.fn()
+
+    s.handleTouchStart({ touches: [{ clientY: 100 }] } as unknown as TouchEvent)
+    s.handleTouchMove({
+      touches: [{ clientY: 150 }],
+      preventDefault,
+    } as unknown as TouchEvent)
+    expect(preventDefault).toHaveBeenCalledOnce()
+
+    s.el.scrollTop = 1500
+    preventDefault.mockClear()
+    s.handleTouchStart({ touches: [{ clientY: 150 }] } as unknown as TouchEvent)
+    s.handleTouchMove({
+      touches: [{ clientY: 100 }],
+      preventDefault,
+    } as unknown as TouchEvent)
+    expect(preventDefault).toHaveBeenCalledOnce()
+
+    s.el.scrollTop = 600
+    preventDefault.mockClear()
+    s.handleTouchStart({ touches: [{ clientY: 150 }] } as unknown as TouchEvent)
+    s.handleTouchMove({
+      touches: [{ clientY: 100 }],
+      preventDefault,
+    } as unknown as TouchEvent)
+    expect(preventDefault).not.toHaveBeenCalled()
   })
 
   it('旧分页返回不能覆盖新会话位置（包括 A→B→A）', async () => {

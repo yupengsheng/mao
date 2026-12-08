@@ -66,7 +66,7 @@
              滚走，且整条祖先链无定位祖先时回落视口（0.0.337 类 bug） -->
         <div class="messages-wrap">
         <div class="messages" ref="messagesContainer" :aria-busy="historyLoading"
-        @touchstart.passive="handleTouchStart" @touchmove.passive="handleTouchMove"
+        @touchstart.passive="handleTouchStart" @touchmove="handleTouchMove"
         @pointerdown="handlePointerDown">
         <!-- LOCAL 会话执行端提示：当前设备即绑定执行端时组件内部不渲染 -->
         <LocalTargetBanner
@@ -1039,7 +1039,11 @@ function handleNewTaskAgentChange(id: string | null) {
 
 .messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  /* 消息框是移动端唯一的纵向滚动容器，触底后不能把手势传给任务外层。 */
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   /* 键盘改变布局高度时，禁止 WebKit 滚动锚定把消息背景再推移一次。 */
   overflow-anchor: none;
   padding-top: 16px;

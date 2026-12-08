@@ -56,6 +56,18 @@ describe('对话区自动滚动共用 useChatScroll', () => {
     expect(useChatScroll).toContain('cancelScheduledFollow()')
   })
 
+  it('移动端消息框隔离滚动边界，并允许旧 iOS 触摸兜底阻止外层滚动', () => {
+    for (const [name, src] of [['ChatPanel', chatPanel], ['SideChatPanel', sidePanel], ['SubagentChatPanel', subagentPanel]] as const) {
+      expect(src, `${name} 的 touchmove 不能是 passive，否则边界无法 preventDefault`).toContain('@touchmove="handleTouchMove"')
+      expect(src, `${name} 缺少消息框高度收缩约束`).toContain('min-height: 0;')
+      expect(src, `${name} 缺少移动端滚动边界隔离`).toContain('overscroll-behavior: contain;')
+      expect(src, `${name} 缺少 iOS 原生滚动`).toContain('-webkit-overflow-scrolling: touch;')
+    }
+    expect(useChatScroll).toContain('event.preventDefault()')
+    expect(useChatScroll).toContain('const atTop = el.scrollTop <= 0')
+    expect(useChatScroll).toContain('const atBottom = distanceFromBottom(el) <= 0')
+  })
+
   it('useChatScroll 暴露 resumeFollow：显式恢复跟随（发送 / 回到最新）', () => {
     expect(useChatScroll).toContain('function resumeFollow()')
     // 必须先复位再定位，否则 scrollToBottom 内部的上滑守卫会把这次定位吞掉

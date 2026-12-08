@@ -329,7 +329,21 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
   function handleTouchMove(event: TouchEvent) {
     markGesture()
     const y = event.touches[0]?.clientY
-    if (y != null && touchY != null && y > touchY) stopFollowing()
+    if (y != null && touchY != null) {
+      const deltaY = y - touchY
+      if (deltaY > 0) stopFollowing()
+
+      // iOS 旧版本对 overscroll-behavior 支持不完整。消息框到达边界后，
+      // 非 passive 的 touchmove 兜底阻止 WebView 把剩余手势传给外层页面。
+      const el = container.value
+      if (el && Math.abs(deltaY) > 0) {
+        const atTop = el.scrollTop <= 0
+        const atBottom = distanceFromBottom(el) <= 0
+        if ((deltaY > 0 && atTop) || (deltaY < 0 && atBottom)) {
+          event.preventDefault()
+        }
+      }
+    }
     touchY = y
   }
 

@@ -6,7 +6,7 @@
     </div>
 
     <div class="messages" ref="messagesContainer"
-      @touchstart.passive="handleTouchStart" @touchmove.passive="handleTouchMove"
+      @touchstart.passive="handleTouchStart" @touchmove="handleTouchMove"
       @pointerdown="handlePointerDown">
       <div v-if="displayMessages.length === 0 && !sending" class="subagent-empty">
         <el-icon :size="40" class="empty-icon"><Opportunity /></el-icon>
@@ -387,9 +387,11 @@ onUnmounted(() => {
 
 .messages {
   flex: 1;
-  overflow-y: auto;
-  padding: 12px 16px 24px;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 16px 24px;
   scrollbar-width: none;
 }
 
