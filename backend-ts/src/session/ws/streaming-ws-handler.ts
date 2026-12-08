@@ -8,6 +8,7 @@ import { imageUrlFromPart } from '../session-vo.js';
 import { stripImageUrlLines } from '../util/image-url-annotation.js';
 import { queueWaitMsOf } from '../../openapi/open-api-call-log.logic.js';
 import type { TaskWaitReleaseReason } from '../../harness/core/task-wait-observer.js';
+import type { LocalFileFetchChunkFrame } from '../../harness/local/local-file-fetch.service.js';
 
 /** 轻量读取入站帧类型：鉴权窗口排队只关心是否为 auth，解析失败按未知类型处理。 */
 function peekFrameType(payload: string): string | null {
@@ -161,6 +162,10 @@ export interface WsHandlerDeps {
     completeToolRequest(sessionId: number, requestId: string, result: string): void;
     completeToolRequestError(sessionId: number, requestId: string, error: string): void;
   };
+  /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：file_fetch_result 分片拼装。 */
+  localFileFetchService: {
+    handleChunk(sessionId: number, requestId: string, frame: LocalFileFetchChunkFrame, socketId?: string | null): void;
+  };
   /** LOCAL 发送字节委托读取：执行端按区间回包，状态机在 LocalDeliveryFetchService。 */
   localDeliveryFetchService: {
     handleResult(
@@ -169,6 +174,11 @@ export interface WsHandlerDeps {
       frame: { ok?: unknown; data?: unknown; size?: unknown; mtimeMs?: unknown; sha256?: unknown; error?: unknown },
       socketId?: string | null,
     ): void;
+  };
+  /** LOCAL 会话文件浏览代理（技术方案 2026-11-17）：file_op_result 入站完成 + 断线清理。 */
+  remoteFileProxyService?: {
+    complete(requestId: string, ok: boolean, data: unknown): void;
+    failAllForSocket(socket: { id: string } | null | undefined): void;
   };
   askUserQuestionsRegistry: {
     failAllForSession(sessionId: number): void;
@@ -550,6 +560,8 @@ export class StreamingWsHandler {
     // 执行连接可能已交接给同设备新连接，那些连接上在途的请求仍会正常返回，不能被误杀；
     // 本连接上的请求（含接管前已下发的）自身断开后不可能被接手，必须立即失败。
     this.deps.localToolSessionRegistry.failAllForSocket(session);
+    // 文件浏览代理在途请求同样只失败下发到本连接的（连接交接不误杀）
+    this.deps.remoteFileProxyService?.failAllForSocket(session);
     // 页面连接断开：先让该连接上所有等待中的页面工具立即失败，再注销连接与绑定。
     for (const boundSessionId of this.deps.registry.getEmbedSessionsForConnection(session)) {
       this.deps.embedPageToolRegistry.failSession(boundSessionId, '页面连接已断开，页面操作已取消', 'embed_client_not_connected');
@@ -759,6 +771,8 @@ export class StreamingWsHandler {
       case 'mcp_tools_report': await this.handleMcpToolsReport(userId, root); break;
       case 'tool_result': await this.handleToolResult(userId, root); break;
       case 'tool_error': await this.handleToolError(userId, root); break;
+      case 'file_fetch_result': await this.handleFileFetchResult(session, userId, root); break;
+      case 'file_op_result': await this.handleFileOpResult(userId, root); break;
       case 'delivery_read_result': await this.handleDeliveryReadResult(session, userId, root); break;
       case 'page_tool_result': await this.handlePageToolResult(session, userId, root); break;
       case 'tool_approval': await this.handleToolApproval(session, userId, root); break;
@@ -1700,6 +1714,29 @@ export class StreamingWsHandler {
     if (sessionId == null || requestId == null) return;
     if (!(await this.requireOwnedSession(userId, sessionId))) return;
     this.deps.localToolSessionRegistry.completeToolRequestError(sessionId, requestId, error);
+  }
+
+  /** LOCAL 会话文件浏览代理（技术方案 2026-11-17）：执行端回包完成在途请求，异常收敛为拒绝。 */
+  private async handleFileOpResult(userId: number, root: Record<string, unknown>): Promise<void> {
+    const sessionId = this.getLong(root, 'sessionId');
+    const requestId = typeof root.requestId === 'string' ? root.requestId : null;
+    if (sessionId == null || requestId == null) return;
+    if (!(await this.requireOwnedSession(userId, sessionId))) return;
+    this.deps.remoteFileProxyService?.complete(requestId, root.ok === true, root.ok === true ? root.data : root.error);
+  }
+
+  /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：执行端分片回传，拼装由 LocalFileFetchService 负责。 */
+  private async handleFileFetchResult(session: WsSocket, userId: number, root: Record<string, unknown>): Promise<void> {
+    const sessionId = this.getLong(root, 'sessionId');
+    const requestId = typeof root.requestId === 'string' ? root.requestId : null;
+    if (sessionId == null || requestId == null) return;
+    if (!(await this.requireOwnedSession(userId, sessionId))) return;
+    this.deps.localFileFetchService.handleChunk(sessionId, requestId, {
+      seq: root.seq,
+      total: root.total,
+      data: root.data,
+      error: root.error,
+    }, session.id);
   }
 
   /** LOCAL 发送字节委托读取（2026-11-25 R2）：执行端按区间回包，状态机由 LocalDeliveryFetchService 负责。 */

@@ -410,6 +410,7 @@ interface ElectronAPI {
   gitFetch(workspace: string | undefined, repoPath: string | undefined): Promise<GitOperationResult>
   gitSwitchBranch(workspace: string | undefined, repoPath: string | undefined, branch: string, create?: boolean): Promise<GitOperationResult>
   gitStashOp(workspace: string | undefined, repoPath: string | undefined, action: GitStashAction, ref: string): Promise<GitOperationResult>
+  gitDiscard(workspace: string | undefined, repoPath: string | undefined, paths: string[] | null, expectedDigest?: string): Promise<GitOperationResult>
   checkForUpdate(): Promise<{ skipped?: boolean; reason?: string; updateInfo?: AppUpdateInfo | null }>
   installUpdate(): Promise<{ success: boolean; error?: string }>
   onUpdateChecking(callback: (data: { feedUrl?: string }) => void): RemoveListener
@@ -432,6 +433,7 @@ interface ElectronAPI {
   localReadFile(args: any): Promise<any>
   /** LOCAL 二进制字节读取（技术方案 §5.2）：zip / xlsx / docx / 媒体预览取数，返回 Buffer（结构化克隆为 Uint8Array）。 */
   localReadBytes(args: { path: string }): Promise<{ bytes?: Uint8Array; size?: number; error?: string }>
+  localReadWorkspaceBytes?(args: { workspace: string; path: string }): Promise<{ bytes?: Uint8Array; size?: number; error?: string }>
   localWriteFile(args: any): Promise<any>
   localEditFile(args: any): Promise<any>
   listWorkspaceFiles(workspace: string, filter?: string, limit?: number): Promise<WorkspaceFile[]>

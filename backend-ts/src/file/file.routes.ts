@@ -1,4 +1,5 @@
 import { createReadStream, existsSync, statSync, unlinkSync } from 'node:fs';
+import { Buffer } from 'node:buffer';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { lookup as mimeLookup } from 'mime-types';
 import type { FastifyInstance, FastifyReply, FastifyRequest, RouteShorthandOptions } from 'fastify';
@@ -19,6 +20,9 @@ import type { FileEntity, FileService } from './file.service.js';
 import type { SendFileDownloadTarget, SendFileEntity, SendFileService } from './send-file.service.js';
 import type { SendDownloadTicketService } from './send-download-ticket.service.js';
 import type { WorkspaceBrowseService, ZipResult } from './workspace-browse.service.js';
+import type { LocalFileFetchOutcome } from '../harness/local/local-file-fetch.service.js';
+import { hasImageFileExtension } from '../harness/local/local-file-fetch.service.js';
+import type { RemoteFileProxyService, RemoteFileOp } from './remote-file-proxy.service.js';
 import type { WorkspaceGitService } from './workspace-git.service.js';
 import type { GitCommitMessageService } from './git-commit-message.service.js';
 import type { GitWriteOperationService, LocalGitActivity } from './git-write-operation.service.js';
@@ -29,12 +33,21 @@ export interface FileRouteDeps {
   fileService: FileService;
   sessionService: Pick<SessionService, 'getSession'>;
   workspaceBrowseService: WorkspaceBrowseService;
+  /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：workspace-download 的 LOCAL 分流走它，绝不直读服务器文件系统。 */
+  localFileFetchService: {
+    fetch(sessionId: number, userId: number, relativePath: string, workspace: string | null | undefined): Promise<LocalFileFetchOutcome>;
+  };
   workspaceGitService: WorkspaceGitService;
   gitCommitMessageService: GitCommitMessageService;
   gitWriteOperationService: GitWriteOperationService;
   workspaceWriteService: WorkspaceWriteService;
   workspaceOverviewService: WorkspaceOverviewService;
   pathSandbox: PathSandbox;
+  /**
+   * LOCAL 会话文件浏览的 WS 代理（技术方案 2026-11-17）：未注入时 LOCAL browse 直接报
+   * 服务不可用，绝不回落 WorkspaceBrowseService——LOCAL 的 workspace 是设备上的绝对路径。
+   */
+  remoteFileProxyService?: RemoteFileProxyService;
   /** 发送附件快照：本地 / 云代读在实现里，路由只做鉴权与响应头。 */
   sendFileService: SendFileService;
   /** 快照下载的短时票据：1GB 下载直接导航，不把 JWT 放进 URL。 */
@@ -49,7 +62,16 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
   const {
     fileService, sessionService, workspaceBrowseService, workspaceGitService,
     gitCommitMessageService, gitWriteOperationService, workspaceWriteService, workspaceOverviewService, pathSandbox,
+    localFileFetchService,
   } = deps;
+
+  /**
+   * LOCAL 会话二进制类端点的明确拒绝：必须非 2xx——前端 fetch 仅在 !resp.ok 时读错误 JSON，
+   * BusinessException 经 handleError 默认映射 HTTP 200 信封会被 resp.ok 放行、把 JSON 当 blob 渲染。
+   */
+  function rejectLocalBinaryBrowse(reply: FastifyReply, message: string): FastifyReply {
+    return sendJson(reply, 400, fail(ErrorCode.PARAM_INVALID.code, message));
+  }
 
   const multiZipOptions: RouteShorthandOptions = {
     bodyLimit: 512 * 1024,
@@ -85,6 +107,18 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
 
   function experienceDirOf(session: Session): string | undefined {
     return experienceDirForSession(session, deps.experienceDirForAgent);
+  }
+
+  /**
+   * LOCAL 会话读类 browse 端点（list / read / search / files）经 WS 代理到绑定执行端设备。
+   * 归一化（mtime→mtimeMs、补 workspaceRoot）收敛在 proxy service 单点。
+   */
+  async function browseViaProxy(session: Session, op: RemoteFileOp, params: Record<string, unknown>): Promise<unknown> {
+    const proxy = deps.remoteFileProxyService;
+    if (proxy == null) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '本地文件远程浏览服务不可用');
+    }
+    return proxy.execute(session, op, params);
   }
 
   /**
@@ -195,6 +229,12 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     const userId = requireUserId(request);
     const sessionId = requireQueryLong(request, 'sessionId');
     const session = await requireOwnedSession(userId, sessionId);
+    if (session.executionMode === 'LOCAL') {
+      // 移动端 @ 文件引用面板真实调用本端点：LOCAL 分流到执行端设备，杜绝读到服务端同路径的错误数据
+      return sendOk(reply, await browseViaProxy(session, 'files', {
+        filter: queryOptStr(request, 'filter'), limit: queryOptInt(request, 'limit') ?? 20,
+      }));
+    }
     const files = fileService.listWorkspaceFiles(
       session.workspace!, queryOptStr(request, 'filter'), queryOptInt(request, 'limit') ?? 20,
     );
@@ -204,6 +244,9 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
   app.get('/v1/files/workspace-directory', async (request, reply) => {
     const userId = requireUserId(request);
     const session = await requireOwnedSession(userId, requireQueryLong(request, 'sessionId'));
+    if (session.executionMode === 'LOCAL') {
+      return sendOk(reply, await browseViaProxy(session, 'list', { dir: queryOptStr(request, 'dir') }));
+    }
     return sendOk(reply, workspaceBrowseService.listDirectory(
       session.workspace!, queryOptStr(request, 'dir'), experienceDirOf(session),
     ));
@@ -219,6 +262,11 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     if (pattern.length > 100) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '搜索关键词过长');
     }
+    if (session.executionMode === 'LOCAL') {
+      return sendOk(reply, await browseViaProxy(session, 'search', {
+        pattern, limit: queryOptInt(request, 'limit') ?? 100,
+      }));
+    }
     return sendOk(reply, workspaceBrowseService.searchFiles(
       session.workspace!, pattern, queryOptInt(request, 'limit') ?? 100, experienceDirOf(session),
     ));
@@ -229,6 +277,11 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     const session = await requireOwnedSession(userId, requireQueryLong(request, 'sessionId'));
     const path = queryOptStr(request, 'path');
     if (path == null) throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少必要参数');
+    if (session.executionMode === 'LOCAL') {
+      return sendOk(reply, await browseViaProxy(session, 'read', {
+        path, offset: queryOptInt(request, 'offset') ?? 0, limit: queryOptInt(request, 'limit') ?? 5000,
+      }));
+    }
     return sendOk(reply, await workspaceBrowseService.readFile(
       session.workspace!, path, queryOptInt(request, 'offset') ?? 0, queryOptInt(request, 'limit') ?? 5000,
       experienceDirOf(session),
@@ -240,6 +293,18 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
     const session = await requireOwnedSession(userId, requireQueryLong(request, 'sessionId'));
     const path = queryOptStr(request, 'path');
     if (path == null) throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少必要参数');
+    // LOCAL 分流（方案 2026-11-18）：按需委托绑定执行端读取工作区图片，服务端不落盘不存库。
+    // LOCAL 会话的 workspace 是设备上的绝对路径，直读服务器路径会返回错误机器的数据。
+    // 失败必须非 2xx：前端 fetch 仅在 !resp.ok 时读错误 JSON；<img> 对 400 同样触发回退占位。
+    if (session.executionMode === 'LOCAL') {
+      // 图片白名单外不进委托（双端同表口径）：zip / xlsx 等消费方拿到明确的「暂不支持远程下载」。
+      if (!hasImageFileExtension(path)) {
+        return rejectLocalBinaryBrowse(reply, '本地任务暂不支持远程下载文件，请在桌面客户端查看');
+      }
+      const outcome = await localFileFetchService.fetch(session.id!, userId, path, session.workspace);
+      if (!outcome.ok) return rejectLocalBinaryBrowse(reply, outcome.error);
+      return sendBuffer(reply, outcome.bytes, outcome.fileName, outcome.mime);
+    }
     const result = workspaceBrowseService.downloadFile(session.workspace!, path, experienceDirOf(session));
     const mediaType = mimeLookup(result.path) || 'application/octet-stream';
     return sendFile(reply, result.path, result.fileName, mediaType, result.size, 'attachment');
@@ -455,6 +520,14 @@ export function registerFileRoutes(app: FastifyInstance, deps: FileRouteDeps): v
       throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少必要参数');
     }
     return sendOk(reply, await gitWriteOperationService.stashOp(session, body.repoPath, body.action, body.ref));
+  });
+
+  // 撤销未提交改动：paths 省略 / null = 全部（须带 expectedDigest），数组 = 只撤这些文件
+  app.post('/v1/files/workspace-git-discard', async (request, reply) => {
+    const userId = requireUserId(request);
+    const body = bodyOf<{ sessionId?: number; repoPath?: string; paths?: unknown; expectedDigest?: unknown }>(request);
+    const session = await requireOwnedCloudGitSession(userId, body.sessionId!);
+    return sendOk(reply, await gitWriteOperationService.discard(session, body.repoPath, body.paths ?? null, body.expectedDigest));
   });
 
   app.post('/v1/files/workspace-mkdir', async (request, reply) => {
@@ -979,6 +1052,20 @@ function sendFile(
     .type(contentType)
     .header('Content-Length', String(size));
   return reply.send(createReadStream(filePath));
+}
+
+/** sendFile 的内存 Buffer 变体：LOCAL 正文图片委托读取的结果不经磁盘，直接回给请求方。 */
+function sendBuffer(
+  reply: FastifyReply,
+  buffer: Buffer,
+  fileName: string,
+  contentType: string,
+): FastifyReply {
+  reply
+    .header('Content-Disposition', contentDisposition('attachment', fileName))
+    .type(contentType)
+    .header('Content-Length', String(buffer.length));
+  return reply.send(buffer);
 }
 
 async function readWorkspaceUpload(request: FastifyRequest): Promise<{

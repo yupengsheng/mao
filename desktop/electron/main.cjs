@@ -21,6 +21,7 @@ const { createPipWindowManager } = require('./pipWindow.cjs')
 const { createBrowserLiveRuntime } = require('./browserLive.cjs')
 const { createBrowserLiveRecordFlag } = require('./browserLiveRecordFlag.cjs')
 const { readFileBytes } = require('./localFileBytes.cjs')
+const { readWorkspaceBytes } = require('./localWorkspaceRead.cjs')
 const {
   openDeliveryFile,
   readDeliveryChunk,
@@ -1394,7 +1395,7 @@ function isGitWorkspace(workspace) {
 }
 
 const { getGitStatus, refreshGitStatus, getGitFileDiff, listGitRepos, getGitLog, getGitCommitFiles, getGitCommitFileDiff, getGitBranchCompare, getGitBranchCompareFileDiff, getGitBranches, getGitStashes, getGitRemotes } = require('./gitStatus.cjs')
-const { buildCommitInput, commit: gitCommit, pull: gitPull, push: gitPush, fetch: gitFetch, switchBranch: gitSwitchBranch, stashOp: gitStashOp } = require('./gitOperations.cjs')
+const { buildCommitInput, commit: gitCommit, pull: gitPull, push: gitPush, fetch: gitFetch, switchBranch: gitSwitchBranch, stashOp: gitStashOp, discard: gitDiscard } = require('./gitOperations.cjs')
 
 function loadMainContent() {
   if (process.env.NODE_ENV === 'development' && !app.isPackaged) {
@@ -2297,6 +2298,11 @@ ipcMain.handle('git-stash-op', async (_event, { workspace, repoPath, action, ref
   return gitStashOp(workspace || currentWorkspace, repoPath, action, ref)
 })
 
+// 撤销未提交改动（技术方案 2026-11-23）：paths 省略 = 全部，此时必须带确认摘要
+ipcMain.handle('git-discard', async (_event, { workspace, repoPath, paths, expectedDigest } = {}) => {
+  return gitDiscard(workspace || currentWorkspace, repoPath, paths ?? null, expectedDigest)
+})
+
 ipcMain.handle('open-external', async (event, url) => {
   if (typeof url !== 'string' || !url.trim()) {
     throw new Error('URL is required')
@@ -2475,6 +2481,16 @@ ipcMain.handle('local-read-bytes', async (event, { path: filePath }) => {
   try {
     const resolvedPath = resolveWorkspacePath(filePath)
     return readFileBytes(resolvedPath)
+  } catch (e) {
+    return { error: e.message }
+  }
+})
+
+// file_fetch 委托读取（方案 2026-11-18）：workspace + 相对路径在主进程拼装并 containment 校验。
+// 不沿用 local-read-bytes 的绝对路径直通口子；只读操作，不写 currentWorkspace、不走审批。
+ipcMain.handle('local-read-workspace-bytes', async (event, { workspace, path: relativePath }) => {
+  try {
+    return readWorkspaceBytes(workspace, relativePath)
   } catch (e) {
     return { error: e.message }
   }

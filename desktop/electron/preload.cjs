@@ -59,6 +59,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gitFetch: (workspace, repoPath) => ipcRenderer.invoke('git-fetch', { workspace, repoPath }),
   gitSwitchBranch: (workspace, repoPath, branch, create) => ipcRenderer.invoke('git-switch-branch', { workspace, repoPath, branch, create }),
   gitStashOp: (workspace, repoPath, action, ref) => ipcRenderer.invoke('git-stash-op', { workspace, repoPath, action, ref }),
+  gitDiscard: (workspace, repoPath, paths, expectedDigest) => ipcRenderer.invoke('git-discard', { workspace, repoPath, paths, expectedDigest }),
   checkForUpdate: () => ipcRenderer.invoke('check-for-update'),
   installUpdate: () => ipcRenderer.invoke('install-update'),
   onUpdateChecking: (callback) => onIpc('update-checking', callback),
@@ -85,6 +86,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Local tool execution - direct IPC (for renderer-initiated calls)
   localReadFile: (args) => ipcRenderer.invoke('local-read-file', args),
   localReadBytes: (args) => ipcRenderer.invoke('local-read-bytes', args),
+  // file_fetch 委托读取（方案 2026-11-18）：workspace + 相对路径，主进程 containment 校验
+  localReadWorkspaceBytes: (payload) => ipcRenderer.invoke('local-read-workspace-bytes', payload),
   // delivery_read 委托读取（2026-11-25 send_file 1GB R2）：open / read / digest / close 四段，
   // open 校验路径并返回 size / mtimeMs，read 按 offset 读一片（512KB），digest 求整份 sha256。
   localDeliveryOpen: (payload) => ipcRenderer.invoke('local-delivery-open', payload),

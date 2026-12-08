@@ -117,7 +117,7 @@ const LOCAL_SEARCH_MAX_DIRS = 500
 const LOCAL_SEARCH_MAX_DEPTH = 10
 
 /** 本地模式按文件名有界搜索：BFS 逐层经 Electron IPC listDirectory 遍历，符号链接不入队防止环路 */
-async function searchLocalWorkspace(
+export async function searchLocalWorkspace(
   workspace: string,
   pattern: string,
   limit?: number,

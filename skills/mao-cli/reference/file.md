@@ -105,6 +105,8 @@ mao file download --id 8 --out /tmp/a.pdf
 
 在会话工作区内按过滤条件列出文件。会话必须属于当前用户且已配置 workspace。
 
+LOCAL 会话的工作区在用户设备上：`workspace-list`、`workspace-directory`、`workspace-search`、`workspace-read` 由绑定的桌面执行端回包，服务端只转发；执行端离线或连接类型不支持文件能力时直接报错，不读服务器磁盘。
+
 ### 参数说明
 
 | 参数 | 必填 | 类型 | 默认值 | 含义 |

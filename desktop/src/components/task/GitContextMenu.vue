@@ -30,13 +30,20 @@
         <el-icon><Download /></el-icon>
         <span>下载此文件</span>
       </div>
+      <template v-if="showDiscard">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-item" @click="$emit('discard')">
+          <el-icon><RefreshLeft /></el-icon>
+          <span>{{ discardLabel || '撤销此改动' }}</span>
+        </div>
+      </template>
     </div>
   </Teleport>
 </template>
 
 <script setup lang="ts">
 import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { DocumentCopy, FolderOpened, ChatDotRound, Download } from '@element-plus/icons-vue'
+import { DocumentCopy, FolderOpened, ChatDotRound, Download, RefreshLeft } from '@element-plus/icons-vue'
 
 const props = defineProps<{
   visible: boolean
@@ -44,9 +51,14 @@ const props = defineProps<{
   y: number
   showOpenInFinder?: boolean
   showDownloadActions?: boolean
+  /** 中央 Git 管理器「变更」视图：末尾加撤销项（侧边栏 / 文件变更面板不传，菜单保持原四项） */
+  showDiscard?: boolean
+  /** 文件「撤销此改动」/ 目录「撤销此目录的改动」 */
+  discardLabel?: string
 }>()
 
 const emit = defineEmits<{
+  discard: []
   'copy-absolute': []
   'copy-relative': []
   'open-in-finder': []

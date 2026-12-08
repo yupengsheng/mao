@@ -51,6 +51,8 @@ import type { AskUserQuestionsRegistry } from './harness/tool/ask-user-questions
 import type { InFlightToolRegistry } from './harness/core/in-flight-tool-registry.js';
 import type { SessionTreeSignalPublisher } from './harness/approval/session-tree-signal-publisher.js';
 import type { WorkspaceBrowseService } from './file/workspace-browse.service.js';
+import type { LocalFileFetchService } from './harness/local/local-file-fetch.service.js';
+import type { RemoteFileProxyService } from './file/remote-file-proxy.service.js';
 import type { TerminalManager } from './harness/terminal/terminal-manager.js';
 import type { WorkspaceGitService } from './file/workspace-git.service.js';
 import type { GitCommitMessageService } from './file/git-commit-message.service.js';
@@ -300,6 +302,10 @@ export interface RouteDeps {
   failedSessionRecovery?: FailedSessionRecoveryService;
   treeSignalPublisher: SessionTreeSignalPublisher;
   workspaceBrowse: WorkspaceBrowseService;
+  /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：workspace-download 的 LOCAL 分流走它。 */
+  localFileFetch: LocalFileFetchService;
+  /** LOCAL 会话文件浏览的 WS 代理（技术方案 2026-11-17）。 */
+  remoteFileProxy: RemoteFileProxyService;
   terminalManager: TerminalManager;
   workspaceGit: WorkspaceGitService;
   gitCommitMsg: GitCommitMessageService;
@@ -411,6 +417,8 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     sessionCompactionEventService, sessionCompactionService, runTraceService, runTraceRecordService,
     approvalRegistry, askUserQuestionsRegistry, inFlightToolRegistry, treeSignalPublisher,
     workspaceBrowse, terminalManager, workspaceGit, gitCommitMsg, gitWrite, runtimeResolver,
+    localFileFetch,
+    remoteFileProxy,
     ossSts,
     skillBundleService, userSkillService, skillDocService,
     scheduledService,
@@ -680,6 +688,8 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     const workspaceOverviewService = new WorkspaceOverviewService(pathSandbox, sessionRepo);
     registerFileRoutes(api, {
       fileService, sessionService, sendFileService, sendDownloadTickets, workspaceBrowseService: workspaceBrowse,
+      localFileFetchService: localFileFetch,
+      remoteFileProxyService: remoteFileProxy,
       workspaceGitService: workspaceGit, gitCommitMessageService: gitCommitMsg,
       gitWriteOperationService: gitWrite, workspaceWriteService: workspaceWrite,
       workspaceOverviewService, pathSandbox,

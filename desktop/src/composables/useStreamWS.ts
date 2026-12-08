@@ -17,6 +17,8 @@ import { setupTrayActivity } from './useTrayActivity'
 import { resolveFileChangeWorkspace } from '../utils/file-change-workspace'
 import { getToolInputPreview } from '../utils/toolDisplay'
 import { handleDeliveryRead } from '../utils/delivery-fetch'
+import { handleLocalFileFetch } from '../utils/local-file-fetch'
+import { executeLocalFileOp } from '../utils/local-file-op'
 import { decodeBrowserFrameBinary, type BrowserQualityControl, type BrowserQualityLevel } from '@mao/contracts'
 import {
   clearApprovalVoted,
@@ -1484,6 +1486,35 @@ export function useStreamWS() {
             })
         }
         // Non-Electron clients (browser tabs) silently ignore — let Electron handle it
+        break
+      }
+
+      case 'file_fetch': {
+        // LOCAL 正文图片按需委托读取（方案 2026-11-18）：浏览器标签页不会收到该帧
+        // （服务端 LOCAL_ONLY 投递只发 electron/cli 连接），仍保留 electronAPI 存在性守卫。
+        // fire-and-forget：routeEvent 是同步函数，分片发送循环不得阻塞同连接后续帧。
+        if (!sessionId || !data) break
+        if (typeof window === 'undefined' || !(window as any).electronAPI?.localReadWorkspaceBytes) break
+        void handleLocalFileFetch(data, Number(sessionId), {
+          readBytes: (payload) => (window as any).electronAPI.localReadWorkspaceBytes(payload),
+          send: sendReliable,
+        })
+        break
+      }
+
+      case 'file_op_request': {
+        // LOCAL 会话文件树远程代理（技术方案 2026-11-17 §4.2）：服务端定向投给执行端设备的
+        // Electron renderer 连接，浏览器 tab / CLI 连接不会被投递；保守回错优于静默。
+        if (!sessionId || !data) break
+        void executeLocalFileOp(Number(sessionId), data)
+          .then((frame) => sendReliable(frame))
+          .catch((err: Error) => sendReliable({
+            type: 'file_op_result',
+            sessionId: Number(sessionId),
+            requestId: String(data?.requestId ?? ''),
+            ok: false,
+            error: err.message || '文件操作执行失败',
+          }))
         break
       }
 
