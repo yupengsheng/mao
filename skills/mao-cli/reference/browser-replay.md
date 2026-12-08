@@ -63,6 +63,6 @@ POST /api/v1/system-settings/test/browser-replay-archive
 ## 页面与发布
 
 - 管理后台：「运行 → 浏览器回放」；需要 `session:read`。
-- 桌面：「设置 → 浏览器回放」及会话内「历史回放」入口；LOCAL 走 Electron IPC，CLOUD 走后端 API。
+- 桌面：「设置 → 浏览器回放」及会话内「历史回放」入口；LOCAL 走 Electron IPC，CLOUD 走后端 API。会话有直播或回放时，输入框上方另有「浏览器」状态条：点击在中心页签打开直播视图，Electron 还能把画面收进可置顶的画中画窗口，放大按钮回到对应任务页。
 - 发布需要后端 restart、`admin/dist` 和 `desktop/dist`；无需新增 Nginx location、端口、容器挂载或原生壳重打包。
 - 归档表由 `V225__browser_replay_archive.sql` 初始化，对象存储归档设置由 `V226__object_storage_archive_settings.sql` 初始化；两者均需随后端启动迁移，不能只发布前端。

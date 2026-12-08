@@ -175,6 +175,18 @@
       <RecoveredWaitNotice v-if="recoveredWait" :wait="recoveredWait" />
 
       <div v-if="sessionId && !isNewTaskMode" class="side-task-entry">
+        <!-- 浏览器直播状态条：任一会话直播中，或当前会话已有历史回放时显示。
+             无直播时点击落在回放列表（回放入口刷新/关 Tab 后仍可达）。 -->
+        <button
+          v-if="showBrowserLiveChip"
+          type="button"
+          class="browser-live-chip"
+          title="点击查看浏览器直播 / 历史回放"
+          @click="openBrowserLive"
+        >
+          <!-- 圆点只在真直播中闪烁；仅回放可用（直播已结束）时置灰静止，不再误导「还在直播」 -->
+          <span class="live-dot" :class="{ idle: !browserLiveStore.hasAnyLive }" aria-hidden="true"></span>浏览器
+        </button>
         <button type="button" class="side-task-btn" @click="openSideTask?.()">
           + 边路任务
         </button>
@@ -258,6 +270,8 @@ import { LOCATE_FLASH_KEY, useMessageLocate } from '../../composables/useMessage
 import { useAgentStore } from '../../stores/agent'
 import { useSessionStore, type TaskPhase } from '../../stores/session'
 import { useDraftStore } from '../../stores/draft'
+import { useBrowserLiveStore } from '../../stores/browserLive'
+import { isElectronClient } from '../../utils/platform'
 import { api } from '../../api'
 import { ElMessage } from 'element-plus'
 import type { QuestionAnswer } from '../../types/chat'
@@ -314,6 +328,7 @@ const openSideTask = inject<
 const agentStore = useAgentStore()
 const sessionStore = useSessionStore()
 const draftStore = useDraftStore()
+const browserLiveStore = useBrowserLiveStore()
 const router = useRouter()
 const commandEditDialogRef = ref<InstanceType<typeof CommandEditDialog>>()
 
@@ -356,6 +371,30 @@ const {
   deleteQueueMessage,
   reorderQueueMessage
 } = useChat(agentId, executionMode, newTaskModelId, permissionLevel)
+
+/** 浏览器直播 chip 显示条件：任一会话直播中，或当前会话已有历史回放（惰性探测）。
+ *  必须排在 useChat() 解构之后：sessionId 由解构产出，之前的 watch({ immediate: true }) 会 TDZ 崩掉整页。 */
+const showBrowserLiveChip = computed(() => {
+  const replayAvailable = browserLiveStore.replayAvailability[String(sessionId.value ?? '')]?.available === true
+  return browserLiveStore.hasAnyLive || replayAvailable
+})
+// 会话切换或直播状态翻转（直播结束 → 回放列表出现该场）都要重探可用性；
+// 翻转时 store 已把缓存置过期，重探必发真实查询
+watch([() => sessionId.value, () => browserLiveStore.sessions[String(sessionId.value ?? '')]?.isLive], ([sid]) => {
+  if (sid != null && sid !== '') void browserLiveStore.ensureReplayAvailability(Number(sid), executionMode.value)
+}, { immediate: true })
+/** 打开浏览器直播视图：Electron 收起画中画开 Tab（复用放大链路）；Web 派发事件由 TaskView 开 Tab。
+ *  无直播时点击 → Tab 打开后落在回放列表模式。 */
+function openBrowserLive() {
+  if (!browserLiveStore.hasAnyLive && sessionId.value) {
+    browserLiveStore.requestReplayBrowse(Number(sessionId.value))
+  }
+  if (isElectronClient()) {
+    ;(window as any).electronAPI?.browserLive?.expand()
+  } else {
+    window.dispatchEvent(new CustomEvent('browser-live-expand'))
+  }
+}
 
 /** 分享会话弹窗（与任务列表右键「分享…」共用 ShareDialog）：只分享当前会话 */
 const shareVisible = ref(false)
@@ -1266,6 +1305,49 @@ function handleNewTaskAgentChange(id: string | null) {
   background: var(--aw-divider-soft);
   color: var(--aw-ink);
   border-color: var(--aw-hairline);
+}
+
+/* 浏览器直播状态条：复用 side-task-btn 的外观变量，margin-right:auto 把自己推到行左端 */
+.browser-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  height: var(--aw-btn-height);
+  border: 1px solid var(--aw-divider-soft);
+  background: var(--aw-canvas-parchment);
+  color: var(--aw-ink-muted-48);
+  font-size: var(--aw-text-fine);
+  padding: var(--aw-btn-padding);
+  border-radius: var(--aw-radius-xs);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.browser-live-chip:hover {
+  background: var(--aw-divider-soft);
+  color: var(--aw-ink);
+  border-color: var(--aw-hairline);
+}
+
+.browser-live-chip .live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-color-success, #67c23a);
+  animation: browser-live-pulse 1.6s ease-in-out infinite;
+}
+
+/* 无直播（chip 仅因「有历史回放」显示）：圆点置灰静止——直播结束后保持闪烁绿点会
+   误导用户以为浏览器还在线 */
+.browser-live-chip .live-dot.idle {
+  background: var(--el-color-info, #909399);
+  animation: none;
+}
+
+@keyframes browser-live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .messages {

@@ -29,6 +29,13 @@ const routes: RouteRecordRaw[] = [
     meta: { public: true }
   },
   {
+    // 浏览器直播画中画窗口：独立 frameless BrowserWindow 加载，不带 Layout。
+    // 与主窗同源同 partition，auth store 直接可用，guard 正常校验登录态。
+    path: '/pip',
+    name: 'PipBrowserLive',
+    component: () => import('../views/PipBrowserLiveView.vue')
+  },
+  {
     path: '/',
     name: 'Layout',
     component: () => import('../components/common/Layout.vue'),

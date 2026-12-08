@@ -4,12 +4,33 @@
 
 <script setup lang="ts">
 import { onMounted, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { dismissSplash, dismissSplashAfterPaint } from './utils/splash'
 import { useAppStatusIndicators } from './composables/useParallelStatus'
+import { useBrowserLiveStore } from './stores/browserLive'
+import { isElectronClient } from './utils/platform'
 
 const router = useRouter()
+const route = useRoute()
 useAppStatusIndicators()
+
+// 浏览器直播：两条 renderer（主窗 / 画中画窗）都经 App 挂载，在此幂等绑定主进程枢纽的
+// IPC 一路。画中画双击放大 → 主进程 → 这里以 CustomEvent 扇出给 TaskView 打开直播 Tab。
+const browserLiveStore = useBrowserLiveStore()
+browserLiveStore.bindMainProcess()
+if (isElectronClient()) {
+  ;(window as any).electronAPI?.browserLive?.onExpand?.(async (payload: { sessionId: number | null }) => {
+    // 不在目标会话的任务页（如在设置页）时先路由过去：监听挂在 TaskView 上、随路由共存亡，
+    // 直接派发无人接，会出现「PiP 收起了、Tab 没开、直播入口凭空丢失」。等新 TaskView
+    // 挂载完成再派发开 Tab 事件。
+    const target = payload?.sessionId
+    if (target != null && route.path !== `/tasks/${target}`) {
+      await router.push(`/tasks/${target}`)
+      await nextTick()
+    }
+    window.dispatchEvent(new CustomEvent('browser-live-expand', { detail: payload }))
+  })
+}
 
 onMounted(async () => {
   // 兜底：异常情况下最多 10 秒后强制移除 Splash

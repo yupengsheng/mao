@@ -64,15 +64,18 @@ async function loadMain(options = {}) {
     unregisterAllCalls: 0,
     quitCalls: 0,
     quitAndInstallCalls: 0,
+    dialogs: [],
+    openExternal: [],
+    dialogResponse: options.dialogResponse == null ? 1 : options.dialogResponse,
     packaged: options.packaged === true,
     updaterHandlers: {},
     loginItemSettings: [],
     sent: [], // sendToRenderer 记录
+    flashCalls: [], // 假窗 flashFrame 调用记录（批次 29 提案 5 审批任务栏闪烁）
     badgeCounts: [],
     appReady: false,
     windows: [],
     menuSetCount: 0,
-    flashCalls: [],
   }
 
   // ---- 假 BrowserWindow ----
@@ -126,7 +129,8 @@ async function loadMain(options = {}) {
     minimize() { this.minimized = true; this.emit('minimize') }
     restore() { this.minimized = false; this.emit('restore') }
     focus() { this.focused = true; this.emit('focus') }
-    flashFrame(on) { state.flashCalls.push({ windowId: this.id, on: !!on }) }
+    /** 批次 29 提案 5：等待审批任务栏闪烁桩（记录到 state.flashCalls） */
+    flashFrame(on) { state.flashCalls.push(!!on) }
     close() {
       const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true } }
       this.emit('close', event)
@@ -178,6 +182,7 @@ async function loadMain(options = {}) {
       quit: () => {
         state.quitCalls++
         for (const cb of (state.appHandlers['before-quit'] || []).slice()) cb()
+        if (options.quitAborts) return
         // 真实 Electron：before-quit 后窗口开始关闭
         for (const w of state.windows.filter((x) => !x.destroyed)) w.close()
       },
@@ -185,15 +190,26 @@ async function loadMain(options = {}) {
       dock: options.platform === 'darwin'
         ? { setBadgeCount: (n) => state.badgeCounts.push(n) }
         : undefined,
-      getVersion: () => '0.0.351',
+      getVersion: () => options.appVersion || '0.0.351',
     },
     BrowserWindow: FakeBrowserWindow,
     ipcMain: {
       handle: (channel, cb) => { state.ipcHandlers[channel] = cb },
       on: () => {},
     },
-    shell: { openExternal() {} },
-    dialog: { showMessageBox: async () => ({ response: 0 }) },
+    shell: {
+      openExternal(url) {
+        state.openExternal.push(url)
+        return Promise.resolve()
+      },
+    },
+    dialog: {
+      showMessageBox: async (winOrOpts, maybeOpts) => {
+        const opts = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : winOrOpts
+        state.dialogs.push(opts)
+        return { response: state.dialogResponse }
+      },
+    },
     Menu: {
       buildFromTemplate: (template) => ({ template }),
       setApplicationMenu: () => { state.menuSetCount++ },
@@ -233,16 +249,20 @@ async function loadMain(options = {}) {
         (state.updaterHandlers[ev] = state.updaterHandlers[ev] || []).push(cb)
       },
       setFeedURL() {},
+      checkForUpdates: async () => {
+        state.checkForUpdateCalls = (state.checkForUpdateCalls || 0) + 1
+        return null
+      },
       // 真实 Electron autoUpdater.quitAndInstall：先对所有窗口发 close，全部关掉之后才 before-quit。
       // 任一 close 被 preventDefault，退出取消（托盘拦截会把窗口藏起来，安装不会开始）。
       quitAndInstall() {
         state.quitAndInstallCalls++
+        if (options.updaterInstallQuits === false) return
         for (const w of state.windows.filter((x) => !x.destroyed)) w.close()
         if (state.windows.some((w) => !w.destroyed)) return
         for (const cb of (state.appHandlers['before-quit'] || []).slice()) cb()
       },
       autoDownload: false, autoInstallOnAppQuit: false,
-      checkForUpdates: async () => null,
     },
   }
 
@@ -267,6 +287,12 @@ async function loadMain(options = {}) {
   // 预置桌面偏好（在 main.cjs 读取之前落盘）
   if (options.prefs) {
     fs.writeFileSync(path.join(userDataDir, 'desktop-prefs.json'), JSON.stringify(options.prefs))
+  }
+  if (options.updateAttempt) {
+    fs.writeFileSync(
+      path.join(userDataDir, 'update-install-attempt.json'),
+      JSON.stringify(options.updateAttempt),
+    )
   }
 
   require(MAIN_PATH)

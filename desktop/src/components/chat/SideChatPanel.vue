@@ -106,6 +106,16 @@
     <!-- 输入区 -->
     <div class="input-area">
       <div class="side-task-entry">
+        <!-- 浏览器直播状态条：本边路会话直播中，或已有历史回放时显示。 -->
+        <button
+          v-if="showBrowserLiveChip"
+          type="button"
+          class="browser-live-chip"
+          title="点击查看浏览器直播 / 历史回放"
+          @click="openBrowserLive"
+        >
+          <span class="live-dot" aria-hidden="true"></span>浏览器
+        </button>
         <button type="button" class="side-task-btn" @click="openSideTask?.()">
           + 边路任务
         </button>
@@ -168,6 +178,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted, onActivated, on
 import { Opportunity, Loading, Connection } from '@element-plus/icons-vue'
 import { useSessionStore } from '../../stores/session'
 import { useDraftStore } from '../../stores/draft'
+import { useBrowserLiveStore } from '../../stores/browserLive'
 import { useStreamWS } from '../../composables/useStreamWS'
 import { api } from '../../api'
 import { cloudProjectKeyForNewTask } from '../../utils/cloud-project'
@@ -224,6 +235,7 @@ const props = defineProps<{
 
 const sessionStore = useSessionStore()
 const draftStore = useDraftStore()
+const browserLiveStore = useBrowserLiveStore()
 const { connect, createSideSession, sendMessage, cancel, retryExecution, subscribe, unsubscribe, sendAskUserQuestionsResult, enqueueMessage } = useStreamWS()
 const { pendingApprovals, confirmApproval } = useToolApprovals()
 
@@ -232,6 +244,19 @@ const commandEditDialogRef = ref<InstanceType<typeof CommandEditDialog>>()
 
 const parentExecutionMode = inject<Ref<string>>('executionMode', ref('CLOUD'))
 const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI
+
+/** 打开浏览器直播视图：Electron 收起画中画开 Tab（复用放大链路）；Web 派发事件由 TaskView 开 Tab。
+ *  无直播时点击 → Tab 打开后落在回放列表模式。 */
+function openBrowserLive() {
+  if (!browserLiveStore.hasAnyLive && realSessionId.value > 0) {
+    browserLiveStore.requestReplayBrowse(realSessionId.value)
+  }
+  if (isElectron) {
+    ;(window as any).electronAPI?.browserLive?.expand()
+  } else {
+    window.dispatchEvent(new CustomEvent('browser-live-expand'))
+  }
+}
 
 /** 创建入口（每轮 fork 按钮 / + 边路任务），与主会话 ChatPanel 同源于 TaskView provide */
 const openSideTask = inject<
@@ -328,6 +353,19 @@ const sideQuickCommandAgentId = computed(() => {
   return entityAgentId != null && String(entityAgentId) !== '' ? String(entityAgentId) : null
 })
 const hasRealSession = computed(() => realSessionId.value > 0)
+
+/** 浏览器直播 chip 显示条件：本边路会话直播中，或该会话已有历史回放（惰性探测）。
+ *  必须排在 realSessionId/hasRealSession 与 parentExecutionMode inject 之后：
+ *  immediate watch 会立即求值，前向引用即 TDZ 崩整页。 */
+const showBrowserLiveChip = computed(() => {
+  const live = browserLiveStore.sessions[String(realSessionId.value)]?.isLive === true
+  const replayAvailable = browserLiveStore.replayAvailability[String(realSessionId.value)]?.available === true
+  return hasRealSession.value && (live || replayAvailable)
+})
+// 会话切换或直播状态翻转都要重探可用性（翻转时 store 已把缓存置过期）
+watch([() => realSessionId.value, () => browserLiveStore.sessions[String(realSessionId.value)]?.isLive], ([sid]) => {
+  if (sid > 0) void browserLiveStore.ensureReplayAvailability(sid, parentExecutionMode.value)
+}, { immediate: true })
 
 /** 真实边路会话的设备绑定（loadSideSessionMeta 从会话详情回填） */
 const sideSessionDevice = ref<{
@@ -1297,6 +1335,43 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
   background: var(--aw-divider-soft);
   color: var(--aw-ink);
   border-color: var(--aw-hairline);
+}
+
+/* 浏览器直播状态条：与 ChatPanel 的 browser-live-chip 同款（该文件本就重复维护
+   .side-task-entry / .side-task-btn 样式，沿用既有模式不抽公共组件） */
+.browser-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  height: var(--aw-btn-height);
+  border: 1px solid var(--aw-divider-soft);
+  background: var(--aw-canvas-parchment);
+  color: var(--aw-ink-muted-48);
+  font-size: var(--aw-text-fine);
+  padding: var(--aw-btn-padding);
+  border-radius: var(--aw-radius-xs);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.browser-live-chip:hover {
+  background: var(--aw-divider-soft);
+  color: var(--aw-ink);
+  border-color: var(--aw-hairline);
+}
+
+.browser-live-chip .live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-color-success, #67c23a);
+  animation: browser-live-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes browser-live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .side-chat-loading {

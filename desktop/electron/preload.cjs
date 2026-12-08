@@ -205,4 +205,48 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTrayNewTask: (callback) => onIpc('tray-new-task', callback),
   onTrayOpenSession: (callback) => onIpc('tray-open-session', callback),
   onTrayFirstCloseHint: (callback) => onIpc('tray-first-close-hint', callback),
+
+  // 浏览器直播 — 画中画窗口 / 直播 Tab 的桥。
+  // 帧枢纽在主进程 browserLive.cjs：CLOUD 由 useStreamWS 收帧后 relayEvent 回灌，
+  // LOCAL 由主进程直连 sidecar；两侧 renderer（主窗 + 画中画）统一经 onEvent 消费。
+  browserLive: {
+    getState: () => ipcRenderer.invoke('browser-live-get-state'),
+    relayEvent: (msg) => ipcRenderer.send('browser-live-relay', msg),
+    stop: (sessionId) => ipcRenderer.send('browser-live-stop', { sessionId }),
+    sessionEnded: (sessionId, phase) => ipcRenderer.send('browser-live-session-ended', { sessionId, phase }),
+    expand: () => ipcRenderer.send('browser-live-expand'),
+    // 协作输入：高频小包逐批 invoke；'unsupported' = LOCAL 旧 sidecar 无 /input
+    input: (sessionId, payload) => ipcRenderer.invoke('browser-live-input', { sessionId, payload }),
+    // 协作画质反馈（legacy 通道）：低频档位上报，send 即忘。新 renderer 在
+    // qualityControl 可用时不再走此路，保留供「新 renderer + 旧壳」发布倾斜
+    quality: (sessionId, level) => ipcRenderer.send('browser-live-quality', { sessionId, level }),
+    // 画质/帧率控制：透传整个 control 对象（{quality,fps} 双旋钮或 {level} legacy 回退）
+    qualityControl: (payload) => ipcRenderer.send('browser-live-quality-control', payload),
+    // 协作键盘捕获：overlay 聚焦时屏蔽菜单加速键（Cmd+W/Q 等留给远端）
+    setCollabKeys: (active) => ipcRenderer.send('browser-live-collab-keys', { active }),
+    restore: () => ipcRenderer.send('browser-live-restore'),
+    // 收起画中画（仅停止观看）：与关窗同语义，不影响浏览器与 Agent
+    hide: () => ipcRenderer.send('browser-live-hide'),
+    // 回放读取：主进程 fs 直读本机 runtime 目录，liveId/seq 由主进程白名单校验
+    replayList: (sessionId) => ipcRenderer.invoke('browser-live-replay-list', { sessionId }),
+    // 跨会话本机扫描：只传数字时间窗（epoch ms，null = 无界）
+    replayListAll: (from, to) => ipcRenderer.invoke('browser-live-replay-list-all', { from, to }),
+    replayTimeline: (sessionId, liveId) => ipcRenderer.invoke('browser-live-replay-timeline', { sessionId, liveId }),
+    replayFrame: (sessionId, liveId, seq) => ipcRenderer.invoke('browser-live-replay-frame', { sessionId, liveId, seq }),
+    onEvent: (callback) => onIpc('browser-live-event', callback),
+    onActiveSession: (callback) => onIpc('browser-live-active-session', callback),
+    onExpand: (callback) => onIpc('browser-live-expand', callback),
+    // CLOUD 停止下行：主进程 → 主窗 renderer，由 useStreamWS 发 browser_live_stop WS 帧
+    onStopRelay: (callback) => onIpc('browser-live-stop-relay', callback),
+    // CLOUD 协作输入下行：主进程 → 主窗 renderer 发 browser_live_input WS 帧
+    onInputRelay: (callback) => onIpc('browser-live-input-relay', callback),
+    // CLOUD 协作画质下行：主进程 → 主窗 renderer 发 browser_live_quality WS 帧
+    onQualityRelay: (callback) => onIpc('browser-live-quality-relay', callback),
+    // CLOUD 画质/帧率控制下行：data 为完整 control 对象
+    onQualityControlRelay: (callback) => onIpc('browser-live-quality-control-relay', callback),
+    // 按需推流：直播 Tab 观看边沿上报（主窗）；hub 聚合（Tab OR PiP）翻转后经
+    // onWatchRelay 转请本 renderer 发 browser_live_watch WS 帧
+    watchSet: (sessionId, watch) => ipcRenderer.send('browser-live-watch-set', { sessionId, watch }),
+    onWatchRelay: (callback) => onIpc('browser-live-watch-relay', callback),
+  },
 })

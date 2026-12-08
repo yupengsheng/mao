@@ -415,7 +415,7 @@ provide('quoteFileRangeToChat', quoteFileRangeToChat)
 
 // Center tabs
 const activeSessionIdRef = computed(() => sessionStore.activeSessionId ?? '')
-const { tabs, activeTab, activeTabId, openFileTab, openDiffTab, closeTab, closeAllFileTabs, closeOtherTabs, reorderTab, closeRightTabs, activateTab, openSideTaskTab, setSideTaskFork, openSubagentTab, openTraceTab, openFileManagerTab, openWorkspaceFileManagerTab, openGitTab, updateSideTaskTab, restoreSideTaskTabs, restoreSubagentTabs, restoreTraceTab, restoreActiveTab, applyWorkspacePathChange } = useCenterTabs(activeSessionIdRef)
+const { tabs, activeTab, activeTabId, openFileTab, openDiffTab, closeTab, closeAllFileTabs, closeOtherTabs, reorderTab, closeRightTabs, activateTab, openSideTaskTab, setSideTaskFork, openSubagentTab, openTraceTab, openFileManagerTab, openBrowserLiveTab, openWorkspaceFileManagerTab, openGitTab, updateSideTaskTab, restoreSideTaskTabs, restoreSubagentTabs, restoreTraceTab, restoreActiveTab, applyWorkspacePathChange } = useCenterTabs(activeSessionIdRef)
 
 /** 文件管理器 / 文件树拖文件到中心页签栏：去重、激活与版本递增由 openFileTab 内建；跨工作区来源按所属根路由 */
 function handleWorkspaceFileDrop(entries: WorkspaceDragEntry[]) {
@@ -779,7 +779,13 @@ function handleSideSessionCreated(e: Event) {
 onMounted(() => {
   window.addEventListener('side_session_created', handleSideSessionCreated)
   window.addEventListener('subagent_session_created', handleSubagentSessionCreated)
+  // 浏览器直播 Tab：画中画双击放大（App 层转发）→ 打开 Tab
+  window.addEventListener('browser-live-expand', handleBrowserLiveExpand)
 })
+
+function handleBrowserLiveExpand() {
+  openBrowserLiveTab()
+}
 
 function handleSubagentSessionCreated(e: Event) {
   const detail = (e as CustomEvent).detail
@@ -1701,6 +1707,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', syncMobileViewport)
   window.removeEventListener('side_session_created', handleSideSessionCreated)
   window.removeEventListener('subagent_session_created', handleSubagentSessionCreated)
+  window.removeEventListener('browser-live-expand', handleBrowserLiveExpand)
 })
 </script>
 

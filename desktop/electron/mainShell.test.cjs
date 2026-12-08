@@ -195,8 +195,19 @@ test('基线：托盘提示只发一次（二次关窗不再提示）', async ()
   assert.equal(h.state.sent.filter((s) => s.channel === 'tray-first-close-hint').length, 1)
 })
 
+function prepareReplaceableApp() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-install-app-'))
+  const exe = path.join(root, 'Mao.app', 'Contents', 'MacOS', 'Mao')
+  fs.mkdirSync(path.dirname(exe), { recursive: true })
+  fs.writeFileSync(exe, '')
+  const zip = path.join(root, 'update.zip')
+  fs.writeFileSync(zip, 'zip')
+  return { exe, zip }
+}
+
 test('回归：托盘模式下重启安装先放行关窗，窗口被销毁而不是藏起来', async () => {
-  const h = await loadMain({ prefs: { closeToTray: 'tray' }, platform: 'darwin' })
+  // Squirrel 平台（win32/linux）仍走 quitAndInstall：先置 quitting，close 不得被收成托盘隐藏
+  const h = await loadMain({ prefs: { closeToTray: 'tray' }, platform: 'win32' })
   // 不在启动时置 packaged，避免 whenReady 里 3 秒后的自动检查拖住事件循环
   h.state.packaged = true
   await h.invoke('check-for-update')
@@ -206,6 +217,160 @@ test('回归：托盘模式下重启安装先放行关窗，窗口被销毁而�
   assert.equal(h.state.quitAndInstallCalls, 1)
   assert.equal(h.win().isDestroyed(), true, 'quitAndInstall 先关窗时不得被收成托盘隐藏')
   assert.equal(h.state.sent.filter((s) => s.channel === 'tray-first-close-hint').length, 0)
+})
+
+test('回归：托盘模式下 macOS 重启安装自己替换应用，不走 Squirrel', async () => {
+  const appDir = prepareReplaceableApp()
+  const previousStall = process.env.MAO_UPDATE_INSTALL_STALL_MS
+  process.env.MAO_UPDATE_INSTALL_STALL_MS = '600000'
+  process.env.MAO_UPDATE_INSTALL_DRY_RUN = '1'
+  process.env.MAO_UPDATE_EXEC_PATH = appDir.exe
+  try {
+    const h = await loadMain({ prefs: { closeToTray: 'tray' }, platform: 'darwin' })
+    // 不在启动时置 packaged，避免 whenReady 里 3 秒后的自动检查拖住事件循环
+    h.state.packaged = true
+    await h.invoke('check-for-update')
+    h.emitUpdater('update-downloaded', { version: '9.9.9', downloadedFile: appDir.zip })
+    const result = await h.invoke('install-update')
+    assert.equal(result.success, true)
+    assert.equal(h.state.quitAndInstallCalls, 0)
+    assert.equal(h.state.quitCalls, 1)
+    assert.equal(h.win().isDestroyed(), true, '替换安装退出时不得把关窗收成托盘隐藏')
+    assert.equal(h.state.sent.filter((s) => s.channel === 'tray-first-close-hint').length, 0)
+    const plan = JSON.parse(fs.readFileSync(path.join(h.userDataDir, 'mac-update-install-plan.json'), 'utf8'))
+    assert.equal(plan.zipPath, appDir.zip)
+    assert.equal(plan.bundlePath.endsWith('/Mao.app'), true)
+  } finally {
+    if (previousStall == null) delete process.env.MAO_UPDATE_INSTALL_STALL_MS
+    else process.env.MAO_UPDATE_INSTALL_STALL_MS = previousStall
+    delete process.env.MAO_UPDATE_INSTALL_DRY_RUN
+    delete process.env.MAO_UPDATE_EXEC_PATH
+  }
+})
+
+test('sha512 校验失败后自动重新检查更新，不把错误立刻交给界面', async () => {
+  const previous = process.env.MAO_UPDATE_DOWNLOAD_RETRY_MS
+  process.env.MAO_UPDATE_DOWNLOAD_RETRY_MS = '20'
+  try {
+    const h = await loadMain({ platform: 'darwin' })
+    h.state.packaged = true
+    await h.invoke('check-for-update')
+    const callsAfterFirst = h.state.checkForUpdateCalls
+    h.emitUpdater('error', new Error('sha512 checksum mismatch, expected abc, got def'))
+    assert.equal(h.state.sent.filter((item) => item.channel === 'update-error').length, 0)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(h.state.checkForUpdateCalls, callsAfterFirst + 1)
+  } finally {
+    if (previous == null) delete process.env.MAO_UPDATE_DOWNLOAD_RETRY_MS
+    else process.env.MAO_UPDATE_DOWNLOAD_RETRY_MS = previous
+  }
+})
+
+test('macOS 不能就地替换时提示手动下载 dmg，且不退出', async () => {
+  delete process.env.MAO_UPDATE_EXEC_PATH
+  delete process.env.MAO_UPDATE_INSTALL_DRY_RUN
+  const h = await loadMain({ platform: 'darwin', dialogResponse: 0 })
+  h.state.packaged = true
+  await h.invoke('check-for-update')
+  h.emitUpdater('update-downloaded', {
+    version: '0.0.530',
+    files: [
+      { url: 'Mao-0.0.530-arm64.dmg', arch: 'arm64' },
+      { url: 'Mao-0.0.530-intel.dmg', arch: 'x64' },
+    ],
+  })
+  const result = await h.invoke('install-update')
+  assert.equal(result.success, false)
+  assert.equal(h.state.quitCalls, 0)
+  assert.equal(h.state.quitAndInstallCalls, 0)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(h.state.dialogs.length, 1)
+  assert.equal(h.state.dialogs[0].title, '自动更新没有完成')
+  assert.equal(h.state.dialogs[0].message.includes('0.0.530'), true)
+  const opened = h.state.openExternal[0] || ''
+  const expected = process.arch === 'arm64' ? 'Mao-0.0.530-arm64.dmg' : 'Mao-0.0.530-intel.dmg'
+  assert.equal(opened.endsWith(expected), true, opened)
+})
+
+test('macOS 退出被取消时提示手动下载 dmg', async () => {
+  const appDir = prepareReplaceableApp()
+  const previous = process.env.MAO_UPDATE_INSTALL_STALL_MS
+  process.env.MAO_UPDATE_INSTALL_STALL_MS = '20'
+  process.env.MAO_UPDATE_INSTALL_DRY_RUN = '1'
+  process.env.MAO_UPDATE_EXEC_PATH = appDir.exe
+  try {
+    const h = await loadMain({
+      platform: 'darwin',
+      quitAborts: true,
+      dialogResponse: 0,
+    })
+    h.state.packaged = true
+    await h.invoke('check-for-update')
+    h.emitUpdater('update-downloaded', {
+      version: '0.0.530',
+      downloadedFile: appDir.zip,
+      files: [
+        { url: 'Mao-0.0.530-arm64.dmg', arch: 'arm64' },
+        { url: 'Mao-0.0.530-intel.dmg', arch: 'x64' },
+      ],
+    })
+    const result = await h.invoke('install-update')
+    assert.equal(result.success, true)
+    assert.equal(h.state.quitAndInstallCalls, 0)
+    assert.equal(h.win().isDestroyed(), false)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(h.state.dialogs.length, 1)
+    assert.equal(h.state.dialogs[0].title, '自动更新没有完成')
+  } finally {
+    if (previous == null) delete process.env.MAO_UPDATE_INSTALL_STALL_MS
+    else process.env.MAO_UPDATE_INSTALL_STALL_MS = previous
+    delete process.env.MAO_UPDATE_INSTALL_DRY_RUN
+    delete process.env.MAO_UPDATE_EXEC_PATH
+  }
+})
+
+test('macOS 退出时安装已下载的更新，不走 Squirrel', async () => {
+  const appDir = prepareReplaceableApp()
+  process.env.MAO_UPDATE_INSTALL_DRY_RUN = '1'
+  process.env.MAO_UPDATE_EXEC_PATH = appDir.exe
+  try {
+    const h = await loadMain({ platform: 'darwin' })
+    h.state.packaged = true
+    await h.invoke('check-for-update')
+    h.emitUpdater('update-downloaded', { version: '9.9.9', downloadedFile: appDir.zip })
+    h.tray().menuTemplate.find((item) => item.label === '退出').click()
+    assert.equal(h.state.quitAndInstallCalls, 0)
+    assert.equal(h.state.quitCalls, 1)
+    assert.equal(fs.existsSync(path.join(h.userDataDir, 'mac-update-install-plan.json')), true)
+  } finally {
+    delete process.env.MAO_UPDATE_INSTALL_DRY_RUN
+    delete process.env.MAO_UPDATE_EXEC_PATH
+  }
+})
+
+test('重新打开后仍是旧版本时提示手动安装，装上新版本则不再提示', async () => {
+  const attempt = {
+    fromVersion: '0.0.528',
+    toVersion: '0.0.530',
+    feedUrl: 'https://mao.example.com/api/uploads/releases/',
+    files: [{ url: 'Mao-0.0.530-arm64.dmg', arch: 'arm64' }],
+    prompted: false,
+  }
+  const stale = await loadMain({ platform: 'darwin', appVersion: '0.0.528', updateAttempt: attempt })
+  assert.equal(stale.state.dialogs.length, 1)
+  assert.equal(stale.state.dialogs[0].title, '自动更新没有完成')
+  const saved = JSON.parse(fs.readFileSync(
+    path.join(stale.userDataDir, 'update-install-attempt.json'),
+    'utf8',
+  ))
+  assert.equal(saved.prompted, true)
+
+  const installed = await loadMain({ platform: 'darwin', appVersion: '0.0.530', updateAttempt: attempt })
+  assert.equal(installed.state.dialogs.length, 0)
+  assert.equal(
+    fs.existsSync(path.join(installed.userDataDir, 'update-install-attempt.json')),
+    false,
+  )
 })
 
 test('未下载完成时重启安装不放行关窗', async () => {
@@ -395,22 +560,27 @@ test('基线：角标仅 macOS 生效且计数归一化', async () => {
   assert.deepEqual(win.state.badgeCounts, [])
 })
 
-test('基线：等待审批任务栏闪烁 IPC 启停，窗口聚焦复位且不重复发', async () => {
+// ===== 审批任务栏闪烁（批次 29 提案 5）=====
+
+test('闪烁：desktop-flash-frame 沿信号驱动 flashFrame，切回窗口（focus）即停', async () => {
   const h = await loadMain({})
   assert.deepEqual(await h.invoke('desktop-flash-frame', true), { ok: true })
-  assert.deepEqual(h.state.flashCalls, [{ windowId: 1, on: true }])
+  assert.deepEqual(h.state.flashCalls, [true], 'true 沿应驱动 flashFrame(true)')
+  // focus 复位：flashActive 为真时 flashFrame(false) 并清标记
+  h.win().emit('focus')
+  assert.deepEqual(h.state.flashCalls, [true, false], '切回窗口应复位闪烁')
+  // 标记已清：二次 focus 不重复发 false
+  h.win().emit('focus')
+  assert.deepEqual(h.state.flashCalls, [true, false], 'flashActive 已复位时 focus 不重复发')
+})
 
-  h.win().focus()
-  assert.deepEqual(h.state.flashCalls, [
-    { windowId: 1, on: true },
-    { windowId: 1, on: false },
-  ], '聚焦应停止闪烁')
-
-  h.win().focus()
-  assert.equal(h.state.flashCalls.length, 2, '已复位后再次聚焦不重复发 IPC')
-
+test('闪烁：false 沿直接复位；重复 true 沿各驱动一次', async () => {
+  const h = await loadMain({})
   assert.deepEqual(await h.invoke('desktop-flash-frame', false), { ok: true })
-  assert.deepEqual(h.state.flashCalls.at(-1), { windowId: 1, on: false })
+  assert.deepEqual(h.state.flashCalls, [false], 'false 沿幂等复位')
+  await h.invoke('desktop-flash-frame', true)
+  await h.invoke('desktop-flash-frame', true)
+  assert.deepEqual(h.state.flashCalls, [false, true, true], 'true 沿逐次驱动（状态沿由渲染层保证，主进程透传）')
 })
 
 // ─── 基线：自启 / 偏好 ───
@@ -452,7 +622,10 @@ test('基线：desktop-prefs-get 回传 packaged 与 platform', async () => {
 test('基线：local-copy-attachment 落点由主进程推导（home + host + sid），恶意名被 sanitize', async () => {
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-harness-home-'))
   const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  // Windows 的 os.homedir() 只认 USERPROFILE（HOME 仅 POSIX），双写才能隔离到临时目录
   process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
   try {
     const h = await loadMain({})
     const src = path.join(fakeHome, 'src.txt')
@@ -466,6 +639,7 @@ test('基线：local-copy-attachment 落点由主进程推导（home + host + si
     assert.equal(fs.readFileSync(r.absolutePath, 'utf8'), 'hello')
   } finally {
     process.env.HOME = prevHome
+    process.env.USERPROFILE = prevUserProfile
     fs.rmSync(fakeHome, { recursive: true, force: true })
   }
 })
@@ -473,7 +647,10 @@ test('基线：local-copy-attachment 落点由主进程推导（home + host + si
 test('回归：local-write-text-file 回传 { ok, absolutePath }，同名粘贴追加副本且不覆盖', async () => {
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mao-harness-home-'))
   const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  // Windows 的 os.homedir() 只认 USERPROFILE（HOME 仅 POSIX），双写才能隔离到临时目录
   process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
   try {
     const h = await loadMain({})
     const first = await h.invoke('local-write-text-file', {
@@ -507,6 +684,7 @@ test('回归：local-write-text-file 回传 { ok, absolutePath }，同名粘贴�
     assert.deepEqual(bad, { ok: false, error: '文件名无效' })
   } finally {
     process.env.HOME = prevHome
+    process.env.USERPROFILE = prevUserProfile
     fs.rmSync(fakeHome, { recursive: true, force: true })
   }
 })

@@ -1,6 +1,58 @@
 /** 浏览器直播画质档（与 @mao/contracts 同义；本声明文件保持自包含）。 */
 type BrowserQualityLevel = 0 | 1 | 2 | 3
 
+/** 浏览器直播回放：与 @mao/contracts browser-replay 同构（electron.d.ts 自包含，不引入包依赖） */
+interface BrowserReplayFrameMeta {
+  seq: number
+  ts: number
+  pageUrl: string
+  width: number
+  height: number
+  bytes: number
+  file: string
+}
+
+interface BrowserReplayManifest {
+  version: number
+  liveId: string
+  sessionId: number
+  startedAt: number
+  endedAt: number | null
+  frameCount: number
+  durationMs: number | null
+  approxBytes: number
+  cliSessions: string[]
+  urls: string[]
+  truncated: boolean
+}
+
+interface BrowserReplaySummary {
+  liveId: string
+  startedAt: number
+  endedAt: number | null
+  frameCount: number
+  durationMs: number | null
+  approxBytes: number
+  truncated: boolean
+}
+
+/**
+ * 跨会话本机回放扫描行：与 @mao/contracts BrowserReplayListItem 的录制字段同构，
+ * 缺会话标题 / Agent（由渲染层按 sessionId 批量补齐）。
+ */
+interface BrowserReplayListAllRow {
+  sessionId: number
+  liveId: string
+  startedAt: number
+  endedAt: number | null
+  durationMs: number | null
+  frameCount: number
+  approxBytes: number
+  truncated: boolean
+  /** manifest.urls[0] ?? '' */
+  pageUrl: string
+}
+
 interface TerminalCreateOptions {
   cwd?: string
   cols?: number
@@ -441,6 +493,79 @@ interface ElectronAPI {
   onTrayNewTask(callback: () => void): RemoveListener
   onTrayOpenSession(callback: (data: { sessionId?: string; parentSessionId?: string | null; title?: string }) => void): RemoveListener
   onTrayFirstCloseHint(callback: () => void): RemoveListener
+  /** 浏览器直播：画中画窗口与直播 Tab 的桥 */
+  browserLive: {
+    getState(): Promise<BrowserLiveStateSnapshot>
+    /** CLOUD 帧：useStreamWS 收到 browser_live_* 事件后回灌主进程枢纽 */
+    relayEvent(msg: { sessionId: number | null; type: string; data?: Record<string, unknown> }): void
+    /** 停止浏览器：LOCAL 主进程直停 sidecar；CLOUD 主进程转请 renderer 发 WS 帧 */
+    stop(sessionId: number): void
+    /** LOCAL 会话终态：主进程向 sidecar 发停止（杀浏览器 + 收窗） */
+    sessionEnded(sessionId: number, phase: string): void
+    /** 画中画双击放大 → 主进程 hide 小窗并通知主窗开 Tab */
+    expand(): void
+    /**
+     * 协作输入：LOCAL 主进程直 POST sidecar /input；CLOUD 主进程转请 renderer 发 WS 帧。
+     * 'unsupported' = LOCAL 旧 sidecar 无 /input 路由（renderer 据此关闭交互入口）。
+     */
+    input(sessionId: number, payload: { targetId: string | null; events: unknown[] }): Promise<'ok' | 'unsupported'>
+    /** 协作画质反馈（legacy 通道）：低频档位上报，send 即忘。新壳的 qualityControl 可用时不再走此路 */
+    quality(sessionId: number, level: BrowserQualityLevel): void
+    /**
+     * 画质/帧率控制：透传整个 control 对象（{quality,fps} 双旋钮或 {level} legacy 回退），
+     * LOCAL 直 POST / CLOUD 转请 WS，send 即忘。旧壳无此方法。
+     */
+    qualityControl(payload: { sessionId: number; data: { level?: BrowserQualityLevel; quality?: BrowserQualityLevel; fps?: 4 | 8 | 12 } }): void
+    /** 协作键盘捕获：overlay 聚焦时屏蔽主窗菜单加速键，失焦 / 退出时恢复 */
+    setCollabKeys(active: boolean): void
+    /** Tab 内还原画中画 */
+    restore(): void
+    /** 收起画中画（仅停止观看）：只隐藏窗口，不停浏览器、不中断 Agent */
+    hide(): void
+    /** 回放场次列表：fs 直读本机 runtime 目录，含未结算场；与 CLOUD API 同结构 */
+    replayList(sessionId: number): Promise<BrowserReplaySummary[]>
+    /**
+     * 跨会话本机回放扫描：扫当前 hostKey 下全部会话目录，按数字时间窗（epoch ms，
+     * null = 无界）过滤，单次上限 2000 场，按 startedAt 倒序。truncated = 触达返回
+     * 场数上限或会话目录枚举上限，结果可能不完整。
+     */
+    replayListAll(from: number | null, to: number | null): Promise<{ rows: BrowserReplayListAllRow[]; truncated: boolean }>
+    /** 回放 manifest + 全量帧索引 */
+    replayTimeline(sessionId: number, liveId: string): Promise<{ manifest: BrowserReplayManifest; frames: BrowserReplayFrameMeta[] } | null>
+    /** 单帧 JPEG 字节（invoke 结构化克隆直达，非法/缺失返回 null） */
+    replayFrame(sessionId: number, liveId: string, seq: number): Promise<Uint8Array | null>
+    onEvent(callback: (payload: { sessionId: number; type: string; data?: Record<string, unknown> }) => void): RemoveListener
+    onActiveSession(callback: (payload: { sessionId: number | null }) => void): RemoveListener
+    onExpand(callback: (payload: { sessionId: number | null }) => void): RemoveListener
+    /** CLOUD 停止下行：主进程 → 主窗 renderer，由 useStreamWS 发 browser_live_stop 帧 */
+    onStopRelay(callback: (payload: { sessionId: number }) => void): RemoveListener
+    /** CLOUD 协作输入下行：主进程 → 主窗 renderer，由 useStreamWS 发 browser_live_input 帧 */
+    onInputRelay(callback: (payload: { sessionId: number; payload: { targetId: string | null; events: unknown[] } }) => void): RemoveListener
+    /** CLOUD 协作画质下行：主进程 → 主窗 renderer，由 useStreamWS 发 browser_live_quality 帧 */
+    onQualityRelay(callback: (payload: { sessionId: number; level: BrowserQualityLevel }) => void): RemoveListener
+    /** CLOUD 画质/帧率控制下行：data 为完整 control 对象 */
+    onQualityControlRelay(callback: (payload: { sessionId: number; data: { level?: BrowserQualityLevel; quality?: BrowserQualityLevel; fps?: 4 | 8 | 12 } }) => void): RemoveListener
+    /** 按需推流：直播 Tab 观看边沿上报（主窗） */
+    watchSet(sessionId: number, watch: boolean): void
+    /** 按需推流：hub 聚合（Tab OR PiP）翻转后转请本 renderer 发 browser_live_watch WS 帧 */
+    onWatchRelay(callback: (payload: { sessionId: number; watch: boolean }) => void): RemoveListener
+  }
+}
+
+declare interface BrowserLiveStateSnapshot {
+  activeSessionId: number | null
+  sessions: Record<string, {
+    isLive: boolean
+    pageUrl: string
+    width: number
+    height: number
+    cliSession: string
+    stoppedReason: string | null
+    lastSeq: number
+    source: 'local' | 'cloud'
+    /** sidecar 能力协商：刷新后经 getState 快照恢复协作输入入口 */
+    startedControl: boolean
+  }>
 }
 
 declare interface Window {

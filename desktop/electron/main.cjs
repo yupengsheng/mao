@@ -5,6 +5,9 @@ const fs = require('fs')
 const path = require('path')
 const os = require('os')
 const { autoUpdater } = require('electron-updater')
+const updateInstallFallback = require('./updateInstallFallback.cjs')
+const macUpdateInstall = require('./macUpdateInstall.cjs')
+const updateDownloadRetry = require('./updateDownloadRetry.cjs')
 const { TerminalManager } = require('./terminalManager.cjs')
 const { createLocalShellRuntime, resolveShellProtocol } = require('./localShell.cjs')
 const promptImageResizer = require('./promptImageResizer.cjs')
@@ -14,6 +17,9 @@ const { resolveShellMaoBaseUrl } = require('./shellEnv.cjs')
 const chatAttachment = require('./chatAttachment.cjs')
 const desktopPrefsLib = require('./desktopPrefs.cjs')
 const { createTray } = require('./tray.cjs')
+const { createPipWindowManager } = require('./pipWindow.cjs')
+const { createBrowserLiveRuntime } = require('./browserLive.cjs')
+const { createBrowserLiveRecordFlag } = require('./browserLiveRecordFlag.cjs')
 const { readFileBytes } = require('./localFileBytes.cjs')
 const {
   openDeliveryFile,
@@ -82,9 +88,15 @@ const LCS_CELL_LIMIT = 2_000_000
 
 let updaterInitialized = false
 let updateDownloaded = false
+let downloadedUpdateInfo = null
 let updateCheckPromise = null
 let updaterStatus = 'idle'
 let updaterProgressPercent = null
+let installWatchTimer = null
+let manualInstallPromptOpen = false
+let darwinInstallStarted = false
+let updateDownloadRetries = 0
+let updateRetryTimer = null
 
 function utf8Bytes(text) {
   return Buffer.byteLength(text || '', 'utf-8')
@@ -399,7 +411,11 @@ async function buildShellEnv() {
     ...process.env,
     PATH: userPath,
     TERM: 'dumb',
-    PS1: ''
+    PS1: '',
+    // browser-use sidecar 钉死本地 SSE 出口：这里的 MAO_TOKEN 是用户 access token，
+    // wrapper 的 cloud 启发式若被误触发，runner 握手会被后端拒（要求 shell token 且
+    // 仅 CLOUD 会话）
+    MAO_BROWSER_LIVE_MODE: 'local'
   }
   if (token) {
     env.MAO_TOKEN = token
@@ -414,6 +430,12 @@ async function buildShellEnv() {
     env.MAO_BASE_URL = maoBaseUrl
   } else {
     delete env.MAO_BASE_URL
+  }
+  // 浏览器直播录制开关：开启时 sidecar 采集侧把每场直播落盘为回放
+  if (await browserLiveRecordFlag.get()) {
+    env.MAO_BROWSER_LIVE_RECORD = '1'
+  } else {
+    delete env.MAO_BROWSER_LIVE_RECORD
   }
   return env
 }
@@ -454,12 +476,160 @@ function setUpdaterStatus(status, progressPercent = updaterProgressPercent) {
   buildApplicationMenu()
 }
 
+function currentUpdateFeedUrl() {
+  const feed = serverConfigLib.resolveUpdateFeedUrl(getServerConfig(), getUpdateFeedUrlOverride())
+  return feed.url || null
+}
+
+function recordDarwinInstallAttempt() {
+  if (process.platform !== 'darwin') return
+  const info = updateInstallFallback.snapshotUpdateInfo(downloadedUpdateInfo)
+  updateInstallFallback.writeInstallAttempt(app.getPath('userData'), {
+    fromVersion: app.getVersion(),
+    toVersion: info.version,
+    feedUrl: currentUpdateFeedUrl(),
+    files: info.files,
+    prompted: false,
+    at: new Date().toISOString(),
+  })
+}
+
+function cancelInstallWatch() {
+  if (!installWatchTimer) return
+  clearTimeout(installWatchTimer)
+  installWatchTimer = null
+}
+
+function cancelUpdateRetry() {
+  if (!updateRetryTimer) return
+  clearTimeout(updateRetryTimer)
+  updateRetryTimer = null
+}
+
+/** 自动替换失败后的兜底：提示用户手动下载安装包（同一版本只提示一次）。 */
+async function promptManualInstall() {
+  if (process.platform !== 'darwin' || manualInstallPromptOpen) return
+  const userDataDir = app.getPath('userData')
+  const attempt = updateInstallFallback.readInstallAttempt(userDataDir)
+  if (!attempt || attempt.prompted === true) return
+  const dmgUrl = updateInstallFallback.resolveManualDmgUrl(
+    attempt.feedUrl,
+    updateInstallFallback.pickManualDmg(attempt.files, process.arch),
+  )
+  const downloadUrl = dmgUrl || (typeof attempt.feedUrl === 'string' ? attempt.feedUrl : null)
+  const copy = updateInstallFallback.manualInstallDialogCopy(attempt.toVersion)
+  const buttons = downloadUrl ? [copy.confirmLabel, copy.dismissLabel] : ['知道了']
+  manualInstallPromptOpen = true
+  updateInstallFallback.markInstallAttemptPrompted(userDataDir)
+  try {
+    const { response } = await showUpdateMessage('warning', copy.title, copy.message, buttons)
+    if (response === 0 && downloadUrl) {
+      await shell.openExternal(downloadUrl)
+    }
+  } finally {
+    manualInstallPromptOpen = false
+  }
+}
+
+/** 本机替换脚本等进程退出后才动手；进程若还在，说明退出被取消，改提示手动安装。 */
+function watchDarwinInstallStall() {
+  if (process.platform !== 'darwin') return
+  cancelInstallWatch()
+  installWatchTimer = setTimeout(() => {
+    installWatchTimer = null
+    void promptManualInstall()
+  }, updateInstallFallback.installStallMs())
+  // 应用真的退出后这个定时器不必拖住进程；退出被取消时事件循环仍在，到点会提示。
+  if (typeof installWatchTimer.unref === 'function') installWatchTimer.unref()
+}
+
+function macUpdateExecPath() {
+  return process.env.MAO_UPDATE_EXEC_PATH || process.execPath
+}
+
+/**
+ * macOS 不走 Squirrel：Squirrel 要求新包与当前签名一致，证书或 ad-hoc 一变就装不上。
+ * 这里用独立脚本在进程退出后解压 zip 并替换 .app。
+ */
+function startDarwinBundleInstall() {
+  if (darwinInstallStarted) return { success: true }
+  const zipPath = typeof downloadedUpdateInfo?.downloadedFile === 'string'
+    ? downloadedUpdateInfo.downloadedFile
+    : ''
+  const plan = macUpdateInstall.planMacInstall({
+    execPath: macUpdateExecPath(),
+    zipPath,
+  })
+  if (!plan.ok) {
+    console.warn('[updater] mac install skipped:', plan.reason)
+    return { success: false, error: plan.reason }
+  }
+  const userDataDir = app.getPath('userData')
+  if (process.env.MAO_UPDATE_INSTALL_DRY_RUN === '1') {
+    macUpdateInstall.writeInstallScript(path.join(userDataDir, macUpdateInstall.SCRIPT_NAME))
+    fs.writeFileSync(path.join(userDataDir, macUpdateInstall.PLAN_NAME), JSON.stringify({
+      bundlePath: plan.bundlePath,
+      zipPath: plan.zipPath,
+    }))
+    darwinInstallStarted = true
+    return { success: true }
+  }
+  try {
+    const scriptPath = path.join(userDataDir, macUpdateInstall.SCRIPT_NAME)
+    macUpdateInstall.writeInstallScript(scriptPath)
+    const child = spawn('/bin/bash', [
+      scriptPath,
+      String(process.pid),
+      plan.zipPath,
+      plan.bundlePath,
+      path.join(userDataDir, macUpdateInstall.LOG_NAME),
+      macUpdateInstall.APP_BUNDLE_NAME,
+      macUpdateInstall.installWaitSeconds(),
+      process.env.MAO_UPDATE_INSTALL_NO_RELAUNCH === '1' ? '0' : '1',
+    ], { detached: true, stdio: 'ignore' })
+    child.unref()
+    if (!child.pid) return { success: false, error: 'spawn-failed' }
+  } catch (error) {
+    console.error('[updater] mac install helper failed:', error)
+    return { success: false, error: 'spawn-failed' }
+  }
+  darwinInstallStarted = true
+  return { success: true }
+}
+
+function installDownloadedMacUpdate() {
+  const started = startDarwinBundleInstall()
+  recordDarwinInstallAttempt()
+  if (!started.success) {
+    void promptManualInstall()
+    return { success: false }
+  }
+  quitting = true
+  watchDarwinInstallStall()
+  app.quit()
+  return { success: true }
+}
+
+/** 上次安装尝试没收尾（仍是旧版本）时，启动即引导手动安装。 */
+async function checkStaleInstallAttempt() {
+  if (process.platform !== 'darwin') return
+  const userDataDir = app.getPath('userData')
+  const attempt = updateInstallFallback.readInstallAttempt(userDataDir)
+  const kind = updateInstallFallback.classifyLaunchAttempt(attempt, app.getVersion())
+  if (kind === 'success') {
+    updateInstallFallback.clearInstallAttempt(userDataDir)
+    return
+  }
+  if (kind === 'prompt') await promptManualInstall()
+}
+
 function installDownloadedUpdate() {
   if (!updateDownloaded) {
     return { success: false, error: 'Update has not been downloaded yet.' }
   }
-  // macOS 的 quitAndInstall 先关窗、后发 before-quit。默认「关窗收托盘」会在
-  // quitting 仍为 false 时把 close 变成 hide，退出被取消，安装不会开始。
+  // macOS 不把 zip 交给 Squirrel，改由独立脚本在进程退出后替换 .app。
+  if (process.platform === 'darwin') return installDownloadedMacUpdate()
+  // 先置 quitting，避免「关窗收托盘」把接下来的 close 收成 hide，导致退出被取消。
   quitting = true
   autoUpdater.quitAndInstall(false, true)
   return { success: true }
@@ -662,7 +832,9 @@ function setupAutoUpdater() {
   updaterInitialized = true
 
   autoUpdater.autoDownload = true
-  autoUpdater.autoInstallOnAppQuit = true
+  // macOS 上 autoInstallOnAppQuit 会在下载完成时把 zip 交给 Squirrel 做签名校验。
+  // 关掉之后，退出时由 before-quit 里的本机替换脚本安装。
+  autoUpdater.autoInstallOnAppQuit = process.platform !== 'darwin'
 
   applyUpdateFeedUrl()
 
@@ -674,6 +846,8 @@ function setupAutoUpdater() {
 
   autoUpdater.on('update-available', (info) => {
     updateDownloaded = false
+    downloadedUpdateInfo = null
+    darwinInstallStarted = false
     setUpdaterStatus('available', 0)
     sendToRenderer('update-available', info)
   })
@@ -689,12 +863,31 @@ function setupAutoUpdater() {
   })
 
   autoUpdater.on('update-downloaded', (info) => {
+    updateDownloadRetries = 0
+    cancelUpdateRetry()
     updateDownloaded = true
+    downloadedUpdateInfo = info
     setUpdaterStatus('downloaded', 100)
     sendToRenderer('update-downloaded', info)
   })
 
   autoUpdater.on('error', (error) => {
+    // 校验失败 / 网络抖动自动重下：国内代理环境下大包下载经常中途校验不过。
+    if (updateDownloadRetry.canRetryUpdateDownload(error, updateDownloadRetries)) {
+      updateDownloadRetries += 1
+      const delay = updateDownloadRetry.retryDelayMs(updateDownloadRetries)
+      console.warn(`[updater] download failed, retry ${updateDownloadRetries} in ${delay}ms:`, error?.message || error)
+      cancelUpdateRetry()
+      updateRetryTimer = setTimeout(() => {
+        updateRetryTimer = null
+        checkForAppUpdate().catch((retryError) => {
+          console.error('[updater] retry check failed:', retryError)
+        })
+      }, delay)
+      if (typeof updateRetryTimer.unref === 'function') updateRetryTimer.unref()
+      return
+    }
+    updateDownloadRetries = 0
     console.error('[updater] error:', error)
     setUpdaterStatus('error', null)
     sendToRenderer('update-error', serializeUpdaterError(error))
@@ -856,6 +1049,14 @@ function resolveLocalRuntimeDir(sessionId) {
   return path.join(LOCAL_RUNTIME_ROOT, getServerHostKey(), String(sessionId))
 }
 
+/**
+ * 当前服务器 hostKey 下的 runtime 根：跨会话扫本机回放时用。
+ * hostKey 随服务器切换动态变化，每次现算，不缓存。
+ */
+function resolveLocalRuntimeRoot() {
+  return path.join(LOCAL_RUNTIME_ROOT, getServerHostKey())
+}
+
 function resolveLocalSkillsDir(sessionId) {
   return path.join(resolveLocalRuntimeDir(sessionId), 'skills')
 }
@@ -866,6 +1067,53 @@ function resolveLocalShellOutputDir(sessionId) {
 
 function formatLocalRuntimePath(sessionId, ...segments) {
   return ['~/.mao/runtime', getServerHostKey(), String(sessionId), ...segments].join('/')
+}
+
+// ========== 浏览器直播 ==========
+// 帧枢纽在 browserLive.cjs（LOCAL SSE 直连 sidecar / CLOUD 渲染层回灌），画中画窗口在
+// pipWindow.cjs。入口只注入回调（主窗 getter / 偏好读写 / pip 页地址），不持帧状态。
+const pipManager = createPipWindowManager({
+  BrowserWindow,
+  screen: require('electron').screen,
+  pipUrl: () => pipContentUrl(),
+  // 与主窗同款 preload：Electron 下 token 只存主进程（auth.json），renderer 经
+  // electronAPI.getAuthTokens() 取——pip 窗口无 preload 时 getToken 为空，路由守卫把
+  // /pip 重定向到登录页，画中画内容不可用。
+  preloadPath: join(__dirname, 'preload.cjs'),
+  readBounds: () => desktopPrefsLib.readDesktopPrefs(app.getPath('userData')).pipWindow ?? null,
+  writeBounds: (bounds) => desktopPrefsLib.writeDesktopPrefs(app.getPath('userData'), { pipWindow: bounds }),
+  shouldHideOnClose: () => !quitting,
+  // 按需推流：PiP 显隐边沿进 hub——PiP 显示中的会话（= activeSessionId）视为观看。
+  // browserLive 在下方创建，回调只在首次 show/hide 后触发。
+  onVisibilityChange: (visible) => { try { browserLive.onPipVisibility(visible) } catch { /* hub 未就绪 */ } },
+})
+const browserLive = createBrowserLiveRuntime({
+  resolveSessionRuntimeDir: resolveLocalRuntimeDir,
+  // 跨会话本机回放扫描根：随 hostKey 动态变化，走函数注入
+  resolveLocalRuntimeRoot,
+  getMainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+  pip: pipManager,
+})
+browserLive.registerIpc(ipcMain)
+
+// 浏览器直播录制开关取值：经 readiness 下发（仅登录即可读），
+// 主进程缓存后向 LOCAL shell env 注入 MAO_BROWSER_LIVE_RECORD；登录态变化即失效
+const browserLiveRecordFlag = createBrowserLiveRecordFlag({
+  getApiBaseUrl,
+  readAuth: readAuthStore,
+})
+
+/**
+ * 画中画窗口加载地址：与主窗同源（生产 = 服务器 SPA；dev = vite dev server）。
+ * 两者都是 createWebHistory（HTML5 路由），必须用 path 形式 /pip——hash 形式 /#/pip
+ * 的 path 是 /，路由永远不匹配，画中画窗口会渲染主界面（生产 nginx 对 / 有 SPA
+ * 回退，/pip 可直达）。
+ */
+function pipContentUrl() {
+  if (process.env.NODE_ENV === 'development' && !app.isPackaged) {
+    return 'http://localhost:5201/pip'
+  }
+  return `${getEffectiveServerBaseUrl()}/pip`
 }
 
 const localShell = createLocalShellRuntime({
@@ -1681,6 +1929,9 @@ app.whenReady().then(() => {
       })
     }, 3000)
   }
+  checkStaleInstallAttempt().catch((error) => {
+    console.error('[updater] manual install prompt failed:', error)
+  })
 })
 
 app.on('window-all-closed', () => {
@@ -1703,6 +1954,14 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   quitting = true
+  cancelUpdateRetry()
+  // 用户直接从菜单退出时也要完成已下载的 macOS 更新；脚本自身会等本进程退出。
+  if (process.platform === 'darwin' && updateDownloaded && !darwinInstallStarted) {
+    startDarwinBundleInstall()
+    recordDarwinInstallAttempt()
+  }
+  // 本机替换已经启动时保留看门定时器：退出若被取消，进程还在就改提示手动安装。
+  if (!darwinInstallStarted) cancelInstallWatch()
   // 快捷键全部注销后同步清掉跟踪值：否则退出若被中止，之后「重设同一个键」会命中
   // 同键早退而跳过 register，键保持未注册但 UI/偏好显示已启用
   currentShortcutAccel = null
@@ -1719,6 +1978,9 @@ app.on('before-quit', () => {
   sessionIds.forEach((sid) => {
     closeMcpSession(sid).catch((e) => console.warn('[mcp] quit cleanup failed:', e.message))
   })
+  // 断开直播 SSE、销毁画中画窗口
+  browserLive.shutdown()
+  pipManager.shutdown()
 })
 
 // ========== Auth token persistence (file:// localStorage is not reliable) ==========
@@ -1762,6 +2024,8 @@ ipcMain.handle('auth-set-tokens', (_event, payload = {}) => {
   } catch (e) {
     console.error('[auth] Failed to write auth store:', e.message)
   }
+  // 录制开关缓存随登录态失效：下次 shell 执行按新账号重新拉 readiness
+  browserLiveRecordFlag.invalidate()
 })
 
 ipcMain.handle('auth-clear-tokens', (_event, payload) => {
@@ -2612,8 +2876,14 @@ ipcMain.handle('mcp-close', async (event, { sessionId }) => {
 
 async function executeToolByName(toolName, parsedArgs, sessionId, workspace, needApproval, dangerReason, requestId, approvalHint) {
   switch (toolName) {
-    case 'shell':
+    case 'shell': {
+      // 浏览器直播发现：shell 工具执行意味着 wrapper 可能拉起 sidecar，轮询该会话运行时的
+      // live.json 并直连 SSE。非 shell / 无会话不触发。
+      if (sessionId != null) {
+        try { browserLive.attachLocalSession(Number(sessionId)) } catch { /* 直播尽力而为 */ }
+      }
       return await handleShellFromWebSocket(parsedArgs, sessionId, workspace, needApproval, dangerReason, requestId, approvalHint)
+    }
     case 'read_file':
       return await handleLocalReadFile(parsedArgs, workspace, sessionId)
     case 'write_file':
@@ -2685,7 +2955,16 @@ async function handleShellFromWebSocket(args, sessionId, workspace, needApproval
     conversationId: sessionId,
     workspace,
     needApproval,
-    approve: (description) => ensureShellApproval(needApproval, description, sessionId, dangerReason, requestId, approvalHint),
+    approve: async (description) => {
+      const approved = await ensureShellApproval(needApproval, description, sessionId, dangerReason, requestId, approvalHint)
+      // 直播发现再挂一次：attach 的轮询窗口对准真实执行期——工具帧到达即 attach 会把窗口
+      // 烧在审批等待里。轮询在途时重挂会重置计数、延长窗口（批准后 wrapper 可能再过数秒
+      // 才落盘 live.json，早退会两头落空）。
+      if (approved) {
+        try { browserLive.attachLocalSession(Number(sessionId)) } catch { /* 直播尽力而为 */ }
+      }
+      return approved
+    },
   })
 }
 

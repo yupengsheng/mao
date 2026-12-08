@@ -65,6 +65,14 @@
         @add-file-to-chat="emit('add-file-to-chat', $event)"
         @add-commit-to-chat="emit('add-commit-to-chat', $event)"
       />
+      <!-- 浏览器直播 Tab：画中画双击放大而来，Tab 内可还原。不传 sessionId：跟随最近活跃
+           直播（与画中画同机制），边路 / 子代理发起的直播也能看到；视图全响应式读 store、
+           无会话本地状态，无需按会话重挂。 -->
+      <BrowserLiveView
+        v-else-if="activeTab?.type === 'browser_live'"
+        key="browser-live"
+        variant="tab"
+      />
       <!-- 我的工作区：全局资产视图，不随会话切换（key 固定） -->
       <WorkspaceOverviewPanel
         v-else-if="activeTab?.type === 'workspace_overview'"
@@ -84,6 +92,7 @@ import FileDiffViewer from './FileDiffViewer.vue'
 import SideChatPanel from '../chat/SideChatPanel.vue'
 import SubagentChatPanel from '../chat/SubagentChatPanel.vue'
 import RunTracePanel from './RunTracePanel.vue'
+import BrowserLiveView from '../browser/BrowserLiveView.vue'
 import FileManagerPanel from '../file-browser/FileManagerPanel.vue'
 import GitManagerPanel from '../git/GitManagerPanel.vue'
 import WorkspaceOverviewPanel from '../workspace/WorkspaceOverviewPanel.vue'

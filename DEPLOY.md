@@ -11,7 +11,7 @@
 | 部署排障 | [skills/mao-cli/reference/troubleshooting.md](skills/mao-cli/reference/troubleshooting.md) |
 | 首次部署与上线清单 | [skills/mao-cli/business_process.md](skills/mao-cli/business_process.md) |
 | 浏览器回放对象存储归档 | [skills/mao-cli/reference/browser-replay.md](skills/mao-cli/reference/browser-replay.md)；归档默认关闭，仅 CLOUD 回放参与，上传与 manifest 回读校验成功后才删本地；开启前完成私有 bucket 探针测试 |
-| browser-live 执行边界与传输 | [skills/mao-cli/reference/browser-replay.md](skills/mao-cli/reference/browser-replay.md)；输入注入、剪贴板、画质 / 帧率控制、sidecar 和二进制帧只在 CLOUD 会话走服务端 WebSocket 链路，控制帧不排队不重试，LOCAL 仍由 Electron 执行，客户端需与服务端同版本发布 |
+| browser-live 执行边界与传输 | [skills/mao-cli/reference/browser-replay.md](skills/mao-cli/reference/browser-replay.md)；输入注入、剪贴板、画质 / 帧率控制、sidecar 和二进制帧只在 CLOUD 会话走服务端 WebSocket 链路，控制帧不排队不重试，LOCAL 仍由 Electron 执行，客户端需与服务端同版本发布。桌面端直播入口（中心页签 / 画中画）与 macOS 自动更新属客户端改动，部署 `desktop/dist` 后由壳走一次应用内更新即可，无需后端配置 |
 | 系统设置中的废弃项 | [skills/mao-cli/reference/settings.md](skills/mao-cli/reference/settings.md)、[skills/mao-cli/reference/admin.md](skills/mao-cli/reference/admin.md)；管理后台不再展示 `oss.sts.*` 历史配置，数据库历史行保留供兼容读取；对象存储新配置按现行预签名 / 归档链路维护，不要重新添加废弃 key |
 | 执行进展播报 | [skills/mao-cli/reference/desktop.md](skills/mao-cli/reference/desktop.md)、[skills/mao-cli/reference/feishu-bot.md](skills/mao-cli/reference/feishu-bot.md)；静默工具轮的进展旁路写入活动与 `session_progress` 用量流水，不改普通聊天消息；发布后观察 WS、历史首屏及飞书 / 钉钉 / mao-agent 的去重和旧执行隔离 |
 | 数据库连接池与查询超时 | [skills/mao-cli/reference/deploy.md](skills/mao-cli/reference/deploy.md#数据库连接池与查询超时)；默认连接获取超时 10000ms、SQL / 事务控制超时 30000ms，超时或协议异常连接会销毁；上线前用真实 MySQL 验证池耗尽、慢查询、断连和事务结果未知路径 |
