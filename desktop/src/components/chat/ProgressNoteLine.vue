@@ -25,6 +25,7 @@ defineProps<{
   line-height: 2;
   letter-spacing: var(--aw-tracking);
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 /* MessageBubble 的 scoped 规则到不了本组件；必须在这里清零 p 的浏览器默认外边距，

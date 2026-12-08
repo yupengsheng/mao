@@ -958,6 +958,7 @@ function handleNewTaskAgentChange(id: string | null) {
 .messages-wrap {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -981,7 +982,10 @@ function handleNewTaskAgentChange(id: string | null) {
   justify-content: center;
   justify-content: safe center;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overscroll-behavior-x: none;
   padding: 24px 0 32px;
   scrollbar-width: none;
   /* 键盘改变可视高度时，禁止滚动锚点再把背景推移一次。 */
@@ -1079,9 +1083,13 @@ function handleNewTaskAgentChange(id: string | null) {
 .messages {
   flex: 1;
   min-height: 0;
+  /* 必须显式隐藏横向溢出：只写 overflow-y: auto 时 CSS 会把 overflow-x 计算成 auto，
+     iOS WKWebView 在任一子项略宽或亚像素溢出时就会开启双向横向滚动与弹性回弹，导致上下滑时消息区左右飘移。 */
+  overflow-x: hidden;
   overflow-y: auto;
-  /* 消息框是移动端唯一的纵向滚动容器，触底后不能把手势传给任务外层。 */
+  /* 消息框是移动端唯一的纵向滚动容器：禁止横向回弹，触底后不能把手势传给任务外层。 */
   overscroll-behavior: contain;
+  overscroll-behavior-x: none;
   -webkit-overflow-scrolling: touch;
   /* 键盘改变布局高度时，禁止 WebKit 滚动锚定把消息背景再推移一次。 */
   overflow-anchor: none;
@@ -1233,6 +1241,7 @@ function handleNewTaskAgentChange(id: string | null) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   padding: 5px 10px;
   border: 1px solid var(--aw-warning, #e6a23c);
   border-radius: var(--aw-radius-sm, 8px);

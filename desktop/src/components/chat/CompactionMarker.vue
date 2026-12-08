@@ -49,6 +49,9 @@ const savedLabel = computed(() => {
 
 .compaction-marker-label {
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--aw-text-fine);
   color: var(--aw-ink-muted-48);
   letter-spacing: -0.12px;

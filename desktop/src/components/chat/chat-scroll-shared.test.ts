@@ -56,13 +56,16 @@ describe('对话区自动滚动共用 useChatScroll', () => {
     expect(useChatScroll).toContain('cancelScheduledFollow()')
   })
 
-  it('移动端消息框隔离滚动边界，并允许旧 iOS 触摸兜底阻止外层滚动', () => {
+  it('移动端消息框隔离滚动边界，锁定纵向滚动防止横向飘移，并允许旧 iOS 触摸兜底阻止外层滚动', () => {
     for (const [name, src] of [['ChatPanel', chatPanel], ['SideChatPanel', sidePanel], ['SubagentChatPanel', subagentPanel]] as const) {
       expect(src, `${name} 的 touchmove 不能是 passive，否则边界无法 preventDefault`).toContain('@touchmove="handleTouchMove"')
       expect(src, `${name} 缺少消息框高度收缩约束`).toContain('min-height: 0;')
+      expect(src, `${name} 缺少横向溢出隐藏（仅写 overflow-y: auto 会让 overflow-x 算成 auto，导致 iOS 左右飘移）`).toContain('overflow-x: hidden;')
       expect(src, `${name} 缺少移动端滚动边界隔离`).toContain('overscroll-behavior: contain;')
+      expect(src, `${name} 缺少横向弹性回弹禁止`).toContain('overscroll-behavior-x: none;')
       expect(src, `${name} 缺少 iOS 原生滚动`).toContain('-webkit-overflow-scrolling: touch;')
     }
+    expect(useChatScroll).toContain('el.scrollLeft = 0')
     expect(useChatScroll).toContain('event.preventDefault()')
     expect(useChatScroll).toContain('const atTop = el.scrollTop <= 0')
     expect(useChatScroll).toContain('const atBottom = distanceFromBottom(el) <= 0')

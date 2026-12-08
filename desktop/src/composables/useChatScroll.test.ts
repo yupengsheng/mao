@@ -169,6 +169,18 @@ describe('会话切换自动定位', () => {
     expect(preventDefault).not.toHaveBeenCalled()
   })
 
+  it('消息容器若发生非零 scrollLeft 偏移会在滚动回调中立即归零', () => {
+    const s = setup()
+    const elWithHorizontal = s.el as typeof s.el & { scrollLeft: number }
+    elWithHorizontal.scrollLeft = 24
+    s.handleScroll()
+    expect(elWithHorizontal.scrollLeft).toBe(0)
+
+    elWithHorizontal.scrollLeft = -18
+    s.handleScroll()
+    expect(elWithHorizontal.scrollLeft).toBe(0)
+  })
+
   it('旧分页返回不能覆盖新会话位置（包括 A→B→A）', async () => {
     const s = setup()
     let resolve!: (loaded: boolean) => void

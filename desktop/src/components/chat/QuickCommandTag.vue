@@ -35,6 +35,8 @@ defineProps<{
 .quick-command-tag {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  overflow: hidden;
   padding: 2px 8px;
   border-radius: 10px;
   font-weight: 500;

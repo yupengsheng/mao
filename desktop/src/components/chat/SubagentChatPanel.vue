@@ -388,8 +388,10 @@ onUnmounted(() => {
 .messages {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overscroll-behavior-x: none;
   -webkit-overflow-scrolling: touch;
   padding: 12px 16px 24px;
   scrollbar-width: none;

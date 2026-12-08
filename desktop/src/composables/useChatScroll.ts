@@ -374,6 +374,10 @@ export function useChatScroll(container: Ref<HTMLElement | undefined>, options: 
   function handleScroll() {
     const el = container.value
     if (!el || disposed) return
+    // 消息列表只做纵向滚动；即便被焦点/选区/子项程序性横推，也立即归零避免左右飘移
+    if (typeof el.scrollLeft === 'number' && el.scrollLeft !== 0) {
+      el.scrollLeft = 0
+    }
     // 面板被 KeepAlive 移出文档：高度为 0，scrollTop 会被清掉，不代表滑到了顶部
     if (el.clientHeight <= 0) {
       freezePosition()

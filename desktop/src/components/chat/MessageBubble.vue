@@ -965,6 +965,7 @@ async function copyMessage() {
 .message-bubble {
   display: flex;
   gap: 12px;
+  max-width: 100%;
 }
 
 .message-bubble.user {
@@ -996,6 +997,7 @@ async function copyMessage() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   margin-bottom: 6px;
   padding: 5px 10px;
   border: 1px solid var(--aw-hairline);
@@ -1066,6 +1068,7 @@ async function copyMessage() {
   line-height: 2;
   letter-spacing: var(--aw-tracking-body);
   word-break: break-word;
+  overflow-wrap: anywhere;
   font-size: var(--aw-text-caption);
 }
 
@@ -1145,6 +1148,7 @@ async function copyMessage() {
   line-height: 2;
   letter-spacing: var(--aw-tracking-body);
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .assistant-text:last-child {
@@ -1709,6 +1713,7 @@ async function copyMessage() {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   margin-top: 8px;
   padding: 6px 10px;
   border: 1px solid var(--aw-warning, #e6a23c);

@@ -855,6 +855,12 @@ pre code {
   text-decoration: line-through;
 }
 
+/* 正文内联图片限制在气泡宽度内，避免超宽图撑开消息列表触发横向滚动 */
+.markdown-body img {
+  max-width: 100%;
+  height: auto;
+}
+
 /* 正文内联图片点击放大（utils/markdownZoom）：只加光标暗示，不改布局 */
 .markdown-body .md-img-zoom {
   cursor: zoom-in;

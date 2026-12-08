@@ -87,7 +87,7 @@ IPA 必须签名；未签名产物只能用于归档检查，无法安装到真�
 - **安全区**：`ios.contentInset` 为 `never`，由 CSS 显式避让状态栏与 Home Indicator；顶部导航高度会自动加上 `safe-area-inset-top`。
 - **缩放锁定**：iOS 26/27 的 WKWebView 聚焦输入框时会放大整页且不还原；页面侧将可编辑控件统一为 16px、关闭 `-webkit-text-size-adjust`，并在入口脚本与 `main.ts` 双阶段锁定 `minimum-scale=1` / `maximum-scale=1`。`MaoBridgeViewController` 在远程页面加载前禁用双指缩放并监听 `scrollView.zoomScale` / `pageZoom`，一旦被放大立即复位。原生侧改动需重新打包 IPA。
 - **键盘表单工具行**：WebKit 会在键盘上方加一行 `‹ › ✓` 的 `inputAccessoryView`，页面侧（CSS / JS / `inputmode`）无法隐藏；`MaoBridgeViewController` 沿用 `@capacitor/keyboard` 的 `hideFormAccessoryBar` 做法，把 `UIResponder` / `WKContentView` 的 `inputAccessoryView` 实现改成返回 `nil`。属原生壳改动，需重新打包 IPA。
-- **消息区滚动边界**：消息列表是独立的纵向滚动容器，滑到顶部或底部后继续滑动不会带动外层任务页面；这是共用 Web 前端修复，随 Web 部署生效，无需重新打包 IPA。
+- **消息区滚动边界**：消息列表是独立的纵向滚动容器（锁定 `overflow-x: hidden` 与 `overscroll-behavior-x: none`，仅代码块 / 表格 / 公式等内层支持横向滚动），上下滑动不会左右飘移，滑到顶部或底部后继续滑动也不会带动外层任务页面；这是共用 Web 前端修复，随 Web 部署生效，无需重新打包 IPA。
 - **更新**：页面资源随 Web 部署更新；**没有 APK 式 OTA**。原生壳更新必须重新签名并走 TestFlight / App Store / Ad Hoc。
 - **对话引用**：iOS 保留聊天文本选区、文件查看器行区间和 Diff 行区间引用能力；Android 因系统交互限制继续禁用这些引用入口。引用内容仍通过 Web 前端发送，不涉及原生壳 OTA。
 
@@ -116,5 +116,6 @@ IPA 必须签名；未签名产物只能用于归档检查，无法安装到真�
 | 打开后白屏 | 检查 `https://mao.yupengsheng.cn` 是否可访问、证书是否有效；远程站点需允许 WKWebView 加载 |
 | 点开输入框后整页变宽变高或背景跳动 | iOS 缩放与根滚动问题由多层防护处理：`style.css` 在 `html.ios-capacitor` 下把输入框、文本域、`[contenteditable]` 统一为 16px、关闭自动字号调整，并将 `html/body/#app` 锁为固定不可滚动画布；`index.html` 与 `main.ts` 双阶段锁定 viewport（`minimum-scale=1, maximum-scale=1, user-scalable=no`）；`utils/ios-keyboard-viewport.ts` 在键盘弹出时把 `.layout` 夹到 `visualViewport` 上方；`MaoBridgeViewController` 在远程页面加载前锁住 WebView 外层滚动、监听 `contentOffset`，并安装缩放监听把 `zoomScale`/`pageZoom` 复位。聊天中心态保持原有居中排列，程序化聚焦关闭额外滚动，避免键盘避让与输入框滚动叠加。页面改动随 Web 部署生效，原生侧改动需重新打包 IPA；仍复现时确认 iOS 加载到最新 `desktop/dist` 与包含本修复的最新 IPA。 |
 | 消息列表滑到顶部或底部后继续滑，整个任务页面跟着移动 | 更新到包含消息滚动边界修复的最新 Web 资源并重新加载页面；该修复不需要重新打包 IPA。正常上下滑动消息列表仍在消息框内部进行。 |
+| 上下滑动消息列表时背景/正文左右飘移回弹 | 根因是消息滚动容器仅设 `overflow-y: auto` 时 CSS 将 `overflow-x` 算作 `auto`，一旦会话中存在超宽元素或亚像素溢出，WKWebView 会开启双向横向滚动与弹性回弹；已锁定消息区 `overflow-x: hidden`、`overscroll-behavior-x: none`、异常 `scrollLeft` 归零，并收紧正文图片与行内标签宽度。更新到最新 Web 资源即可生效，无需重新打包 IPA。 |
 | 键盘上方多出 `‹ › ✓` 一行 | 这是 WebKit 的 `inputAccessoryView`，CSS / JS / `inputmode` 都去不掉；`MaoBridgeViewController` 已在原生侧把 `UIResponder` / `WKContentView` 的 `inputAccessoryView` 置空（同 `@capacitor/keyboard` 的 `hideFormAccessoryBar`），需重新打包 IPA |
 | 外链点击无反应 | 检查链接协议是否在 `OpenUrlPlugin` 白名单内 |

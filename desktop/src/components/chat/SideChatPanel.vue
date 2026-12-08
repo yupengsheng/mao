@@ -1294,8 +1294,10 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
 .messages {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overscroll-behavior-x: none;
   -webkit-overflow-scrolling: touch;
   padding-top: 16px;
   margin-bottom: 10px;

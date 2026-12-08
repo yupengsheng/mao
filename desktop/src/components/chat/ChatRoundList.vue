@@ -351,6 +351,7 @@ function handleFork(messageId: string) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 6px 12px;
   border: 0;
   border-radius: var(--aw-radius-xs);
