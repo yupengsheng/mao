@@ -144,10 +144,23 @@ Mao 不是又一个 ChatGPT 套壳，也不是 Dify / n8n 那样的低代码工�
 
 | | 怎么跑 | 跑起来之后打开 |
 |---|--------|----------------|
+| **Docker** | Docker 20.10+（含 Compose v2），`docker compose up -d --build` | 工作台 `http://<host>/` · 管理后台 `http://<host>/admin/` |
 | **本地** | Node.js 22+、MySQL 8、起 backend / admin / desktop | 工作台 `http://localhost:5201` · 管理后台 `http://localhost:5200/admin/` |
 | **服务器** | Linux + Nginx + HTTPS，仓库 `/opt/mao`，数据 `/opt/mao-data` | 工作台 `https://your-mao.example.com/` · 管理后台 `https://your-mao.example.com/admin/` |
 
-### 1. 本地运行
+### 1. Docker Compose 一键部署
+
+不想手工装 Node / Nginx / MySQL 时，直接在仓库根起完整栈（MySQL 8 + 后端 + 工作台 + 管理后台 + 入口 Nginx）：
+
+```bash
+git clone https://github.com/yupengsheng/mao.git
+cd mao
+docker compose up -d --build
+```
+
+打开工作台 `http://<host>/`、管理后台 `http://<host>/admin/`（初始 `admin` / `admin123`，登录后立即改密码并配置模型 Key）。安全密钥由后端首次启动自动生成并存进 `mao-secrets` 卷；数据全在 named 卷，升级只需 `git pull && docker compose up -d --build`。端口、MySQL 密码、外层反代与容器隔离的调整见 [Docker Compose 部署](skills/mao-cli/reference/deploy.md#docker-compose-一键部署)。
+
+### 2. 本地运行
 
 需要 Node.js 22+、MySQL 8.x，以及编译 `node-pty` 的 C/C++ 工具链。逐步说明见 [install.md](skills/mao-cli/reference/install.md)。
 

@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises';
 import type { WorkspaceChannel, WorkspaceChatType, WorkspaceKind } from '@mao/contracts';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
-import { channelWorkspaceRoots, parseChannelWorkspace } from '../harness/container/channel-workspace.js';
+import { listVisibleChannelWorkspaceDirs, parseChannelWorkspace } from '../harness/container/channel-workspace.js';
 import type { SessionRepository } from '../session/session.repository.js';
 
 export type { WorkspaceKind } from '@mao/contracts';
@@ -25,6 +25,9 @@ export interface WorkspaceOverviewEntry {
   isGit: boolean;
   sizeBytes: number | null;
   sizeState: SizeState;
+  /** 全部会话数（含空闲/运行/归档，deleted=0）：新建任务面板「N 会话」用这个口径 */
+  totalSessions: number;
+  /** 运行相位（RUNNING/RESUMING/WAITING_APPROVAL/CANCELLING）会话数：总览「进行中 N」用这个口径 */
   activeSessions: number;
   archivedSessions: number;
   lastUsedAt: string | null;
@@ -136,52 +139,7 @@ export class WorkspaceOverviewService {
   private async listManagedChannelDirs(userId: number): Promise<Array<{ path: string; leaf: string; ref: ChannelEntryRef }>> {
     const workspaceRoot = this.pathSandbox.getWorkspaceRoot();
     const userWorkspaces = new Set(await this.sessionRepo.listWorkspacesByUser(userId));
-    const dirs: Array<{ path: string; leaf: string; ref: ChannelEntryRef }> = [];
-    for (const channelRoot of channelWorkspaceRoots(workspaceRoot)) {
-      if (!existsSync(channelRoot)) continue;
-      let accounts: Array<{ name: string; isDirectory: boolean; isSymbolicLink: boolean }>;
-      try {
-        accounts = readdirSync(channelRoot, { withFileTypes: true }).map(d => ({
-          name: d.name,
-          isDirectory: d.isDirectory(),
-          isSymbolicLink: d.isSymbolicLink(),
-        }));
-      } catch {
-        continue;
-      }
-      for (const account of accounts) {
-        if (account.isSymbolicLink || !account.isDirectory) continue;
-        const accountDir = join(channelRoot, account.name);
-        let leaves: Array<{ name: string; isDirectory: boolean; isSymbolicLink: boolean }>;
-        try {
-          leaves = readdirSync(accountDir, { withFileTypes: true }).map(d => ({
-            name: d.name,
-            isDirectory: d.isDirectory(),
-            isSymbolicLink: d.isSymbolicLink(),
-          }));
-        } catch {
-          continue;
-        }
-        for (const leaf of leaves) {
-          if (leaf.isSymbolicLink || !leaf.isDirectory) continue;
-          const dir = join(accountDir, leaf.name);
-          const ref = parseChannelWorkspace(dir, workspaceRoot);
-          if (ref == null) continue;
-          if (ref.chatType === 'private' && ref.ownerUserId !== userId) continue;
-          if (ref.chatType === 'group' && !this.hasSessionUnder(userWorkspaces, dir)) continue;
-          dirs.push({ path: dir, leaf: leaf.name, ref: { channel: ref.channel, chatType: ref.chatType, accountId: ref.accountId } });
-        }
-      }
-    }
-    return dirs;
-  }
-
-  /** 用户会话工作区集合是否命中目录（精确或位于目录之内），与 SQL 前缀口径一致。 */
-  private hasSessionUnder(userWorkspaces: Set<string>, dir: string): boolean {
-    for (const workspace of userWorkspaces) {
-      if (workspace === dir || workspace.startsWith(dir + sep)) return true;
-    }
-    return false;
+    return listVisibleChannelWorkspaceDirs(workspaceRoot, userId, userWorkspaces);
   }
 
   private buildEntry(
@@ -192,12 +150,14 @@ export class WorkspaceOverviewService {
     usage?: Map<string, { total: number; active: number; archived: number; lastUsedAt: string | null }>,
   ): WorkspaceOverviewEntry {
     // 会话关联按目录前缀归并：workspace === 目录，或 workspace 位于目录之内（D4③ 同口径）
+    let totalSessions = 0;
     let activeSessions = 0;
     let archivedSessions = 0;
     let lastUsedAt: string | null = null;
     if (usage != null) {
       for (const [workspace, stat] of usage) {
         if (workspace !== path && !workspace.startsWith(path + sep)) continue;
+        totalSessions += stat.total;
         activeSessions += stat.active;
         archivedSessions += stat.archived;
         if (stat.lastUsedAt != null && (lastUsedAt == null || stat.lastUsedAt > lastUsedAt)) {
@@ -212,6 +172,7 @@ export class WorkspaceOverviewService {
       isGit: existsSync(join(path, '.git')),
       sizeBytes: null,
       sizeState: 'ready',
+      totalSessions,
       activeSessions,
       archivedSessions,
       lastUsedAt,

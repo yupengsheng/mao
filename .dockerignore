@@ -1,8 +1,13 @@
-# Dockerfile.runtime 的构建上下文只需 backend-ts/package.json 与 package-lock.json
-# （npm ci 安装镜像依赖）。排除大目录 / 版本库，避免每次构建都打包整个仓库。
+# Dockerfile.runtime 不需要任何构建上下文文件（只 FROM + apt + npm install），
+# 排除大目录，避免每次构建都打包整个仓库。
 .git
 **/node_modules
 **/dist
 **/coverage
 **/.tmp-test
 *.log
+# 密钥与本地环境文件绝不进镜像（admin/.env.production 等入库构建配置不受影响）
+.env
+backend-ts/.env
+backend-ts/.env.e2e
+*.local

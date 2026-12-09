@@ -43,7 +43,7 @@ cron 同时接受 6 位（秒 分 时 日 月 周）和标准 5 位（分 时 �
 
 ### 用途
 
-列出当前用户的定时任务，按创建时间倒序。
+列出当前用户的定时任务，按创建时间倒序。Agent 内置工具 `list_scheduled_tasks` 默认只列未完结任务（`finished=1` 过滤掉），传 `include_finished=true` 才包含历史完结任务；本 CLI 命令不按 `finished` 过滤。
 
 ### 示例
 

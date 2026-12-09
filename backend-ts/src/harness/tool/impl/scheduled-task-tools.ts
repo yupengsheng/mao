@@ -1,5 +1,5 @@
 import { BaseTool } from '../tool.js';
-import { asIntStrict, asText, errorJson, parseObject, toJson } from '../json.js';
+import { asBool, asIntStrict, asText, errorJson, parseObject, toJson } from '../json.js';
 import type { SessionService } from '../../deps.js';
 import { harnessLog } from '../../log.js';
 import type { ScheduledTask, ScheduledTaskService } from '../../../schedule/scheduled-task.service.js';
@@ -47,6 +47,7 @@ export class CreateScheduledTaskTool extends BaseTool {
 - 定时任务功能**仅服务于用户直接表达的定时处理需求**（用户明确说"每天/每周/某日提醒或执行…"时才创建）
 - **禁止在自身任务执行中擅自给自己设置定时任务**：任务一旦创建，会在本次对话/任务结束后仍长期循环执行，不会随当前任务结束而消失
 - 执行过程中若需定时轮询/检查（如检查发布状态、盯部署/构建进度、等待外部系统就绪），**应直接使用 Shell 工具处理**（sleep 循环、await_async、wait_for 等），不要创建定时任务
+- 任务本质是**高频、检测变化**（分钟级盯接口 / 库存 / 价格 / 发布状态等）时，优先推荐信号哨兵（「mao signal-watcher create」，见「mao-cli」技能）：哨兵按间隔探测、只有变化才触发会话，成本低于高频定时任务；用户确认要定时执行再建定时任务
 - 用户未提出定时需求时，不要主动创建；也不要把"稍后继续查"包装成定时任务
 
 当用户希望创建定时自动执行的任务时使用此工具。
@@ -56,13 +57,13 @@ export class CreateScheduledTaskTool extends BaseTool {
 - 如果触发时用户正在对话，任务消息会自动排队，等当前对话结束后执行
 
 ### cron 表达式规则
-- 格式：秒 分 时 日 月 周（Spring 6 位 cron）；也接受标准 5 位（分 时 日 月 周，秒位按 0 处理）
+- 格式：秒 分 时 日 月 周（Spring 6位 cron）。标准 5 位（分 时 日 月 周）也接受，秒按 0；「0 8 15 8 *」与「0 0 8 15 8 ?」是同一触发点，都会自动判成一次性
+- 算不出下次触发时间的表达式（如 2 月 30 日的 0 0 0 30 2 *）会拒绝创建
 - "每天早上9点" → "0 0 9 * * ?"
 - "每30分钟" → "0 */30 * * * ?"
 - "工作日早上9点" → "0 0 9 * * MON-FRI"
 - "每周一上午10点" → "0 0 10 * * MON"
 - "每月1号早上9点" → "0 0 9 1 * ?"
-- 表达式必须能算出下一次触发时间；像 2 月 30 日这类永远不存在的日期会被直接拒绝
 
 ### 一次性任务规则
 - 只执行一次的提醒（如"8月15日早上8点提醒我"）用固定月+日的 cron："0 0 8 15 8 ?"，并传 once=true
@@ -132,15 +133,31 @@ export class ListScheduledTasksTool extends BaseTool {
     private readonly getSignalWatcherService?: SignalWatcherServiceRef,
   ) { super(); }
   getName(): string { return 'list_scheduled_tasks'; }
-  getDescription(): string { return '列出当前用户的定时任务；同时返回本人信号哨兵概要（最多 20 条、字段截断），便于判断高频检测类需求是否已由哨兵承接。'; }
-  getInputSchema(): Record<string, unknown> { return { type: 'object', properties: {} }; }
+  getDescription(): string { return '列出当前用户的定时任务，默认不含已完结（finished=1）任务，需要查看历史完结任务时传 include_finished=true；同时返回本人信号哨兵概要（最多 20 条、字段截断），便于判断高频检测类需求是否已由哨兵承接。'; }
+  getInputSchema(): Record<string, unknown> {
+    return {
+      type: 'object',
+      properties: {
+        include_finished: { type: 'boolean', description: '是否包含已完结任务（一次性任务执行完、或不再触发的历史任务），默认 false。仅在需要复查历史/清理旧任务时传 true。' },
+      },
+    };
+  }
   getOutputSchema(): Record<string, unknown> { return { type: 'object' }; }
 
-  protected async executeWithUser(_argumentsJson: string, _sessionId: number | null, userId: number | null, _workspace: string | null): Promise<string> {
+  protected async executeWithUser(argumentsJson: string, _sessionId: number | null, userId: number | null, _workspace: string | null): Promise<string> {
     try {
       if (userId == null) return errorJson('无法获取当前用户信息');
-      const tasks = await this.scheduledTaskService.listByUser(userId);
+      const args = parseObject(argumentsJson) ?? {};
+      const includeFinished = asBool(args.include_finished, false);
+      const all = await this.scheduledTaskService.listByUser(userId);
+      // 已完结任务不再触发，长期累积会挤占上下文；默认滤掉，模型需要时显式 include_finished=true。
+      const tasks = includeFinished ? all : all.filter((task) => Number(task.finished) !== 1);
       const payload: Record<string, unknown> = { tasks, total: tasks.length };
+      if (!includeFinished) {
+        const hidden = all.length - tasks.length;
+        payload.finished_hidden = hidden;
+        if (hidden > 0) payload.finished_hidden_hint = '已省略已完结任务；如需查看请传 include_finished=true。';
+      }
       const watchers = await this.listSignalWatcherSummary(userId);
       if (watchers == null) {
         // 服务未装配（如裁剪装配 / 单测）：不输出该字段，也不让任务列表失败

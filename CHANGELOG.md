@@ -1,3 +1,15 @@
+## 1.0.49 (2026-12-09)
+
+### 后端
+- **Docker Compose 一键部署**：仓库根新增 `docker-compose.yml` 与 `docker/`（后端 / 工作台 / 管理后台三个构建镜像、单域名 Nginx 配置、密钥自举入口脚本）。`docker compose up -d --build` 拉起 MySQL 8 + 后端 + 工作台 + 管理后台 + 入口 Nginx 的完整实例，路由与生产 Nginx 约定一致（`/`、`/admin/`、`/api/` 含流式 WS、`/uploads/`）。安全密钥首次启动自动生成并持久化在 `mao-secrets` 卷，重建容器沿用；MySQL 不发布宿主机端口，数据全部落在 named 卷（备份即备份卷），升级为 `git pull && docker compose up -d --build`。端口、MySQL 密码、外层反代可经仓库根 `.env` 的 `MAO_HTTP_PORT` / `MAO_MYSQL_PASSWORD` / `TRUSTED_PROXY_ADDRESSES` 覆盖。
+- **定时任务列表默认收起已完结**：内置工具 `list_scheduled_tasks` 默认过滤 `finished=1` 的任务，返回 `finished_hidden` 计数，有隐藏项时提示传 `include_finished=true`；一次性任务执行完或不再触发的历史任务不再挤占上下文。
+- **通道工作区目录枚举统一**：通道工作区目录的可见性判定下沉为共用函数（私聊只留本人、群聊只留本人有会话参与过的），新建会话的工作区下拉与工作区总览共用同一口径，避免两处口径漂移。
+- **工作区总览新增全部会话数**：条目新增 `totalSessions`，与「进行中 / 归档」计数分开；总览与新建任务面板可据此展示目录下的全部会话数。
+- **工作区命名文案统一**：云端工作区名称校验的错误提示统一为「工作区名称」，与前端新建工作区口径一致。
+
+### 前端（桌面 / Web / 安卓 / iOS）
+- **工作区总览类型对齐**：工作区总览条目类型补充 `totalSessions`，与后端返回字段保持一致。
+
 ## 1.0.48 (2026-12-08)
 
 ### 前端（桌面 / Web / 安卓 / iOS）
