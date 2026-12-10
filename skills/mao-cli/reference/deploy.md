@@ -501,7 +501,7 @@ FROM message WHERE deleted = 0;
 ### 前置条件
 
 1. **Docker**：生产机安装 Docker（`docker version` 可用）。容器使用默认 bridge 网络，可出网（npm/pip 安装、curl 外部 API），不对外暴露任何端口，进出只走 Unix socket。
-2. **运行时镜像**：构建 `mao-runtime` 镜像（Node + bash + git + coreutils + 与镜像 Node ABI 匹配的 `sharp`/`node-pty`）：
+2. **运行时镜像**：构建 `mao-runtime` 镜像（Node + bash + git + coreutils + 与镜像 Node ABI 匹配的 `sharp`/`node-pty`，外加 browser-use 技能所需的系统 Chrome 与全局 `@playwright/cli`、CJK/emoji 字体 `fonts-noto-cjk` + `fonts-noto-color-emoji`——缺字体时浏览器直播/截图中文显示为豆腐块）：
 
    ```bash
    bash scripts/restart-backend.sh            # 构建后端并自动对齐镜像，然后蓝绿重启
