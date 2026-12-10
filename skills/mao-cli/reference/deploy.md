@@ -453,6 +453,8 @@ cd /opt/mao/android && bash build-apk.sh
 
 APK 发布到 `/opt/mao-data/uploads/releases/`。详见 [android.md](android.md)。
 
+**不登服务器也能发**：管理后台「系统 → 客户端发布」或 `mao release upload <文件...>` 可把安装包 / 更新清单上传到同一 releases 目录（需 `release:write` 权限，默认仅管理员）。服务端先暂存到与 `uploads/` 平级的私有目录，再按 sha512 校验清单后落位（清单最后），删除被清单引用的文件会被拒绝。Nginx 配置不变，无需新增 location。详见 [release.md](release.md)。
+
 ## 九、访问地址
 
 | 用途 | 地址 |

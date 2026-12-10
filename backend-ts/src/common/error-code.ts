@@ -97,6 +97,8 @@ export const ErrorCode = {
   SEARCH_BUSY: { code: 3062, message: '搜索繁忙，请稍后重试' },
   /** 浏览器回放归档对象不可用或配置不完整。 */
   BROWSER_REPLAY_ARCHIVE_UNAVAILABLE: { code: 3061, message: '浏览器回放归档暂不可用，请稍后重试' },
+  /** 客户端发布：暂存/清单校验/落位失败（校验和不一致、文件被清单引用等）。 */
+  RELEASE_PUBLISH_FAILED: { code: 3064, message: '客户端发布校验失败' },
 
   INTERNAL_ERROR: { code: 5001, message: '服务内部错误' },
   DATABASE_ERROR: { code: 5002, message: '数据库错误' },

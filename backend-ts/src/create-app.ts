@@ -4,7 +4,7 @@ import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fastifyLoggerOptions, redactCredentialQuery } from './common/structured-logger.js';
 import { sendJson, sendOk, handleError } from './common/http-error.js';
 import { loadConfig, type AppConfig } from './config/app-config.js';
@@ -126,6 +126,7 @@ import { FEISHU_DISLIKE_SOURCE, FeedbackRepository } from './feedback/feedback.r
 import { FeedbackDbLookup, FeedbackService } from './feedback/feedback.service.js';
 import { AgentReportRepository } from './agent-report/agent-report.repository.js';
 import { AgentReportService } from './agent-report/agent-report.service.js';
+import { ReleaseService } from './release/release.service.js';
 import { AdminAnalyticsDbStore, AdminAnalyticsService } from './admin/admin-analytics.service.js';
 import { McpServerMapper, UserMcpPreferenceMapper } from './harness/mcp/mapper/mcp-server.mapper.js';
 import { McpSyncService } from './harness/mcp/local/mcp-sync-service.js';
@@ -707,6 +708,10 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const fileService = new FileService(fileRepo, uploadDir, async () => (await settingService.getUploadConfig()).maxSizeMb);
   // 发送附件快照：本地写 sendDir，云模式按 upload.storageMode PUT 到私有前缀
   // send-files/，下载由服务端代读。
+  // 客户端发布暂存区（管理后台 / mao-cli 两阶段上传）：与 uploadDir 平级，
+  // 绝不挂进 /uploads/ 静态树（jwt-hook 对整树免鉴权），半成品不可被公开下载。
+  const releaseStagingDir = resolve(join(dirname(uploadDir), 'releases-staging'));
+  const releaseService = new ReleaseService(join(uploadDir, 'releases'), releaseStagingDir);
   const sendFileService = new SendFileService(
     new SendFileEntityRepository(db),
     sendDir,
@@ -1220,7 +1225,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     authService, feishu, ecpAuth, companySsoTokens: companySsoTokenRepo, userService, userRepo, permissionService,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
-    fileService, sendFileService, sendDownloadTickets,
+    fileService, releaseService, sendFileService, sendDownloadTickets,
     agentService, experienceService, experienceIndexService, suggestedQuestionService,
     agentBundleService, sharedAgentService,
     mcpValidator, httpToolValidator,

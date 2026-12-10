@@ -164,3 +164,4 @@ mao auth login --username <用户名> --password <密码>
 | 系统设置 | [reference/settings.md](reference/settings.md) |
 | 用量预算（全局 / 用户 / Agent 月度预算，超额提醒或拦截） | [reference/budget.md](reference/budget.md) |
 | Agent 问题上报（管理端） | [reference/agent-report.md](reference/agent-report.md) |
+| 客户端发布（releases 目录） | [reference/release.md](reference/release.md) |

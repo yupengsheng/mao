@@ -117,6 +117,23 @@ function forceLogout() {
 }
 
 /**
+ * Result 信封解包系列：拦截器成功分支返回信封本体而非 AxiosResponse，
+ * 调用方直接拿 data 字段，避免把 axios 细节塞进业务代码。注意：responseType: 'blob'
+ * 与 returnHeaders 的请求不走这组包装（拦截器对两者返回非信封结构，仍直接用 api）。
+ */
+interface ApiEnvelope<T> { code: number; message: string; data: T }
+
+export async function apiGet<T = any>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const envelope = (await api.get(url, config)) as unknown as ApiEnvelope<T>
+  return envelope.data
+}
+
+export async function apiPost<T = any>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> {
+  const envelope = (await api.post(url, body, config)) as unknown as ApiEnvelope<T>
+  return envelope.data
+}
+
+/**
  * 需要响应头的 GET 请求（如 x-total-count 分页总数）：
  * 返回 { result, headers }，避免把 axios headers 塞进 Result 信封造成契约污染。
  */

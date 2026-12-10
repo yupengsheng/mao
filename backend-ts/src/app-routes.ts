@@ -174,6 +174,8 @@ import { registerStatisticsRoutes } from './statistics/statistics.routes.js';
 import type { HostStatusService } from './statistics/host-status.service.js';
 import { registerFeedbackRoutes } from './feedback/feedback.routes.js';
 import { registerAgentReportRoutes } from './agent-report/agent-report.routes.js';
+import { registerReleaseRoutes } from './release/release.routes.js';
+import type { ReleaseService } from './release/release.service.js';
 import { registerMemoryRoutes } from './memory/memory.routes.js';
 import { registerApprovalRuleRoutes, type ApprovalRuleAuditInput } from './approval-rule/approval-rule.routes.js';
 import { registerApprovalRuleAdminRoutes } from './approval-rule/approval-rule.admin.routes.js';
@@ -221,6 +223,8 @@ export interface RouteDeps {
 
   // agent
   fileService: FileService;
+  /** 客户端发布工作台（releases 目录两阶段上传 + 清单校验）。 */
+  releaseService: ReleaseService;
   sendFileService: SendFileService;
   sendDownloadTickets: SendDownloadTicketService;
   agentService: AgentService;
@@ -399,7 +403,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     httpToolValidator,
-    fileService, sendFileService, sendDownloadTickets,
+    fileService, releaseService, sendFileService, sendDownloadTickets,
     agentService, experienceService, experienceIndexService, suggestedQuestionService,
     agentBundleService, sharedAgentService,
     mcpValidator,
@@ -752,6 +756,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     registerStatisticsRoutes(api, { statistics: statisticsService, hostStatus, jwt, permissionService });
     registerFeedbackRoutes(api, { feedback: feedbackService, jwt, permissionService });
     registerAgentReportRoutes(api, { agentReport: agentReportService, jwt, permissionService });
+    registerReleaseRoutes(api, { release: releaseService, jwt, permissionService });
     registerMemoryRoutes(api, { memoryService });
     registerApprovalRuleRoutes(api, {
       approvalRuleService,

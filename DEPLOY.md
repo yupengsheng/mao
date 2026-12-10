@@ -10,6 +10,7 @@
 | 环境变量与数据目录（含群聊运行身份 `MAO_RUNTIME_IDENTITY`） | [skills/mao-cli/reference/config.md](skills/mao-cli/reference/config.md) |
 | Electron / 安卓 / iOS 可选部署 | [skills/mao-cli/reference/electron.md](skills/mao-cli/reference/electron.md)、[skills/mao-cli/reference/android.md](skills/mao-cli/reference/android.md)、[skills/mao-cli/reference/ios.md](skills/mao-cli/reference/ios.md) |
 | 部署排障 | [skills/mao-cli/reference/troubleshooting.md](skills/mao-cli/reference/troubleshooting.md) |
+| 客户端发布（安装包与更新清单） | [skills/mao-cli/reference/release.md](skills/mao-cli/reference/release.md)、[发布说明](skills/mao-cli/reference/deploy.md)；管理后台「系统 → 客户端发布」或 `mao release upload` 把安装包 / 更新清单上传到 `uploads/releases/`（需 `release:write`，默认仅管理员）。文件先进入与 `uploads/` 平级的私有暂存区，按清单 sha512 校验后落位（清单最后），6 小时未提交自动清理；Nginx 沿用现有 `/uploads/` 配置，无需新增 location |
 | LOCAL 文件浏览与图片按需读取 | [skills/mao-cli/reference/desktop.md](skills/mao-cli/reference/desktop.md)、[file.md](skills/mao-cli/reference/file.md)；LOCAL 会话的文件树列表 / 目录 / 搜索 / 文本读取走 `file_op_request`，图片按 512KB 分片回传（单图 10MB），由绑定的桌面执行端回包；执行端离线或连接类型不支持文件能力时直接报错，服务端不读用户磁盘 |
 | Git 撤销改动 | [skills/mao-cli/reference/desktop.md](skills/mao-cli/reference/desktop.md)；中央 Git 管理器「变更」视图可撤销全部 / 单文件 / 单目录；撤销全部必须带确认清单的 SHA-256 摘要，确认后改动变化即拒绝，未跟踪新文件删除、嵌套仓库与子模块跳过；LOCAL 走 Electron `git-discard` IPC，CLOUD 走 `POST /v1/files/workspace-git-discard` |
 | 首次部署与上线清单 | [skills/mao-cli/business_process.md](skills/mao-cli/business_process.md) |

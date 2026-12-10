@@ -53,6 +53,8 @@ bash build-apk.sh                      # --dry-run / --version 0.0.x
 
 `versionCode` 脚本按已发布 APK 自增；`versionName` 取自仓库 CHANGELOG 首条版本号。
 
+已签名的 APK 与 `android-latest.json` 也可通过管理后台「系统 → 客户端发布」或 `mao release upload <apk> ./android-latest.json` 发布，服务端会核对清单 `downloadUrl` 指向的 APK 是否在同批上传中（需 `release:write` 权限）。详见 [release.md](release.md)。
+
 ## 应用内更新
 
 | 类型 | 机制 |

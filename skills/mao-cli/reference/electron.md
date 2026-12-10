@@ -67,6 +67,8 @@ Electron 壳支持自动更新。当前仓库默认检查 `https://mao.yupengshe
 
 通用包推荐更新源策略 `follow-site`：从**当前配置的服务器**拉取壳安装包；若某站未托管 releases，更新会失败并降级提示，可在设置中改为 `package-default` 或关闭。
 
+也可不用终端 SCP：管理后台「系统 → 客户端发布」支持拖拽批量上传安装包与清单，服务端自动校验 sha512 并保证清单最后落位；命令行等价操作是 `mao release upload <文件...>`（需 `release:write` 权限）。详见 [release.md](release.md)。
+
 下载完成后点「重启安装」会退出进程并完成安装，不受「关闭窗口收到托盘」影响。菜单栏退出或 Cmd+Q 同样会在退出时安装已下载的更新。
 
 macOS 不再把更新包交给 Squirrel，改由独立脚本在进程退出后替换 `.app`：应用位于只读卷、被系统转移到随机路径（App Translocation）或所在目录无写权限时，会提示手动下载 dmg 并打开当前架构的下载地址。每次安装尝试会在退出前记到 userData 的 `update-install-attempt.json`，下次启动仍是旧版本才再次提示手动安装，装上新版本后自动清理记录。
