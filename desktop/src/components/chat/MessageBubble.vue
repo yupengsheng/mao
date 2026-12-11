@@ -527,6 +527,14 @@ const liveProgressNote = computed(() => {
   return sessionStore.getLiveProgressNote(props.sessionId, props.message.id)
 })
 
+/**
+ * 工具组是否按轮次拆分：只有当前气泡确实要插入「实时播报」时才拆——播报要落在触发轮
+ * 之后，跨轮合并的大组没有可插入的边界。没有插入需求时相邻轮的工具调用合并成一组：
+ * 每轮通常只发一个 read_file / edit_file，逐轮拆开会让单调用组各占一行（单调用组不画
+ * 组头），看起来就像「工具调用不再折叠」。
+ */
+const splitToolGroupsByRound = computed(() => liveProgressNote.value != null)
+
 /** 重试状态按消息所属会话读取，避免多会话（边路/子代理）串扰 */
 const llmRetry = computed(() =>
   props.sessionId
@@ -732,8 +740,11 @@ const renderSegments = computed((): RenderSegment[] => {
     } else {
       const tc = getToolCall(seg.callId)
       if (tc) {
-        // 相邻工具轮之间可能没有正文/思考，按轮次拆组，播报才能插在两组之间
-        if (toolBuffer.length > 0 && toolBufferRound !== seg.round) flushToolBuffer()
+        // 相邻工具轮之间可能没有正文/思考：有播报要按轮插入时才拆组，否则跨轮合并成
+        // 一组（「N次读取文件、M次编辑文件」），不把每个单调用轮拆成一行
+        if (splitToolGroupsByRound.value && toolBuffer.length > 0 && toolBufferRound !== seg.round) {
+          flushToolBuffer()
+        }
         toolBufferRound = seg.round
         toolBuffer.push(tc)
       }

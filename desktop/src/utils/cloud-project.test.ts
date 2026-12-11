@@ -12,6 +12,7 @@ import {
   isWeixinGroupSession,
   newTaskWorkspaceFromSession,
   newTaskWorkspacePrefill,
+  extractGitRepoSlug,
   normalizeGitCloneInput,
   resolveGroupLabel,
   SIGNAL_GROUP_KEY,
@@ -399,5 +400,19 @@ describe('validateHttpsGitUrl', () => {
     expect(validateHttpsGitUrl('https://github.com/org/repo.git trailing')).toContain('格式无效')
     expect(validateHttpsGitUrl('https://github.com/')).toContain('格式无效')
     expect(validateHttpsGitUrl('https://github.com/org/repo.git/ trailing')).toContain('格式无效')
+  })
+})
+
+describe('extractGitRepoSlug', () => {
+  it('percent-encoded 中文仓库名解码后展示', () => {
+    expect(extractGitRepoSlug('https://example.com/team/%E4%B8%AD%E6%96%87.git')).toBe('中文')
+  })
+
+  it('ASCII 仓库名与 .git 后缀照旧', () => {
+    expect(extractGitRepoSlug('https://example.com/team/my-repo.git')).toBe('my-repo')
+  })
+
+  it('坏序列按解析失败返回 undefined', () => {
+    expect(extractGitRepoSlug('https://example.com/team/%E4.git')).toBeUndefined()
   })
 })

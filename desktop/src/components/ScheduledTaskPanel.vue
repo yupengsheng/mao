@@ -415,7 +415,7 @@ onMounted(fetchTasks)
 }
 
 .run-row:hover {
-  background: var(--aw-surface-sunken, rgba(0, 0, 0, 0.03));
+  background: var(--aw-surface-hover);
 }
 
 .run-error {

@@ -400,6 +400,15 @@ export function extractGitRepoSlug(url: string): string | undefined {
     return undefined
   }
 
+  // 与后端 GitUrlParser.extractSlug 同口径：WHATWG URL.pathname 保留 percent-encoding，
+  // 中文仓库名须显式解码后再展示/比对，否则回显 %E4%B8%AD… 且重名提示永不命中。
+  // 解码产物仅用于展示与重名预检，最终校验在后端；坏序列按解析失败处理。
+  try {
+    path = decodeURIComponent(path)
+  } catch {
+    return undefined
+  }
+
   if (!path) return undefined
   let normalized = path.startsWith('/') ? path.substring(1) : path
   if (normalized.endsWith('.git')) {

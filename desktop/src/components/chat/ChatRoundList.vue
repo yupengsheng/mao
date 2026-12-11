@@ -225,6 +225,7 @@ import FileChangePanel from './FileChangePanel.vue'
 import ChatDeliveryBar from './ChatDeliveryBar.vue'
 import CompactionMarker from './CompactionMarker.vue'
 import ProgressNoteLine from './ProgressNoteLine.vue'
+import { isHiddenBackgroundNotice } from '../../utils/backgroundNotice'
 
 const props = withDefaults(defineProps<{
   messages: ChatMessage[]
@@ -267,7 +268,9 @@ const emit = defineEmits<{
   share: []
 }>()
 
-const messagesRef = toRef(props, 'messages')
+// 完成态的后台子代理通知整条不展示：完成信息在派发/收集它的工具行里已有，留着只会
+// 变成空气泡占位；失败/取消仍保留（原因摘要才有诊断价值）。
+const messagesRef = computed(() => props.messages.filter(m => !isHiddenBackgroundNotice(m)))
 const sendingRef = toRef(props, 'sending')
 /** 播报锚点处的工具消息不参与相邻合并，保证播报留在对应工具调用边界。 */
 const progressNoteAnchorIds = computed(() => new Set(

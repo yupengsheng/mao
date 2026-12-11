@@ -60,6 +60,7 @@
   /* Colors — Status */
   --aw-success: #34c759;
   --aw-warning: #ff9f0a;
+  --aw-warning-soft: rgba(255, 159, 10, 0.16);
   --aw-danger: #ff3b30;
 
   /* Colors — Tag chips (editor/file reference) */

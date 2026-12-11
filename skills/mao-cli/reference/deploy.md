@@ -381,6 +381,14 @@ Flyway 在启动时自动迁移；升级期间勿多实例并发启动后端。�
 - 新建运行时容器使用 Docker `--init` 回收孤儿进程、转发退出信号。旧容器只有安全重建后才生效，普通 `docker restart` 不会增加参数；先确认没有运行中的任务再按既有容器维护流程处理，不要直接批量删除在线容器。
 
 
+### 浏览器直播连接异常提示（按 WS 心跳判定）
+
+直播 Tab 画面角落的「画面延迟较高」改为按 WS 心跳判定：浏览器直播帧是 CDP「画面变化才出」，静态页本来就没有新帧，旧的帧龄判定（>1.5s）会把正常页面误报成延迟；现在连续 12 秒没收到 pong 才提示「连接异常，画面可能已冻结」。pong 时刻由 `useStreamWS` 注入 browserLive store；画中画窗口与无法判定连接健康的场景不提示。纯 renderer 改动：Web / 安卓部署 `desktop/dist` 即生效，桌面 Electron 随下一次安装包更新（无需改主进程 / preload，无需后端重启）。
+
+### 工作区名称支持中文
+
+云端工作区名放宽为 Unicode 字母 / 数字加 `-` `_`，长度按码点（≤64）与 UTF-8 字节（≤128）双限，并在校验前做 NFC 归一化；`PATCH /v1/sessions/:id` 改项目键同样走校验。无 schema 变更、无数据迁移，新规则是旧规则的严格超集，存量 ASCII 名称全部合法。发布组合为后端 restart + `desktop/dist`；桌面 Electron 在旧安装包上不会崩，只是名称输入框提示文案仍旧。
+
 管理端也可 `GET /v1/admin/runtime/restart` 触发 `${MAO_ROOT_DIR}/backend-ts/restart.sh`。
 
 ## 六·五 自动部署（GitHub Actions）
@@ -503,13 +511,15 @@ FROM message WHERE deleted = 0;
 ### 前置条件
 
 1. **Docker**：生产机安装 Docker（`docker version` 可用）。容器使用默认 bridge 网络，可出网（npm/pip 安装、curl 外部 API），不对外暴露任何端口，进出只走 Unix socket。
-2. **运行时镜像**：构建 `mao-runtime` 镜像（Node + bash + git + coreutils + 与镜像 Node ABI 匹配的 `sharp`/`node-pty`，外加 browser-use 技能所需的系统 Chrome 与全局 `@playwright/cli`、CJK/emoji 字体 `fonts-noto-cjk` + `fonts-noto-color-emoji`——缺字体时浏览器直播/截图中文显示为豆腐块）：
+2. **运行时镜像**：构建 `mao-runtime` 镜像。基础为 Node + bash + git + coreutils + 与镜像 Node ABI 匹配的 `sharp`/`node-pty`；另内置常用能力（均可用 `INSTALL_*` 构建参数关闭）：系统 Chrome 与全局 `@playwright/cli`（browser-use）、`lark-cli` 官方二进制（飞书技能）、CJK/emoji 字体 + 简体字形修正（独立 `Noto Sans CJK SC`，fontconfig 对 `zh` 优先 SC，matplotlib 默认中文字体）、Python 基础库/数据档（pyflakes、openpyxl、xlsxwriter、Pillow、requests、python-docx、pypdf、PyMySQL、pandas、matplotlib）。缺字体时浏览器直播/截图中文显示为豆腐块或日式字形：
 
    ```bash
    bash scripts/restart-backend.sh            # 构建后端并自动对齐镜像，然后蓝绿重启
    bash scripts/align-runtime-image.sh        # 只对齐镜像（可独立运行，幂等）
    bash scripts/align-runtime-image.sh --force   # 强制重建（如宿主机 Node 升级）
    bash scripts/build-runtime-image.sh --print-deps-hash   # 只打印当前 lock 指纹
+
+   构建默认走国内源（apt 阿里云 / npm npmmirror / pip 腾讯云），海外构建机可用 `APT_MIRROR` / `NPM_REGISTRY` / `PIP_INDEX_URL` / `PIP_TRUSTED_HOST` 覆盖；Chrome / lark-cli / playwright-cli 版本分别用 `CHROME_DEB_URL` / `LARK_CLI_VERSION` / `PLAYWRIGHT_CLI_VERSION` 固定。
    ```
 
    镜像依赖来源是 `backend-ts/package.json` + `package-lock.json`（`npm ci --omit=dev`），不再维护手写包清单。**宿主机 Node 升级后必须同步重建镜像**（`align-runtime-image.sh --force`），否则容器内读图（sharp）与终端（node-pty）静默失败。

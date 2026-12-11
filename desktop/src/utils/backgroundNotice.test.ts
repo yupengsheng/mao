@@ -5,6 +5,8 @@ import {
   NOTICE_EXCERPT_CHARS,
   getBackgroundCompletion,
   isBackgroundNoticeFailed,
+  isHiddenBackgroundNotice,
+  isBackgroundNoticeVisible,
   isNoticeLong,
   noticeExcerpt
 } from './backgroundNotice'
@@ -103,5 +105,21 @@ describe('noticeExcerpt', () => {
   it('空内容返回空串', () => {
     expect(noticeExcerpt(undefined)).toBe('')
     expect(noticeExcerpt('   ')).toBe('')
+  })
+})
+
+describe('完成态通知不再占用主时间线', () => {
+  it('完成/运行中不展示，失败/取消保留', () => {
+    expect(isBackgroundNoticeVisible({ status: 'COMPLETED' })).toBe(false)
+    expect(isBackgroundNoticeVisible({ status: 'RUNNING' })).toBe(false)
+    expect(isBackgroundNoticeVisible({ status: 'FAILED' })).toBe(true)
+    expect(isBackgroundNoticeVisible({ status: 'CANCELLED' })).toBe(true)
+    expect(isBackgroundNoticeVisible(null)).toBe(false)
+  })
+
+  it('只有失败/取消的消息留在时间线', () => {
+    expect(isHiddenBackgroundNotice(noticeMessage('done', 'COMPLETED'))).toBe(true)
+    expect(isHiddenBackgroundNotice(noticeMessage('', 'CANCELLED'))).toBe(false)
+    expect(isHiddenBackgroundNotice({ id: '2', role: 'user', content: 'hi', createdAt: '' })).toBe(false)
   })
 })

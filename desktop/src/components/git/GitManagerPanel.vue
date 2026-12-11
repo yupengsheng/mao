@@ -715,8 +715,8 @@ onActivated(() => {
 
 /* 确认中：中性色，区别于「不可用」的警示色 */
 .git-remote-badge.is-pending {
-  background: var(--aw-fill-subtle, rgba(120, 120, 128, 0.12));
-  color: var(--aw-text-secondary, #8e8e93);
+  background: var(--aw-surface-hover);
+  color: var(--aw-ink-muted);
 }
 
 .git-remote-badge.is-bad {

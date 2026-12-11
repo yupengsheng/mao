@@ -426,7 +426,7 @@ defineExpose({ updateOverflowHint })
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  letter-spacing: var(--aw-tracking);
+  letter-spacing: var(--aw-tracking-body);
 }
 
 /* 元数据退居轻量次行（无灰底药丸），桌面与窄屏均不侵占标题宽度 */

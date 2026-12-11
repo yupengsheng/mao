@@ -76,11 +76,11 @@ onMounted(loadPreview)
 
 <style scoped>
 .channel-bind-confirm { display: flex; justify-content: center; padding: 48px 16px; }
-.card { width: 420px; max-width: 100%; padding: 28px 28px 24px; border-radius: 12px; background: var(--aw-bg-panel, #fff); box-shadow: 0 4px 18px rgba(0, 0, 0, .08); }
+.card { width: 420px; max-width: 100%; padding: 28px 28px 24px; border-radius: 12px; background: var(--aw-surface); box-shadow: 0 4px 18px rgba(0, 0, 0, .08); }
 .title { margin: 0 0 8px; font-size: 20px; }
 .desc { margin: 0 0 16px; color: var(--aw-ink, #333); }
 .hint { color: var(--aw-ink-muted, #888); }
-.identity { padding: 14px 16px; border-radius: 8px; background: var(--aw-bg-subtle, #f7f8fa); margin-bottom: 14px; }
+.identity { padding: 14px 16px; border-radius: 8px; background: var(--aw-canvas-parchment); margin-bottom: 14px; }
 .identity-row { display: flex; justify-content: space-between; align-items: center; }
 .identity-label, .meta-line { color: var(--aw-ink-muted, #888); }
 .identity-value { font-weight: 600; }

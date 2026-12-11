@@ -581,8 +581,9 @@ const envVarsSessionId = computed(() => {
 })
 const showFileTreeTab = computed(() => {
   if (props.executionMode === 'CLOUD') {
-    // 无会话的新建态：已选云端项目也放行——fileProvider 此时是 project 只读 provider
-    return !!props.sessionId || !!props.projectKey
+    // 有会话走会话 provider。新建态还没有会话：显式工作区（通道群聊/私聊、总览「用于新任务」
+    // 复用的目录）走 owned 只读 provider，已选云端项目走 project provider，两者都能出树。
+    return !!props.sessionId || !!props.projectKey || !!(props.isNewTask && props.workspace)
   }
   return !!props.workspace
 })

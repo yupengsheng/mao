@@ -45,7 +45,7 @@
       <el-input
         v-else
         :model-value="cloudProjectKey"
-        placeholder="项目名（留空=临时工作区）"
+        placeholder="项目名（支持中文、字母、数字、下划线、连字符；留空=临时工作区）"
         :size="fieldSize"
         clearable
         class="ws-field"

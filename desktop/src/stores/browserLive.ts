@@ -104,6 +104,17 @@ let qualityRequester: ((sessionId: number, control: BrowserQualityControl) => vo
 /** Web 端观看意图通道注入点（按需推流方案 §6.4.2）：useStreamWS 注册后，setWatchIntent 走 WS 帧。 */
 let watchRequester: ((sessionId: number, watching: boolean) => void) | null = null
 
+/**
+ * 直播连接健康判定：useStreamWS 注入「最近 pong 时刻」。
+ * 不能再用帧龄——浏览器直播帧是 CDP 画面变化才出，静态页本来就没有新帧，帧龄
+ * >1.5s 会把正常静态页误报成「延迟较高」。pong 是 WS 链路存活的直接证据：ping 5s
+ * 一次，连续两次没回 + 抖动余量取 12s。无提供者（PiP 窗不实例化 useStreamWS、
+ * 测试环境）返回 false——宁可不提示，也不误报。
+ */
+let pongAtProvider: (() => number) | null = null
+/** pong 超时阈值（ms）：5s 一次 ping，12s ≈ 连续两次未回 + 抖动余量。 */
+export const LIVE_HINT_PONG_TIMEOUT_MS = 12_000
+
 export const useBrowserLiveStore = defineStore('browserLive', {
   state: () => ({
     activeSessionId: null as number | null,
@@ -296,6 +307,19 @@ export const useBrowserLiveStore = defineStore('browserLive', {
     /** Web 端注入停止通道（幂等，useStreamWS 调用一次）。 */
     setStopRequester(cb: (sessionId: number) => void) {
       stopRequester = cb
+    },
+    /** useStreamWS 注入 pong 时刻提供者（测试可传 null 复位）。 */
+    setPongAtProvider(provider: (() => number) | null) {
+      pongAtProvider = provider
+    },
+    /**
+     * 直播连接是否异常：WS pong 超过 LIVE_HINT_PONG_TIMEOUT_MS 未到才为 true。
+     * 没有提供者 / 从未收到 pong 返回 false——旧客户端、PiP 窗与测试环境都不误报；
+     * 直播帧是画面变化才出，静态页无帧不等于连接异常。
+     */
+    isTransportStale(now = Date.now()): boolean {
+      const lastPongAt = pongAtProvider?.()
+      return lastPongAt != null && lastPongAt > 0 && now - lastPongAt > LIVE_HINT_PONG_TIMEOUT_MS
     },
     /**
      * 画面会话切换去抖（2026-11-28）：新会话连续 LIVE_SWITCH_FRAMES 帧才接管 activeSessionId。

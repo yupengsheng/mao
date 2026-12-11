@@ -1189,3 +1189,63 @@ describe('useStreamWS error / 拒绝帧结算保存等待', () => {
     expect(seen).toEqual([{ sid: '11', saved: false }])
   })
 })
+
+// 直播 Tab「连接异常」提示：只认 pong——浏览器直播帧是画面变化才出，静态页无帧不能
+// 作为异常依据；pong 超过 12s 未到才判连接异常。
+describe('useStreamWS 直播连接健康', () => {
+  it('pong 刷新 pong 时刻；超过 12s 未 pong 才判异常', async () => {
+    vi.setSystemTime(1_000_000)
+    const { connect } = useStreamWS()
+    const store = useBrowserLiveStore()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+
+    // 连接起点 startHeartbeat 记一次，首个 pong 前不误报
+    expect(store.isTransportStale(1_000_000)).toBe(false)
+    expect(store.isTransportStale(1_012_000)).toBe(false)
+    expect(store.isTransportStale(1_012_001)).toBe(true)
+
+    // pong 到达即续命
+    vi.setSystemTime(1_020_000)
+    sockets[0].message({ type: 'pong' })
+    expect(store.isTransportStale(1_020_000)).toBe(false)
+    expect(store.isTransportStale(1_032_001)).toBe(true)
+  })
+})
+
+// 子会话（子代理 / 边路任务）只登记相位水位，不落主会话实体：托盘菜单与未读角标
+// 会把凭空补写的实体当普通任务统计（无标题、无 sessionType）。
+describe('useStreamWS 子会话不污染主会话实体', () => {
+  it('session_list_update 带 SUBAGENT 类型时只记相位，不建实体', async () => {
+    const { connect } = useStreamWS()
+    const store = useSessionStore()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+    store.setSubagents('1', [{ id: 902, title: '子代理', phase: 'RUNNING' }])
+
+    sockets[0].message({ type: 'session_list_update', sessionId: 902, data: { phase: 'COMPLETED', sessionType: 'SUBAGENT' } })
+
+    expect(store.getSessionEntity('902')).toBeUndefined()
+    expect(store.getSessionPhase('902')).toBe('COMPLETED')
+    expect(store.getSubagents('1')[0].phase).toBe('COMPLETED')
+  })
+
+  it('边路任务 session_status 的未读不写主会话实体', async () => {
+    const { connect } = useStreamWS()
+    const store = useSessionStore()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+    store.setSideTasks('1', [{ id: 903, title: '边路任务', phase: 'RUNNING' } as any])
+
+    sockets[0].message({
+      type: 'session_status', sessionId: 903,
+      data: { phase: 'COMPLETED', unread: true, sessionType: 'SIDE_TASK' },
+    })
+
+    expect(store.getSessionEntity('903')).toBeUndefined()
+    expect(store.getSessionPhase('903')).toBe('COMPLETED')
+  })
+})

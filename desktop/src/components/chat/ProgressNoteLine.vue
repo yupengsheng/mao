@@ -23,7 +23,7 @@ defineProps<{
   color: var(--aw-body);
   font-size: var(--aw-text-caption);
   line-height: 2;
-  letter-spacing: var(--aw-tracking);
+  letter-spacing: var(--aw-tracking-body);
   word-break: break-word;
   overflow-wrap: anywhere;
 }
@@ -34,6 +34,6 @@ defineProps<{
   margin: 0;
   font-size: var(--aw-text-caption);
   line-height: 2;
-  letter-spacing: var(--aw-tracking);
+  letter-spacing: var(--aw-tracking-body);
 }
 </style>

@@ -357,7 +357,7 @@ describe('StreamingWsHandler', () => {
 
     expect(registry.subscribe).toHaveBeenCalledWith(7, 11);
     expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({
-      type: 'session_snapshot', sessionId: 11, data: { phase: 'COMPLETED' },
+      type: 'session_snapshot', sessionId: 11, data: { phase: 'COMPLETED', sessionType: 'NORMAL' },
     }));
   });
 

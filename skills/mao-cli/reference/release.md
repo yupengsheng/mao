@@ -34,7 +34,9 @@ mao release list --json
 ## 命令：mao release upload
 
 ### 用途
-逐文件流式暂存到服务端，全部成功后校验清单 sha512 并落位。清单（`latest-mac.yml` / `latest.yml` / `android-latest.json`）引用的安装包必须在同一批文件中，且 sha512 与大小一致。
+逐文件流式暂存到服务端，全部成功后校验清单 sha512 并落位。清单（`latest-mac.yml` / `latest.yml` / `latest-linux.yml` / `android-latest.json`）引用的安装包必须在同一批文件中，且 sha512 与大小一致。
+
+允许的安装包扩展名：`.dmg`、`.zip`、`.exe`、`.msi`、`.apk`、`.deb`、`.rpm`、`.AppImage`、`.tar.gz`（连同 `.blockmap` 与上述清单文件）。
 
 ### 参数说明
 | 参数 | 必填 | 类型 | 含义 |
@@ -57,6 +59,9 @@ mao release upload \
 
 # 安卓 APK + OTA 清单
 mao release upload ./mao-android-0.0.543-44.apk ./android-latest.json --timeout-ms 600000
+
+# Linux 安装包 + 更新清单
+mao release upload ./Mao-0.0.543.AppImage ./Mao-0.0.543.deb ./latest-linux.yml
 ```
 
 ## 命令：mao release remove

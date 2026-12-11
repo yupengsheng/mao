@@ -3,7 +3,7 @@ import { FileChangeDiffUtil, PRIVATE_DIFF_FIELD, SNAPSHOT_LIMIT_BYTES } from './
 import { DangerAssessor } from './danger-assessor.js';
 import { AskUserQuestionsRegistry } from './ask-user-questions-registry.js';
 import type { LlmAdapter } from '../llm/chat-request.js';
-import { CloudWorkspaceResolver } from '../safety/cloud-workspace-resolver.js';
+import { CloudWorkspaceResolver, WORKSPACE_NAME_RULE_TEXT, WORKSPACE_NAME_TOO_LONG_TEXT } from '../safety/cloud-workspace-resolver.js';
 import { PathSandbox } from '../safety/path-sandbox.js';
 import { BusinessException } from '../../common/business-exception.js';
 import { useTmpDir } from '../../testing/tmp-dir.js';
@@ -111,6 +111,32 @@ describe('CloudWorkspaceResolver', () => {
   it('normalizeAndValidate_acceptsValidSlug', () => {
     expect(CloudWorkspaceResolver.normalizeAndValidate('my-app')).toBe('my-app');
     expect(CloudWorkspaceResolver.normalizeAndValidate('  agent_workbench  ')).toBe('agent_workbench');
+  });
+
+  it('normalizeAndValidate_acceptsUnicodeWideCharset', () => {
+    // 宽口径：CJK / 日文假名 / 韩文 / 拉丁带声调 / 全角字母数字均属 \p{L}\p{N}
+    expect(CloudWorkspaceResolver.normalizeAndValidate('我的项目')).toBe('我的项目');
+    expect(CloudWorkspaceResolver.normalizeAndValidate('项目-2026')).toBe('项目-2026');
+    expect(CloudWorkspaceResolver.normalizeAndValidate('项目_01')).toBe('项目_01');
+    expect(CloudWorkspaceResolver.normalizeAndValidate('日本語プロジェクト')).toBe('日本語プロジェクト');
+    expect(CloudWorkspaceResolver.normalizeAndValidate('한국어')).toBe('한국어');
+    expect(CloudWorkspaceResolver.normalizeAndValidate('Ünïcödé')).toBe('Ünïcödé');
+    // 字节边界：32 个 4 字节 CJK 扩展区汉字 = 128 字节，恰在限内；纯中文 42 字 = 126 字节
+    expect(CloudWorkspaceResolver.normalizeAndValidate('𠮷'.repeat(32))).toBe('𠮷'.repeat(32));
+    expect(CloudWorkspaceResolver.normalizeAndValidate('汉'.repeat(42))).toBe('汉'.repeat(42));
+    // NFC 归一化：NFD 粘贴与磁盘 NFC 目录名统一
+    expect(CloudWorkspaceResolver.normalizeAndValidate('e\u0301')).toBe('é');
+  });
+
+  it('normalizeAndValidate_rejectsUnsafeUnicodeAndOverlongBytes', () => {
+    // 控制/格式字符、空白、emoji、标点不在放行类
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('项 目')).toThrow(BusinessException);
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('项\u200b目')).toThrow(BusinessException);
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('项目🚀')).toThrow(BusinessException);
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('项目/子')).toThrow(BusinessException);
+    // 码点 33 个 4 字节汉字 = 132 字节 > 128：码点合规但字节超限，文案分列
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('𠮷'.repeat(33))).toThrow(WORKSPACE_NAME_TOO_LONG_TEXT);
+    expect(() => CloudWorkspaceResolver.normalizeAndValidate('/项目')).toThrow(WORKSPACE_NAME_RULE_TEXT);
   });
 
   it('normalizeAndValidate_rejectsInvalidSlug', () => {

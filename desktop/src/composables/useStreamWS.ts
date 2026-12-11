@@ -76,6 +76,12 @@ const reconnectFailed = computed(() =>
 )
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 let lastServerMessageAt = 0
+/**
+ * 最近一次 pong 时刻：直播 Tab「连接异常」提示的健康依据。
+ * 不能复用 lastServerMessageAt——会话流/通知等任何服务端消息都会刷新它，直播管线
+ * 停了也看不出来；pong 只证明 WS 链路本身通，正是提示要判定的东西。
+ */
+let lastPongAt = 0
 const SERVER_SILENCE_TIMEOUT_MS = 30_000
 /**
  * 服务端鉴权失败时主动关闭连接的 reason（见 streaming-ws-registry.closeConnection）。
@@ -341,6 +347,10 @@ export function useStreamWS() {
     })
   }
 
+  // 直播连接健康：pong 时刻注入 browserLive store，直播 Tab 的「连接异常」提示据此判定。
+  // 所有端都走本 composable（PiP 窗不实例化、也不显示提示）；幂等覆盖注册，重连/重复调用不会叠加监听。
+  useBrowserLiveStore().setPongAtProvider(() => lastPongAt)
+
   function connect(): Promise<void> {
     // 只有「握手 + 服务端鉴权确认」都完成才算已连接：仅 OPEN 但尚未收到 connected 帧时，
     // 业务帧会被服务端按未认证连接关闭，且此时 connectPromise 仍在途，必须继续等它。
@@ -566,6 +576,8 @@ export function useStreamWS() {
     // Any server message proves the connection is alive; allow enough time for a delayed
     // pong when the shared outbound queue is busy with stream events.
     lastServerMessageAt = Date.now()
+    // 连接起点先记一次 pong 时刻：首个 ping/pong 往返前（最多 5s）不把新连接判成异常
+    lastPongAt = Date.now()
     // 先清理可能残留的上一代心跳定时器（旧连接迟到事件或未触发 onclose 的场景）
     stopHeartbeat()
     heartbeatTimer = setInterval(() => {
@@ -859,6 +871,9 @@ export function useStreamWS() {
         break
 
       case 'pong':
+        // 直播 Tab 连接健康：只认 pong，任何服务端消息都续命会把「直播
+        // 管线停了但会话流还在」误判为健康
+        lastPongAt = Date.now()
         break
 
       // LOCAL 执行端上下线（用户级事件，sessionId=null）：刷新会话快照里的
@@ -966,7 +981,21 @@ export function useStreamWS() {
 
       case 'session_title_updated':
         if (sessionId && typeof data?.title === 'string') {
-          sessionStore.updateSession(sessionId, { title: data.title })
+          // 子代理标题只进 subagentCache：主会话实体不存在时补写会造出一条无标题、
+          // 无 sessionType 的主会话，未读角标会把它当普通任务统计。
+          if (data.sessionType === 'SUBAGENT' || sessionStore.isSubagentSession(Number(sessionId))) {
+            sessionStore.updateSubagentMeta(Number(sessionId), { title: data.title })
+            break
+          }
+          // 边路任务标题只进 sideTaskCache，同样不补写主会话实体。
+          const isSideTask = data.sessionType === 'SIDE_TASK'
+            || sessionStore.findSideTaskRootKey(Number(sessionId)) != null
+          if (!isSideTask) {
+            sessionStore.updateSession(sessionId, {
+              title: data.title,
+              ...(typeof data.titleMark === 'string' ? { titleMark: data.titleMark } : {}),
+            })
+          }
           if (data.sessionType === 'SIDE_TASK' && data.parentSessionId != null) {
             // 深层边路任务的事件只带直接父会话 id，而递归缓存 / Tab 状态都以根主会话 id 为键：
             // 按任务 id 反查所属根键，查不到（缓存未加载）回退直接父 id，兼容仅一级边路的旧数据
@@ -1016,15 +1045,22 @@ export function useStreamWS() {
             break
           }
 
-          sessionStore.updateSessionPhase(sessionId, phase, startedAt)
+          // 子会话（子代理 / 边路任务）只更新相位水位与各自缓存，不建主会话实体：否则
+          // 托盘菜单与未读角标会把一条无标题、无 sessionType 的「未命名会话」算进去。
+          const isSubagent = data.sessionType === 'SUBAGENT' || sessionStore.isSubagentSession(Number(sessionId))
+          const isChildSession = isSubagent
+            || data.sessionType === 'SIDE_TASK'
+            || sessionStore.findSideTaskRootKey(Number(sessionId)) != null
+          if (isChildSession) sessionStore.markSessionPhaseOnly(sessionId, phase)
+          else sessionStore.updateSessionPhase(sessionId, phase, startedAt)
           sessionStore.updateSideTaskPhase(Number(sessionId), phase, startedAt)
           sessionStore.updateSubagentPhase(Number(sessionId), phase)
           // Sync unread state — skip for active session (user is already viewing)
-          if (data.unread !== undefined) {
+          if (data.unread !== undefined && !isSubagent) {
             if (sessionId === sessionStore.activeSessionId) {
               sessionStore.markAsRead(sessionId)
             } else {
-              sessionStore.updateSession(sessionId, { unread: data.unread })
+              if (!isChildSession) sessionStore.updateSession(sessionId, { unread: data.unread })
               // 边路任务会话不在主列表：unread 单独落到 SideTask 缓存（左侧任务栏圆点）
               const parentSessionId = sessionStore.updateSideTaskUnread(Number(sessionId), data.unread)
               if (data.unread === true) {
@@ -1083,7 +1119,12 @@ export function useStreamWS() {
       case 'session_list_update':
         if (sessionId) {
           const phase = data.phase as TaskPhase
-          sessionStore.updateSessionPhase(sessionId, phase)
+          const isChildSession = data.sessionType === 'SUBAGENT'
+            || data.sessionType === 'SIDE_TASK'
+            || sessionStore.isSubagentSession(Number(sessionId))
+            || sessionStore.findSideTaskRootKey(Number(sessionId)) != null
+          if (isChildSession) sessionStore.markSessionPhaseOnly(sessionId, phase)
+          else sessionStore.updateSessionPhase(sessionId, phase)
           sessionStore.updateSideTaskPhase(Number(sessionId), phase)
           sessionStore.updateSubagentPhase(Number(sessionId), phase)
           if (['COMPLETED', 'FAILED', 'CANCELLED', 'IDLE'].includes(phase)) {
@@ -1289,7 +1330,12 @@ export function useStreamWS() {
           if (data.executionId) rebindActiveExecution(sessionId, data.executionId)
           const phase = data.phase as TaskPhase
           const startedAt = phase === 'RUNNING' ? new Date().toISOString() : undefined
-          sessionStore.updateSessionPhase(sessionId, phase, startedAt)
+          const isChildSession = data.sessionType === 'SUBAGENT'
+            || data.sessionType === 'SIDE_TASK'
+            || sessionStore.isSubagentSession(Number(sessionId))
+            || sessionStore.findSideTaskRootKey(Number(sessionId)) != null
+          if (isChildSession) sessionStore.markSessionPhaseOnly(sessionId, phase)
+          else sessionStore.updateSessionPhase(sessionId, phase, startedAt)
           sessionStore.updateSideTaskPhase(Number(sessionId), phase, startedAt)
           sessionStore.updateSubagentPhase(Number(sessionId), phase)
           if (['COMPLETED', 'FAILED', 'CANCELLED', 'IDLE'].includes(phase)) {
@@ -1632,7 +1678,11 @@ export function useStreamWS() {
             }))
           }
           sessionStore.setExecutionError(sessionId, message)
-          sessionStore.updateSessionPhase(sessionId, 'FAILED' as TaskPhase)
+          if (sessionStore.isSubagentSession(Number(sessionId))) {
+            sessionStore.markSessionPhaseOnly(sessionId, 'FAILED' as TaskPhase)
+          } else {
+            sessionStore.updateSessionPhase(sessionId, 'FAILED' as TaskPhase)
+          }
           sessionStore.updateSideTaskPhase(Number(sessionId), 'FAILED' as TaskPhase)
           sessionStore.updateSubagentPhase(Number(sessionId), 'FAILED' as TaskPhase)
           // 与 session_status 终态分支（CANCELLED/FAILED）对称：error 帧由客户端自行翻
