@@ -178,6 +178,7 @@ import { WebhookSenderRegistry, DingTalkWebhookSender, FeishuWebhookSender } fro
 import { LlmUsageRepository, LlmUsageService } from './usage/llm-usage.service.js';
 import { LlmCallRepository } from './usage/llm-call.repository.js';
 import { LlmCallService } from './usage/llm-call.service.js';
+import { createJevCallRecorder } from './usage/jev-call-recorder.js';
 import { RecordingLlmChatClient } from './usage/recording-llm-chat-client.js';
 import { MysqlFeishuBindingRepository } from './feishu/binding.repository.js';
 import { FeishuInboundProcessor } from './feishu/inbound-processor.js';
@@ -948,7 +949,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const jevRiskAssessor = new JevRiskAssessor({
     getValue: (key) => settingService.getValue(key),
     getSecretValue: (key) => settingService.getSecretValue(key),
-  });
+  }, createJevCallRecorder(llmCallService));
   const approvalModelResolver = new ApprovalModelResolver(
     (key) => settingService.getValue(key),
     (id) => modelRepo.findById(id),

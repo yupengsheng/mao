@@ -17,6 +17,11 @@ function currentLocation(): Location | undefined {
   return window.location
 }
 
+/** API 版本根（`.../api/v1`）：拼相对路径（如附件下载地址）时用。 */
+export function apiBaseUrl(): string {
+  return trimSlash(import.meta.env.VITE_API_BASE_URL || LOCAL_API_BASE)
+}
+
 export function siteBaseUrl(): string {
   const location = currentLocation()
   if (location && (location.protocol === 'http:' || location.protocol === 'https:') && location.origin) {

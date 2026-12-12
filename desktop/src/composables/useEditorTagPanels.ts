@@ -110,11 +110,16 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     return loadedCommandAgentKey !== commandAgentKey()
   }
 
-  function ensureCommandsLoaded(): Promise<boolean> {
+  /**
+   * @param refresh 强制重拉（忽略「同 Agent 已加载过」的短路）：指令会在「指令管理」或管理后台被
+   *   新增/删除，缓存没有可靠的失效时机，所以每次唤起面板都重拉一次。同 Agent 下保留旧名单直至
+   *   新数据到达（失败也不清空），避免面板闪空；面板打开期间的连续输入不重复请求。
+   */
+  function ensureCommandsLoaded(refresh = false): Promise<boolean> {
     const key = commandAgentKey()
-    if (loadedCommandAgentKey === key) return Promise.resolve(true)
+    if (!refresh && loadedCommandAgentKey === key) return Promise.resolve(true)
     if (inflightCommandLoad && inflightCommandAgentKey === key) return inflightCommandLoad
-    if (loadedCommandAgentKey != null) {
+    if (loadedCommandAgentKey !== key) {
       quickCommands.value = { skills: [], commands: [] }
       loadedCommandAgentKey = null
       commandsLoaded.value = false
@@ -134,7 +139,7 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
         commandsLoaded.value = true
         ok = true
       } catch {
-        // 失败不把新 Agent 标成已加载，下次打开面板再试；旧名单已在请求前丢掉
+        // 失败不把新 Agent 标成已加载，下次打开面板再试；换 Agent 时旧名单已在请求前丢掉
         if (seq === commandLoadSeq) commandLoadFailedKey = key
       } finally {
         if (seq === commandLoadSeq) {
@@ -258,9 +263,11 @@ export function useEditorTagPanels(opts: EditorTagPanelsOptions) {
     commandPanelFilter.value = filter
     const failedThisAgent = commandPanelVisible.value && commandLoadFailedKey === commandAgentKey()
     if (commandsStale() && !failedThisAgent) ensureCommandsLoaded()
-    if (!commandPanelVisible.value) {
-      void ensureCommandsLoaded()
+if (!commandPanelVisible.value) {
+      // 每次用 `/` 唤起面板都重拉：设置/管理后台新增或删除指令后无需刷新页面即可见
+      void ensureCommandsLoaded(true)
       commandPanelVisible.value = true
+      // 显式 `/` 触发的面板：允许 Enter 直接确认选中项（用户主动唤起即有明确意图）
       userNavigatedPanel = true
       updatePlacement('command')
     }

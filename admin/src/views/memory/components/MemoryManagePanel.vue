@@ -87,7 +87,14 @@
           </template>
         </el-table-column>
       </el-table>
-      <ResponsivePagination class="pagination" v-model:currentPage="page" :page-size="pageSize" :total="total" @current-change="fetchList" />
+<ResponsivePagination
+        class="pagination"
+        v-model:currentPage="page"
+        v-model:page-size="pageSize"
+        :total="total"
+        @current-change="fetchList"
+        @size-change="handleSizeChange"
+      />
     </el-card>
 
     <el-dialog v-model="editVisible" title="编辑记忆" width="520px">
@@ -167,7 +174,7 @@ const canQuery = computed(() => effectiveUserId.value != null || !!keyword.value
 const items = ref<MemoryManageItem[]>([])
 const loading = ref(false)
 const page = ref(1)
-const pageSize = 20
+const pageSize = ref(20)
 const total = ref(0)
 const submitting = ref(false)
 let listRequest = 0
@@ -180,7 +187,7 @@ async function fetchList() {
     loading.value = false
     return
   }
-  const params: MemoryManageQuery = { page: page.value, pageSize }
+  const params: MemoryManageQuery = { page: page.value, pageSize: pageSize.value }
   if (effectiveUserId.value != null) params.userId = effectiveUserId.value
   if (keyword.value.trim()) params.keyword = keyword.value.trim()
   if (scope.value) params.scope = scope.value
@@ -201,6 +208,12 @@ async function fetchList() {
   } finally {
     if (request === listRequest) loading.value = false
   }
+}
+
+/** 切换每页条数：回到第 1 页按新 pageSize 重查（page-size 是受控值，不重查就会回弹到旧条数） */
+function handleSizeChange() {
+  page.value = 1
+  void fetchList()
 }
 
 function handleSearch() { page.value = 1; void fetchList() }

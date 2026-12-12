@@ -1,8 +1,7 @@
 import { authFetch } from './auth-fetch'
+import { apiBaseUrl } from './api-base'
 
-export function apiBaseUrl(): string {
-  return import.meta.env.VITE_API_BASE_URL || 'http://localhost:9080/api/v1'
-}
+export { apiBaseUrl }
 
 export function sharePageUrl(token: string, isPublic: boolean): string {
   const path = isPublic ? `/share/public/${token}` : `/share/${token}`

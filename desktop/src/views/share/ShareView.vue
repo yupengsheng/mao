@@ -45,7 +45,7 @@ import ChatRoundList from '../../components/chat/ChatRoundList.vue'
 import { READONLY_CHAT_LINKS_KEY } from '../../utils/chat-links'
 import { mapMessagesWithFileChanges } from '../../utils/chatMessage'
 import { mergeFileChangesByPath } from '../../utils/mergeFileChanges'
-import { apiBaseUrl } from '../../utils/sessionShare'
+import { apiBaseUrl } from '../../utils/api-base'
 import { getToken } from '../../utils/auth-storage'
 import type { ChatMessage } from '../../types/chat'
 
