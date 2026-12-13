@@ -106,11 +106,15 @@ describe('合并 ZIP 下载', () => {
   it('LOCAL / 项目无下载能力，未就绪会话返回错误且不发送请求', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    for (const provider of [createLocalProvider('/tmp/ws'), createProjectProvider('demo')]) {
-      expect(provider.downloadEntriesZip).toBeUndefined()
-      expect(provider.downloadDirectory).toBeUndefined()
-      expect(provider.downloadFile).toBeUndefined()
-    }
+    const local = createLocalProvider('/tmp/ws')
+    expect(local.downloadEntriesZip).toBeUndefined()
+    expect(local.downloadDirectory).toBeUndefined()
+    // LOCAL 支持单文件下载（本机字节经 Electron 另存），只是没有打包 / 目录能力
+    expect(local.downloadFile).toBeTruthy()
+    const project = createProjectProvider('demo')
+    expect(project.downloadEntriesZip).toBeUndefined()
+    expect(project.downloadDirectory).toBeUndefined()
+    expect(project.downloadFile).toBeUndefined()
     expect(await createCloudProvider('invalid').downloadEntriesZip!(['a'], 'selected.zip'))
       .toEqual({ ok: false, error: '会话未就绪' })
     expect(fetchMock).not.toHaveBeenCalled()

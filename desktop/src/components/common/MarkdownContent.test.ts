@@ -7,16 +7,21 @@ import ElementPlus from 'element-plus'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const renderControl = vi.hoisted(() => ({
-  impl: null as null | ((text: string, isDark?: boolean, citeMap?: Record<number, number>) => Promise<string>),
+  impl: null as null | ((text: string, isDark?: boolean, citeMap?: Record<number, number>, options?: { frontmatterCard?: boolean }) => Promise<string>),
 }))
 
 vi.mock('../../composables/useMarkdown', async () => {
   const actual = await vi.importActual<typeof import('../../composables/useMarkdown')>('../../composables/useMarkdown')
   return {
     ...actual,
-    renderMarkdown: (text: string, isDark?: boolean, citeMap?: Record<number, number>) => {
-      if (renderControl.impl) return renderControl.impl(text, isDark, citeMap)
-      return actual.renderMarkdown(text, isDark, citeMap)
+    renderMarkdown: (
+      text: string,
+      isDark?: boolean,
+      citeMap?: Record<number, number>,
+      options?: { frontmatterCard?: boolean },
+    ) => {
+      if (renderControl.impl) return renderControl.impl(text, isDark, citeMap, options)
+      return actual.renderMarkdown(text, isDark, citeMap, options)
     },
   }
 })
@@ -44,6 +49,7 @@ interface MountOptions {
   content: string
   streaming?: boolean
   codeBlockEnhance?: boolean
+  frontmatterCard?: boolean
 }
 
 function mount(options: MountOptions) {
@@ -56,6 +62,7 @@ function mount(options: MountOptions) {
       content: content.value,
       streaming: streaming.value,
       codeBlockEnhance: options.codeBlockEnhance ?? false,
+      frontmatterCard: options.frontmatterCard ?? false,
     }),
   })
   app.use(ElementPlus)
@@ -350,3 +357,4 @@ describe('MarkdownContent 正文图片点击放大', () => {
     mounted.destroy()
   })
 })
+

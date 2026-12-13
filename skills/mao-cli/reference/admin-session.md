@@ -147,6 +147,21 @@ mao admin-session recover-failed preview --window-hours 24
 mao admin-session recover-failed run --session-ids 431,473
 ```
 
+## 未 CLI 封装的排查接口（REST）
+
+以下接口管理后台在用，CLI 暂不封装，直接调 REST（登录态 JWT，需 `session:read`）：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/v1/admin/sessions/:id/messages/:messageId/attachments/:index` | 按索引下载某条消息的附件（`compact` 消息列表只返回附件元数据，取图依赖它） |
+| GET | `/v1/admin/sessions/:id/files/directory` | 会话工作区目录浏览 |
+| GET | `/v1/admin/sessions/:id/files/search` | 会话工作区文件搜索 |
+| GET | `/v1/admin/sessions/:id/files/read` | 读取文件内容 |
+| GET | `/v1/admin/sessions/:id/files/preview` | 文件预览 |
+| GET | `/v1/admin/sessions/:id/files/thumbnail` | 图片缩略图（160px webp，按 path + mtime 缓存） |
+| GET | `/v1/sessions/:id/files/download` | 下载会话文件 |
+| GET | `/v1/admin/sessions/:id/files/download-zip` | 打包下载会话工作区 |
+
 ## 成功失败判断
 
 - 列表成功：`data.records` + `total`/`page`/`size`；关键词命中消息时记录含 `matchSnippet`

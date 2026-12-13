@@ -91,7 +91,17 @@
 
     <!-- Content -->
     <div v-else-if="state === 'ready'" class="file-content">
-      <div class="viewer-toolbar">
+      <div class="viewer-toolbar" role="toolbar" aria-label="文件操作">
+        <button
+          v-if="canOpenInBrowser"
+          type="button"
+          class="tool-btn"
+          title="在浏览器中打开"
+          aria-label="在浏览器中打开"
+          @click="handleOpenInBrowser"
+        >
+          <BrowserIcon class="tool-icon" />
+        </button>
         <template v-if="hasPreviewToggle">
           <button
             :class="['tool-btn', { active: viewMode === 'rendered' }]"
@@ -116,14 +126,16 @@
           ref="monacoContainer"
           class="monaco-container"
         ></div>
-        <div v-show="!showSource" :class="['file-scroll', { 'svg-scroll': isSvg }]" @click="handleMarkdownClick">
+        <div v-show="!showSource" class="file-scroll" :class="{ 'svg-scroll': isSvg, 'html-scroll': isHtml }" @click="handleMarkdownClick">
           <img v-if="svgBlobUrl" class="svg-preview" :src="svgBlobUrl" :alt="svgFileName" />
-          <MarkdownContent v-else-if="!isSvg" :content="content" body-class="markdown-body" />
+          <HtmlPreview v-else-if="isHtml && !htmlPreviewBlock" :content="content" />
+          <MarkdownContent v-else-if="!isSvg" :content="content" body-class="markdown-body" frontmatter-card />
         </div>
       </div>
       <div v-if="showTruncation" class="truncation-notice">
         仅显示前 {{ SOURCE_LINE_LIMIT }} 行
       </div>
+      <div v-if="htmlPreviewNotice" class="truncation-notice html-preview-notice">{{ htmlPreviewNotice }}</div>
     </div>
   </div>
 </template>
@@ -132,21 +144,25 @@
 import { ref, computed, onMounted, onUnmounted, watch, toRef, inject } from 'vue'
 import { useMonacoViewer } from '../../composables/useMonacoViewer'
 import { attachMonacoQuote } from '../../composables/useMonacoQuote'
+import { isHtmlPath, useOpenInBrowser } from '../../composables/useOpenInBrowser'
 import type { FileRangeQuotePayload } from '../../utils/selection-quote'
 import { isAndroidCapacitor } from '../../utils/capacitor'
 import MarkdownContent from '../common/MarkdownContent.vue'
+import BrowserIcon from '../common/BrowserIcon.vue'
 import PdfViewer from './PdfViewer.vue'
 import CsvTableView from './CsvTableView.vue'
 import ArchiveBrowser from './ArchiveBrowser.vue'
 import SpreadsheetView from './SpreadsheetView.vue'
 import DocxPreview from './DocxPreview.vue'
 import MediaPlayer from './MediaPlayer.vue'
+import HtmlPreview from './HtmlPreview.vue'
 import { useCenterTabs } from '../../composables/useCenterTabs'
 import { useSessionStore } from '../../stores/session'
 import { useTheme } from '../../utils/theme'
 import { isExternalMarkdownLink, resolveMarkdownLink } from '../../utils/markdown-link'
 import { openExternalUrl } from '../../utils/capacitor'
 import { resolvePreviewKind, sniffContainerKind } from '../../utils/file-preview-format'
+import { analyzeHtmlPreview, type HtmlPreviewAnalysis, type HtmlPreviewBlocker } from '../../utils/html-preview'
 import type { WorkspaceFileProvider } from '../../composables/workspace-file-provider'
 import { copyText } from '../../utils/clipboard'
 import { ElMessage } from 'element-plus'
@@ -165,6 +181,16 @@ const emit = defineEmits<{
 const sessionStore = useSessionStore()
 const activeSessionIdRef = computed(() => sessionStore.activeSessionId ?? '')
 const { openFileTab } = useCenterTabs(activeSessionIdRef)
+
+const { canOpenInBrowser, openInBrowser } = useOpenInBrowser(
+  () => props.provider,
+  () => props.filePath,
+)
+
+async function handleOpenInBrowser() {
+  const result = await openInBrowser()
+  if (!result.ok) ElMessage.error(result.error || '无法在浏览器中打开')
+}
 
 type LoadState = 'loading' | 'ready' | 'error' | 'binary' | 'empty' | 'image' | 'pdf' | 'csv' | 'zip' | 'xlsx' | 'docx' | 'media'
 
@@ -201,9 +227,36 @@ const isMarkdown = computed(() => {
 })
 
 const isSvg = computed(() => isSvgPath(props.filePath))
+const isHtml = computed(() => isHtmlPath(props.filePath))
 const svgFileName = computed(() => props.filePath.split(/[/\\]/).pop() || props.filePath)
-/** Markdown，以及已经拿到完整字节的 SVG，才有预览 / 源码开关。 */
-const hasPreviewToggle = computed(() => isMarkdown.value || (isSvg.value && svgBlobUrl.value !== ''))
+
+/** HTML 内联预览判定（null = 还没到可判断的状态）；见 utils/html-preview 的口径。 */
+const htmlPreviewAnalysis = computed<HtmlPreviewAnalysis | null>(() =>
+  isHtml.value && state.value === 'ready' ? analyzeHtmlPreview(content.value) : null,
+)
+const htmlPreviewBlock = computed<HtmlPreviewBlocker>(() => htmlPreviewAnalysis.value?.blocker ?? null)
+
+/** 不能预览时默认落到源码并说明原因；能预览但本地资源缺失时只给一条提示。 */
+const htmlPreviewNotice = computed(() => {
+  const browserHint = canOpenInBrowser.value ? '可点「在浏览器中打开」查看实际效果。' : ''
+  if (htmlPreviewBlock.value) {
+    const reason =
+      htmlPreviewBlock.value === 'placeholder'
+        ? '页面含未替换的构建占位符（如 %BASE_URL%），需要构建或 dev server 才能渲染'
+        : '页面没有可显示的内联内容，只引用了本地脚本 / 样式 / 图片'
+    return `无法内联预览，已显示源码：${reason}。${browserHint}`
+  }
+  if (!htmlPreviewAnalysis.value?.degraded) return ''
+  return `部分本地脚本 / 样式 / 图片在预览中未加载，需要完整效果可切到源码。${browserHint}`
+})
+
+/** Markdown、可内联预览的 HTML，以及已经拿到完整字节的 SVG，才有预览 / 源码开关。 */
+const hasPreviewToggle = computed(
+  () =>
+    isMarkdown.value ||
+    (isHtml.value && !htmlPreviewBlock.value) ||
+    (isSvg.value && svgBlobUrl.value !== ''),
+)
 
 const showSource = computed(() => !hasPreviewToggle.value || viewMode.value === 'source')
 
@@ -663,6 +716,10 @@ onUnmounted(() => {
   overflow: auto;
 }
 
+.file-scroll.html-scroll {
+  overflow: hidden;
+}
+
 .viewer-toolbar {
   position: absolute;
   top: 8px;
@@ -840,6 +897,52 @@ onUnmounted(() => {
   margin: 2px 0;
 }
 
+/* 文件预览：YAML front matter 的元信息属性区。front matter 不属于 Markdown 规范，
+   useMarkdown 在渲染前剥离并转成这张卡片（对话正文里 `---` 仍是普通分隔线）。 */
+.markdown-body :deep(.md-frontmatter) {
+  margin: 0 0 12px;
+  padding: 8px 14px;
+  border: 1px solid var(--aw-divider-soft);
+  border-radius: var(--aw-radius-sm);
+  background: var(--aw-canvas-parchment);
+}
+
+.markdown-body :deep(.md-fm-list) {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.markdown-body :deep(.md-fm-row) {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  padding: 2px 0;
+}
+
+.markdown-body :deep(.md-fm-row + .md-fm-row) {
+  border-top: 1px solid var(--aw-divider-soft);
+}
+
+.markdown-body :deep(.md-fm-key) {
+  flex: none;
+  width: 112px;
+  color: var(--aw-ink-muted-48);
+  font-family: var(--aw-font-mono);
+  font-size: var(--aw-text-fine);
+  letter-spacing: 0;
+}
+
+.markdown-body :deep(.md-fm-val) {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--aw-ink-muted-80);
+  font-size: var(--aw-text-caption);
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+
 .truncation-notice {
   padding: 8px 16px;
   text-align: center;
@@ -847,6 +950,12 @@ onUnmounted(() => {
   color: var(--aw-ink-muted-48);
   border-top: 1px solid var(--aw-divider-soft);
   background: var(--aw-canvas-parchment);
+}
+
+/* 预览降级提示可能较长（含原因 + 浏览器打开指引），放开行高与换行。 */
+.html-preview-notice {
+  line-height: 1.7;
+  overflow-wrap: anywhere;
 }
 
 /* Scrollbar */

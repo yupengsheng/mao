@@ -6,6 +6,17 @@ import { isAndroidCapacitor, openExternalUrl } from '../utils/capacitor'
 import { isWechatBrowser } from '../utils/user-agent'
 import { resolveWorkspaceFilePath } from '../utils/workspace-path'
 
+/**
+ * 无 electronAPI 的环境（浏览器 / 移动端）不抛 TypeError，统一回中文错误形状，
+ * 由文件树 / 文件管理的错误节点渲染。
+ */
+const LOCAL_FILE_UNAVAILABLE = '本地任务文件仅在桌面客户端内可浏览'
+
+function localElectronApi(): ElectronAPI | null {
+  if (typeof window === 'undefined') return null
+  return window.electronAPI ?? null
+}
+
 export interface DirectoryEntry {
   name: string
   path: string
@@ -92,6 +103,12 @@ export interface WorkspaceFileProvider {
    */
   readFileBytes?(relativePath: string): Promise<ReadFileBytesResult>
   /**
+   * 图标视图的网格缩略图：返回可直接喂给 <img> 的 Blob。
+   * CLOUD 系列走服务端缩略图端点（统一 160px webp，按 path + mtime 缓存）；
+   * LOCAL 读本机图片字节交给浏览器解码；新建态 / 投递文件不实现，调用方回落类型图标。
+   */
+  readThumbnail?(relativePath: string): Promise<PreviewFileResult>
+  /**
    * 按文件名搜索工作区文件（大小写不敏感子串匹配，仅文件不含目录）。
    * 一次调用返回全部匹配，避免前端逐层拉目录造成请求风暴。
    */
@@ -103,7 +120,13 @@ export interface WorkspaceFileProvider {
    * 一次）才会触发复制，根未就绪时原样返回相对路径而非拼出错误路径。
    */
   getAbsolutePath?(relativePath: string): string
-  /** 下载单个文件到浏览器（仅 CLOUD 模式实现）。 */
+  /**
+   * 路径指向本机文件系统（只有 LOCAL 桌面 provider 为 true）。
+   * 「在浏览器中打开」等本机专属动作靠它判定：CLOUD provider 的 getAbsolutePath 返回的是
+   * 服务端路径，交给系统 shell 只会打开不存在的路径，必须挡在能力判定之外。
+   */
+  localFileSystem?: boolean
+  /** 下载单个文件到本地/浏览器（CLOUD、LOCAL Electron 及投递文件预览均实现；新建态 project 不实现）。 */
   downloadFile?(relativePath: string, suggestedName: string): Promise<DownloadResult>
   /** 打包下载目录（zip）到浏览器（仅 CLOUD 模式实现）。 */
   downloadDirectory?(relativePath: string, suggestedName: string): Promise<DownloadResult>
@@ -214,6 +237,41 @@ export function createLocalProvider(workspace: string): WorkspaceFileProvider {
     },
     getAbsolutePath(relativePath: string) {
       return resolveWorkspaceFilePath(workspace, relativePath)
+    },
+    localFileSystem: true,
+    async readThumbnail(relativePath: string): Promise<PreviewFileResult> {
+      try {
+        const api = localElectronApi()
+        if (!api) return { error: LOCAL_FILE_UNAVAILABLE }
+        const result = await api.localReadBytes({
+          path: resolveWorkspaceFilePath(workspace, relativePath),
+        })
+        if (result.error) return { error: result.error }
+        const raw = result.bytes ? new Uint8Array(result.bytes) : new Uint8Array(0)
+        if (raw.byteLength === 0) return { error: '图片内容为空' }
+        // 本机图片没有服务端缩略图：直接交给 <img> 解码，只在格子进入视口时才读
+        return { blob: new Blob([raw as BlobPart], { type: imageMimeFromPath(relativePath) }) }
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, '读取缩略图失败') }
+      }
+    },
+    async downloadFile(relativePath: string, suggestedName: string): Promise<DownloadResult> {
+      try {
+        const api = localElectronApi()
+        if (!api) return { ok: false, error: LOCAL_FILE_UNAVAILABLE }
+        const result = await api.localReadBytes({
+          path: resolveWorkspaceFilePath(workspace, relativePath),
+        })
+        if (result.error) {
+          return { ok: false, error: result.error }
+        }
+        const raw = result.bytes ? new Uint8Array(result.bytes) : new Uint8Array(0)
+        const blob = new Blob([raw as BlobPart])
+        triggerBrowserDownload(blob, suggestedName || relativePath.split(/[/\\]/).pop() || 'download')
+        return { ok: true }
+      } catch (e: any) {
+        return { ok: false, error: apiErrorMessage(e, '下载失败') }
+      }
     },
   }
 }
@@ -358,6 +416,14 @@ export function createCloudProvider(sessionId: string): WorkspaceFileProvider {
         return { error: apiErrorMessage(e, '读取文件失败') }
       }
     },
+    async readThumbnail(relativePath: string): Promise<PreviewFileResult> {
+      try {
+        const url = `${API_BASE}/files/workspace-thumbnail?sessionId=${numericSessionId}&path=${encodeURIComponent(relativePath)}&size=160`
+        return await fetchThumbnailBlob(url)
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, '缩略图加载失败') }
+      }
+    },
     getAbsolutePath(relativePath: string) {
       return workspaceRoot ? resolveWorkspaceFilePath(workspaceRoot, relativePath) : relativePath
     },
@@ -440,6 +506,14 @@ export function createProjectProvider(projectKey: string): WorkspaceFileProvider
         return { blob }
       } catch (e: any) {
         return { error: apiErrorMessage(e, 'PDF 预览失败') }
+      }
+    },
+    async readThumbnail(relativePath: string): Promise<PreviewFileResult> {
+      try {
+        const url = `${API_BASE}/files/project-thumbnail?projectKey=${encodeURIComponent(projectKey)}&path=${encodeURIComponent(relativePath)}&size=160`
+        return await fetchThumbnailBlob(url)
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, '缩略图加载失败') }
       }
     },
     getAbsolutePath(relativePath: string) {
@@ -557,6 +631,14 @@ export function createOwnedWorkspaceProvider(root: string): WorkspaceFileProvide
         return { error: apiErrorMessage(e, '读取文件失败') }
       }
     },
+    async readThumbnail(relativePath: string): Promise<PreviewFileResult> {
+      try {
+        const url = `${API_BASE}/files/owned-thumbnail?${identity}&path=${encodeURIComponent(relativePath)}&size=160`
+        return await fetchThumbnailBlob(url)
+      } catch (e: any) {
+        return { error: apiErrorMessage(e, '缩略图加载失败') }
+      }
+    },
     getAbsolutePath(relativePath: string) {
       return resolveWorkspaceFilePath(workspaceRoot, relativePath)
     },
@@ -639,34 +721,6 @@ async function extractDownloadError(resp: Response): Promise<string> {
   return `下载失败（HTTP ${resp.status}）`
 }
 
-/** 解析 Content-Disposition 中的文件名，优先 filename*=UTF-8'' 编码，失败返回 undefined。 */
-function parseDownloadFileName(disposition: string | null): string | undefined {
-  if (!disposition) return undefined
-  const starMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i)
-  if (starMatch) {
-    try {
-      return decodeURIComponent(starMatch[1].trim())
-    } catch {
-      return undefined
-    }
-  }
-  const plainMatch = disposition.match(/filename="?([^";]+)"?/i)
-  if (plainMatch) return plainMatch[1].trim()
-  return undefined
-}
-
-function triggerBrowserDownload(blob: Blob, fileName: string) {
-  const objectUrl = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = objectUrl
-  a.download = fileName
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  // 浏览器可能尚未开始读取 Blob；延后释放避免首个下载偶发失败。
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
-}
-
 /** 将字节数组编码为 data URI（分块拼接避免大图片展开参数栈溢出）。 */
 function bytesToDataUri(bytes: Uint8Array, mime: string): string {
   const CHUNK = 8192
@@ -678,6 +732,40 @@ function bytesToDataUri(bytes: Uint8Array, mime: string): string {
     }
   }
   return `data:${mime};base64,${btoa(binary)}`
+}
+
+/** 图片扩展名 → MIME：LOCAL 缩略图把本机字节包成 Blob 时必须带类型（SVG 尤其不能猜） */
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+}
+
+function imageMimeFromPath(p: string): string {
+  const dot = p.lastIndexOf('.')
+  const ext = dot > 0 ? p.slice(dot + 1).toLowerCase() : ''
+  return IMAGE_MIME_BY_EXT[ext] ?? 'application/octet-stream'
+}
+
+/**
+ * 拉取服务端缩略图（webp）。业务错误在本项目里是 HTTP 200 + Result JSON，
+ * 直接当 blob 交给 <img> 只会静默失败，所以先按 content-type 识别错误信封。
+ */
+async function fetchThumbnailBlob(url: string): Promise<PreviewFileResult> {
+  const resp = await authFetch(url)
+  if (!resp.ok) return { error: await extractDownloadError(resp) }
+  const contentType = resp.headers.get('content-type') || ''
+  if (contentType.includes('application/json')) {
+    return { error: await extractDownloadError(resp) }
+  }
+  const blob = await resp.blob()
+  if (!blob || blob.size === 0) return { error: '缩略图为空' }
+  return { blob }
 }
 
 /** 会产「业务错误信封 / 错误 JSON」的投递端点（活引用 + 快照下载）。`/uploads` 静态服务不产信封。 */
@@ -705,6 +793,34 @@ async function downloadEnvelopeError(resp: Response, url: string): Promise<strin
     // 解析失败不阻塞正常 blob 路径
   }
   return null
+}
+
+/** 解析 Content-Disposition 中的文件名，优先 filename*=UTF-8'' 编码，失败返回 undefined。 */
+function parseDownloadFileName(disposition: string | null): string | undefined {
+  if (!disposition) return undefined
+  const starMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  if (starMatch) {
+    try {
+      return decodeURIComponent(starMatch[1].trim())
+    } catch {
+      return undefined
+    }
+  }
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i)
+  if (plainMatch) return plainMatch[1].trim()
+  return undefined
+}
+
+function triggerBrowserDownload(blob: Blob, fileName: string) {
+  const objectUrl = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = objectUrl
+  a.download = fileName
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  // 浏览器可能尚未开始读取 Blob；延后释放避免首个下载偶发失败。
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
 /**

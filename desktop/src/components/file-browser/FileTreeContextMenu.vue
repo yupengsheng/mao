@@ -32,8 +32,12 @@
         <el-icon><DocumentCopy /></el-icon>
         <span>复制相对路径</span>
       </div>
-      <div v-if="showOpenInFinder" class="context-menu-divider"></div>
-      <div v-if="showOpenInFinder" class="context-menu-item" @click="$emit('open-in-finder')">
+      <div v-if="showOpenInBrowser || showOpenInFinder" class="context-menu-divider"></div>
+      <div v-if="showOpenInBrowser" class="context-menu-item" role="menuitem" tabindex="-1" @click="$emit('open-in-browser')">
+        <el-icon><BrowserIcon /></el-icon>
+        <span>在浏览器中打开</span>
+      </div>
+      <div v-if="showOpenInFinder" class="context-menu-item" role="menuitem" tabindex="-1" @click="$emit('open-in-finder')">
         <el-icon><FolderOpened /></el-icon>
         <span>在 Finder 中打开</span>
       </div>
@@ -58,6 +62,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { DocumentCopy, FolderOpened, ChatDotRound, Download } from '@element-plus/icons-vue'
+import BrowserIcon from '../common/BrowserIcon.vue'
 
 const props = defineProps<{
   visible: boolean
@@ -68,6 +73,8 @@ const props = defineProps<{
   showCopyAbsolute?: boolean
   isDirectory?: boolean
   showOpenInFinder?: boolean
+  /** 在浏览器中打开（仅 LOCAL Electron 的 HTML 文件）：与「在 Finder 中打开」同一分区展示 */
+  showOpenInBrowser?: boolean
   canWrite?: boolean
   canPaste?: boolean
   hasNode?: boolean
@@ -77,6 +84,7 @@ const emit = defineEmits<{
   'copy-absolute': []
   'copy-relative': []
   'open-in-finder': []
+  'open-in-browser': []
   'add-to-chat': []
   'download-file': []
   'download-directory': []

@@ -43,9 +43,13 @@ const props = withDefaults(defineProps<{
   /** 消息宿主专用：渲染完成后增强代码块（>30 行折叠 / 换行开关）。
    *  缺省 false——trace / 文件预览 / 技能页等其它宿主渲染产物保持不变 */
   codeBlockEnhance?: boolean
+  /** 文件预览专用：把开头的 YAML front matter 剥离并渲染为元信息属性区。
+   *  缺省 false——对话正文里的 `---` 可能只是分隔线，不能全局剥离 */
+  frontmatterCard?: boolean
 }>(), {
   bodyClass: 'markdown-body',
   codeBlockEnhance: false,
+  frontmatterCard: false,
 })
 
 const { isDark } = useTheme()
@@ -93,7 +97,7 @@ function closePreview() {
 }
 
 watch(
-  [() => props.content, isDark, () => props.citeMap, () => props.streaming],
+  [() => props.content, isDark, () => props.citeMap, () => props.streaming, () => props.frontmatterCard],
   async ([content, , citeMap, streaming]) => {
     const gen = ++renderGen
     // 已有上一帧 html 时继续显示旧内容，但仍提示新帧在渲染，避免长回复期间出现旧文无提示。
@@ -112,7 +116,9 @@ watch(
 
     let next: string
     try {
-      next = content ? await renderMarkdown(content, isDark.value, citeMap) : ''
+      next = content
+        ? await renderMarkdown(content, isDark.value, citeMap, { frontmatterCard: props.frontmatterCard })
+        : ''
     } catch (error) {
       // 不把异常伪装成 HTML：记录错误并结束当前提示，避免 async watch 产生未处理拒绝。
       if (gen === renderGen && !isUnmounted) {

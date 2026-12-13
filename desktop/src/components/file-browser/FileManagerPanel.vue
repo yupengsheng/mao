@@ -6,7 +6,15 @@
     @keydown="onKeydown"
   >
     <div class="fm-header">
-      <span class="fm-title">{{ workspaceTitle }}</span>
+      <el-input
+        v-model="searchQuery"
+        class="fm-search"
+        size="small"
+        placeholder="搜索整个工作区"
+        clearable
+        :prefix-icon="Search"
+        @keydown.esc="searchQuery = ''"
+      />
       <div class="fm-header-actions">
         <el-radio-group :model-value="viewMode" size="small" @update:model-value="setViewMode">
           <el-radio-button value="grid" title="图标视图"><el-icon><Grid /></el-icon></el-radio-button>
@@ -53,15 +61,6 @@
           <span class="fm-crumb" :class="{ active: seg.path === currentDir }" @click="navigateTo(seg.path)">{{ seg.name }}</span>
         </template>
       </div>
-      <el-input
-        v-model="searchQuery"
-        class="fm-search"
-        size="small"
-        placeholder="搜索整个工作区"
-        clearable
-        :prefix-icon="Search"
-        @keydown.esc="searchQuery = ''"
-      />
     </div>
 
     <div
@@ -114,6 +113,7 @@
           :drop-target-path="dropTargetPath"
           :read-only="directoryReadOnly"
           :workspace-root="workspaceRoot"
+          :provider="provider"
           @open="handleOpen"
           @contextmenu="openContextMenu"
           @toggle-select="onToggleSelect"
@@ -335,12 +335,6 @@ const {
 const clipboard = useFileClipboard()
 const clipScope = computed(() => (props.workspaceRoot ? `ws:${props.workspaceRoot}` : ''))
 const canPaste = computed(() => clipboard.matches(numericSessionId.value, clipScope.value || undefined))
-const workspaceTitle = computed(() => {
-  const root = props.workspaceRoot
-  if (!root) return '文件管理'
-  const name = root.split(/[/\\]/).filter(Boolean).pop()
-  return name ? `文件管理 · ${name}` : '文件管理'
-})
 function ownedRoot(): string | undefined {
   return props.workspaceRoot
 }
@@ -899,21 +893,16 @@ function onSortCommand(command: { field: 'name' | 'size' | 'mtime' }) {
 .fm-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   padding: 10px 14px 6px;
-}
-
-.fm-title {
-  font-size: var(--aw-text-body, 14px);
-  font-weight: 600;
-  color: var(--aw-ink, #1a1a1a);
 }
 
 .fm-header-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .fm-icon-btn {
@@ -983,8 +972,9 @@ function onSortCommand(command: { field: 'name' | 'size' | 'mtime' }) {
 }
 
 .fm-search {
-  width: 200px;
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
+  max-width: 280px;
 }
 
 .fm-body {
@@ -1177,7 +1167,6 @@ function onSortCommand(command: { field: 'name' | 'size' | 'mtime' }) {
   background: rgba(255, 255, 255, 0.06);
 }
 
-[data-theme="dark"] .fm-title,
 [data-theme="dark"] .fm-crumb.active {
   color: var(--aw-ink, #e0e0e0);
 }
