@@ -44,6 +44,8 @@ export interface Session {
   // Task fields
   phase: TaskPhase
   summary?: string
+  /** 列表副标题：最近一条用户消息的一行预览（后端列表接口返回）。 */
+  lastUserText?: string | null
   elapsedMs: number
   steps?: TaskStep[]
   projectKey?: string

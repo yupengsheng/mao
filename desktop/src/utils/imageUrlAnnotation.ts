@@ -7,6 +7,8 @@
  * 而乐观消息是用户原始正文，`user_message_saved` 帧丢失走 REST 兜底时只有剥离后才能判为同一条。
  */
 
+import { stripPromptSectionsForDisplay } from './promptSections'
+
 /**
  * 既有注入行：行首锚定 + 整行锚定，只剥服务端生成的格式，不碰用户正文。
  * 与后端 backend-ts/src/session/util/image-url-annotation.ts 逐字节一致：
@@ -40,6 +42,7 @@ const IMAGE_URL_LINE_SINGLE = /^\[图片 \d+\] \S+[ \t\r]*$/m
  * 比对口径不走这里：回声去重统一用 stripImageUrlLines 的恒收敛归一化。
  */
 export function userVisibleText(text: string): string {
-  if (!IMAGE_URL_LINE_SINGLE.test(text)) return text
-  return stripImageUrlLines(text)
+  const unwrapped = stripPromptSectionsForDisplay(text)
+  if (!IMAGE_URL_LINE_SINGLE.test(unwrapped)) return unwrapped
+  return stripImageUrlLines(unwrapped)
 }

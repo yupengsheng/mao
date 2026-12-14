@@ -1496,6 +1496,31 @@ export class MessageRepository {
     );
     return rows.map(normalizeHitRow);
   }
+
+  /**
+   * 会话列表副标题：批量取每个会话最近一条用户消息的前 1024 字符。
+   * 按 40 个会话一组拼 UNION ALL 子查询，避免 N+1；取 LEFT 前缀够展示预览（160 码点）用。
+   */
+  async selectLatestUserMessagePreviews(sessionIds: number[]): Promise<Array<{ sessionId: number; content: string | null }>> {
+    const unique = [...new Set(sessionIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (unique.length === 0) return [];
+    const out: Array<{ sessionId: number; content: string | null }> = [];
+    const chunkSize = 40;
+    const branchSql = `SELECT m.session_id AS sessionId, LEFT(m.content, 1024) AS content
+       FROM message m
+       WHERE m.session_id = ? AND ${notDeleted('m')} AND m.role = 'USER'
+       ORDER BY m.id DESC
+       LIMIT 1`;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const rows = await this.db.query<{ sessionId: number; content: string | null }>(
+        `SELECT sessionId, content FROM (${chunk.map(() => `(${branchSql})`).join(' UNION ALL ')}) t`,
+        chunk,
+      );
+      out.push(...rows);
+    }
+    return out;
+  }
 }
 
 function normalizeHitRow(row: MessageSearchHitRow): MessageSearchHitRow {

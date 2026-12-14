@@ -142,15 +142,25 @@
             ></span>
             <span v-else class="session-phase-dot" :class="effectivePhaseClass(session)"></span>
           </template>
-          <input
-            v-if="editingSessionId === session.id"
-            v-model="editingTitle"
-            class="session-title-input"
-            @keydown="onEditKeydown"
-            @click.stop
-            @blur="onEditBlur()"
-          />
-          <span v-else class="session-title">{{ session.summary || session.title || '新任务' }}</span>
+          <div class="session-text">
+            <input
+              v-if="editingSessionId === session.id"
+              v-model="editingTitle"
+              class="session-title-input"
+              @keydown="onEditKeydown"
+              @click.stop
+              @blur="onEditBlur()"
+            />
+            <span v-else class="session-title">{{ sessionPrimaryText(session) }}</span>
+            <span
+              v-if="editingSessionId !== session.id && sessionSubtitle(session)"
+              class="session-subtitle"
+              :title="sessionSubtitle(session)"
+            >
+              <span v-if="draftPreview(session)" class="session-draft-badge">草稿</span>
+              <span class="session-subtitle-text">{{ sessionSubtitle(session) }}</span>
+            </span>
+          </div>
         </div>
         <div class="session-item-meta">
           <span v-if="session.running || session.treeRunning || hasActiveSideTask(session.id)" class="session-spinner"></span>
@@ -210,6 +220,8 @@ import { Loading, Plus, Delete, Check, Close, Cloudy, PartlyCloudy, Folder, Fold
 import type { Session } from '../../stores/session'
 import { useReadinessStore } from '../../stores/readiness'
 import { groupIconKind } from '../../utils/cloud-project'
+import { draftPreviewText, sessionPrimaryText, sessionSecondaryText } from './sidebarVisual'
+import { useDraftStore } from '../../stores/draft'
 import { isMobileDevice } from '../../utils/user-agent'
 import { useTouchTap } from '../../composables/useTouchTap'
 import feishuLogo from '../../assets/feishu-logo.svg'
@@ -217,6 +229,23 @@ import dingtalkLogo from '../../assets/dingtalk-logo.svg'
 import weixinLogo from '../../assets/weixin-logo.png'
 
 const readinessStore = useReadinessStore()
+const draftStore = useDraftStore()
+
+/** 草稿按 `s:<id>` 存放；列表副标题优先展示未发送草稿，发送或清空后回退最近用户消息。 */
+function draftPreview(session: Session): string {
+  const entry = draftStore.drafts.get(`s:${session.id}`)
+  if (!entry) return ''
+  return draftPreviewText({
+    text: entry.text,
+    files: entry.files.map(file => ({ previewUrl: file.previewUrl, type: file.file?.type })),
+    quotes: entry.quotes,
+  })
+}
+
+/** 列表副标题：草稿 > 最近一条用户消息 > 摘要与标题互余。 */
+function sessionSubtitle(session: Session): string {
+  return draftPreview(session) || sessionSecondaryText(session)
+}
 
 /**
  * 触屏（安卓 / iOS）不启用 HTML5 分组拖拽：移动端没有等价交互，而 iOS 上

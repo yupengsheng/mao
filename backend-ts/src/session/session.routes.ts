@@ -204,7 +204,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
 
   async function enrichSessions(
     sessions: Session[],
-    options: { includePendingWait?: boolean } = {},
+    options: { includePendingWait?: boolean; includeLastUserText?: boolean } = {},
   ): Promise<SessionVO[]> {
     const agentMap = await batchLoadAgents(sessions);
     const modelMap = await batchLoadModels(sessions, agentMap);
@@ -261,6 +261,15 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       sessions, vos, sidesByParent, approvalRegistry, questionRegistry, persistedCounts);
     if (options.includePendingWait === true) {
       await attachPendingWait(sessions, vos);
+    }
+    if (options.includeLastUserText === true) {
+      const previews = mainIds.length > 0
+        ? await sessionService.listLastUserMessagePreviews(mainIds)
+        : new Map<number, string>();
+      for (const vo of vos) {
+        const text = vo.id != null ? previews.get(vo.id) : undefined;
+        if (text) vo.lastUserText = text;
+      }
     }
     return vos;
   }
@@ -428,7 +437,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       const offset = queryOptInt(request, 'offset') ?? 0;
       const limit = queryOptInt(request, 'limit') ?? 20;
       const page = await sessionService.listSessionsByFilter(userId, agentId, source, offset, limit);
-      const items = await enrichSessions(page.items);
+      const items = await enrichSessions(page.items, { includeLastUserText: true });
       return sendOk(reply, {
         items,
         total: page.total,
@@ -441,7 +450,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       const offset = queryOptInt(request, 'offset') ?? 0;
       const limit = queryOptInt(request, 'limit') ?? 20;
       const page = await sessionService.listSessionsByGroup(userId, groupKey, keyword, status, offset, limit);
-      const items = await enrichSessions(page.items);
+      const items = await enrichSessions(page.items, { includeLastUserText: true });
       return sendOk(reply, {
         items,
         total: page.total,
@@ -451,7 +460,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       });
     }
     const sessions = await sessionService.listSessions(userId, keyword, status);
-    return sendOk(reply, await enrichSessions(sessions));
+    return sendOk(reply, await enrichSessions(sessions, { includeLastUserText: true }));
   });
 
   app.get('/v1/sessions/:id', async (request, reply) => {

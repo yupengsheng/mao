@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseContextManifest, parseFailureReason, toAdminSessionVO, toSessionVO } from './session-vo.js';
+import { parseContextManifest, parseFailureReason, toAdminSessionVO, toSessionVO, userMessagePreview } from './session-vo.js';
 
 describe('parseContextManifest', () => {
   it('parses a stored snapshot and drops broken json', () => {
@@ -149,5 +149,36 @@ describe('parseFailureReason', () => {
     expect(parseFailureReason(raw, 'CANCELLED')).toBeNull();
     expect(parseFailureReason(raw, 'RESUMING')).toBeNull();
     expect(parseFailureReason(raw, null)).toBeNull();
+  });
+});
+
+describe('userMessagePreview', () => {
+  it('普通文本压成一行；纯图片给「图片」；空内容返回 null', () => {
+    expect(userMessagePreview('  第一行\n\n第二行  ')).toBe('第一行 第二行');
+    expect(userMessagePreview('[图片 1] https://a/b.png')).toBe('图片');
+    expect(userMessagePreview('   ')).toBeNull();
+    expect(userMessagePreview(null)).toBeNull();
+  });
+
+  it('IM 入站包装只展示用户正文，并剥掉图片 URL 行', () => {
+    const raw = '【群内最近消息】\n[11:19] 张三：旧话题\n\n【用户消息】\n李四：把这次改动核对一下\n\n[图片 1] https://a/b.png';
+    expect(userMessagePreview(raw)).toBe('把这次改动核对一下');
+  });
+
+  it('超过 160 码点截断，emoji 不会被切成半个代理对', () => {
+    const text = 'a'.repeat(159) + '😀' + 'b';
+    const preview = userMessagePreview(text);
+    expect(preview).not.toBeNull();
+    expect(preview!.length).toBeLessThanOrEqual(160);
+    expect(preview!.endsWith('\uFFFD')).toBe(false);
+  });
+
+  it('多模态段落 JSON 只取文本段落', () => {
+    const raw = JSON.stringify([
+      { type: 'text', text: '看这张图' },
+      { type: 'image_url', image_url: { url: 'https://a/b.png' } },
+    ]);
+    expect(userMessagePreview(raw)).toBe('看这张图');
+    expect(userMessagePreview(JSON.stringify([{ type: 'image_url', image_url: { url: 'https://a/b.png' } }]))).toBe('图片');
   });
 });
