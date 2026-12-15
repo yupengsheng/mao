@@ -5,6 +5,8 @@ import { useInboxStore } from '../stores/inbox'
 import { useBrowserLiveStore } from '../stores/browserLive'
 import { api } from '../api'
 import { getToken } from '../utils/auth-storage'
+import { refreshAccessToken } from '../utils/token-refresh'
+import { isTokenExpiring } from '../utils/token-expiry'
 import { nowDateTime } from '../utils/datetime'
 import { mapCompactionEvents, mapProgressNotes } from '../utils/chatMessage'
 import { stripImageUrlLines } from '../utils/imageUrlAnnotation'
@@ -98,6 +100,11 @@ function isAuthRejection(event: CloseEvent): boolean {
   return event?.code === 1003 && AUTH_CLOSE_REASONS.has(event.reason)
 }
 let intentionalClose = false
+/**
+ * 主动断开的代数：换票是异步的，若期间发生登出/换号，回来的刷新结果不能再拿去建连
+ *（否则会在登出后再开一条已鉴权的连接）。disconnect() 自增，connect() 前后比对。
+ */
+let disconnectEpoch = 0
 let connectPromise: Promise<void> | null = null
 // 在途 connect() 的 settle 句柄与 socket 归属：与 connectPromise 同层级（模块级）。
 // disconnect 可能来自另一个 useStreamWS() 实例（如登出时新建实例调用），旧 socket 的
@@ -359,9 +366,35 @@ export function useStreamWS() {
     }
     if (connectPromise) return connectPromise
 
+    const stored = getToken()
+    if (!stored) return Promise.reject(new Error('No token'))
+
+    // token 新鲜时同步建连：保持「connect() 返回即可拿到 socket」的既有调用时序
+    const epoch = disconnectEpoch
+    const opened = isTokenExpiring(stored)
+      // 换票加超时：刷新请求本身卡住（黑洞网络）不能把重连循环挂死，超时就退回原 token
+      ? withTimeout(refreshAccessToken(), 15_000)
+        .catch(() => getToken())
+        .then((fresh) => {
+          // 换票期间登出（disconnect 自增代数）：不再建连
+          if (epoch !== disconnectEpoch) throw new Error('WebSocket connection cancelled')
+          // 换票失败且本地凭据已被清空（登出/强制下线）：不再建连
+          if (!fresh) throw new Error('No token')
+          return openSocket(fresh)
+        })
+      : openSocket(stored)
+    // 同步占住在途槽位（并发 connect() 复用同一次换票 + 建连），失败时回收到位，
+    // 避免后续 connect() 拿到一张永不建连的死 Promise
+    connectPromise = opened
+    void opened.catch(() => {
+      if (connectPromise === opened) connectPromise = null
+    })
+    return opened
+  }
+
+  /** 用给定 token 建一条 socket，并等到服务端 confirmed 帧；在途引用由 connect() 维护。 */
+  function openSocket(token: string): Promise<void> {
     const wsBase = import.meta.env.VITE_WS_BASE_URL || import.meta.env.VITE_API_BASE_URL?.replace(/^http/, 'ws').replace(/\/api\/v1$/, '/api') || 'ws://localhost:9080/api'
-    const token = getToken()
-    if (!token) return Promise.reject(new Error('No token'))
 
     const client = clientKind()
     // token 不进握手 URL（避免被代理/日志记录），改为连接成功后的首帧 auth 消息
@@ -388,7 +421,7 @@ export function useStreamWS() {
       })
     }
 
-    connectPromise = new Promise<void>((resolve, reject) => {
+    const opened = new Promise<void>((resolve, reject) => {
       pendingSettle = { resolve, reject, socket }
       socket.onopen = () => {
         // 已被更新的连接或 disconnect() 取代：本轮握手结果不再有效
@@ -456,6 +489,10 @@ export function useStreamWS() {
           console.warn(`[ws] authentication rejected by server: code=${event.code} reason=${event.reason}`)
           // 鉴权失败重试大概率继续失败，即时升级断线终态（D1）
           authRejected.value = true
+          // 服务端拒绝说明手里的凭据已不可用（多为 access token 过期）：本地主动换一次票，
+          // 单飞复用已有在途刷新；成功后退避到点的重连会带新 token。
+          // 失败静默——重连循环不能停，等 REST 401 或用户操作再收敛。
+          void refreshAccessToken().catch(() => {})
         }
         const settle = pendingSettle
         connectPromise = null
@@ -475,11 +512,12 @@ export function useStreamWS() {
       }
     })
 
-    return connectPromise
+    return opened
   }
 
   function disconnect() {
     intentionalClose = true
+    disconnectEpoch += 1
     stopHeartbeat()
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)

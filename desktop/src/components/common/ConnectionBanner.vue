@@ -1,7 +1,7 @@
 <template>
   <div v-if="showBanner" class="connection-banner" :class="{ fatal: reconnectFailed }" role="alert">
     <template v-if="reconnectFailed">
-      <span class="fatal-text">重连失败，网络或服务端异常</span>
+      <span class="fatal-text">重连失败，网络或登录凭据异常</span>
       <span class="fatal-actions">
         <button type="button" class="fatal-btn" @click="manualReconnect">立即重试</button>
         <button type="button" class="fatal-btn" @click="reloadPage">重新加载页面</button>
