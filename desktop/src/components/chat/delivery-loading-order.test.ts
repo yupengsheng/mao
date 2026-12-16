@@ -1,4 +1,4 @@
-// 执行中的三点只保留列表底部一套：流式输出与工具间隙共用 shouldShowRunIndicator，
+// 执行中的状态行只保留列表底部一套：running 期间常驻显示，
 // 面板内部不再各自重算「是否正在跑工具」，每个聊天面板只有底部这一处渲染点。
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -9,7 +9,7 @@ function src(name: string): string {
   return readFileSync(new URL(`./${name}`, import.meta.url), 'utf8')
 }
 
-describe('执行中的三点只有列表底部一套', () => {
+describe('执行中的状态行只有列表底部一套', () => {
   it('三个聊天面板都走同一套判断，不再各自重算工具间隙', () => {
     for (const file of PANELS) {
       const code = src(file)
@@ -19,11 +19,11 @@ describe('执行中的三点只有列表底部一套', () => {
     }
   })
 
-  it('每个面板只在列表底部渲染一处三点', () => {
+  it('每个面板只在列表底部渲染一处状态行', () => {
     for (const file of PANELS) {
       const code = src(file)
-      expect(code.match(/class="typing-dots"/g), file).toHaveLength(1)
-      expect(code, file).toContain('v-if="showTypingIndicator"')
+      expect(code.match(/<RunIndicator/g), file).toHaveLength(1)
+      expect(code, file).not.toContain('class="typing-dots"')
     }
   })
 

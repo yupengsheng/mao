@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { shouldShowRunIndicator } from './runIndicator'
+import { runIndicatorStatus, runIndicatorTone, shouldShowRunIndicator, stripTrailingEllipsis } from './runIndicator'
+import { getToolDisplayName } from '../../utils/toolDisplay'
 import type { ChatMessage } from '../../types/chat'
 
 function msg(id: string, role: ChatMessage['role'], extra: Partial<ChatMessage> = {}): ChatMessage {
@@ -9,64 +10,83 @@ function msg(id: string, role: ChatMessage['role'], extra: Partial<ChatMessage> 
 const assistant = msg('a', 'assistant')
 const user = msg('u', 'user', { content: '继续' })
 const runningTool = msg('a', 'assistant', {
-  toolCalls: [{ id: 't', name: 'shell', input: {}, status: 'running', isExpanded: false, argsStreaming: false }],
+  toolCalls: [{ id: 't', name: 'read_file', input: {}, status: 'running', isExpanded: false, argsStreaming: false }],
+})
+const doneTool = msg('a', 'assistant', {
+  toolCalls: [{ id: 't', name: 'read_file', input: {}, status: 'success', isExpanded: false, argsStreaming: false }],
 })
 
 describe('shouldShowRunIndicator', () => {
-  it('未在执行时不画', () => {
-    expect(shouldShowRunIndicator({
-      running: false,
-      streaming: true,
-      messages: [assistant],
-    })).toBe(false)
-  })
-
-  it('流式输出且最后一条是助手消息时画在底部（不再另画气泡内的点）', () => {
-    expect(shouldShowRunIndicator({
-      running: true,
-      streaming: true,
-      messages: [user, assistant],
-    })).toBe(true)
-    expect(shouldShowRunIndicator({
-      running: true,
-      streaming: true,
-      messages: [user, runningTool],
-      blockIdleIndicator: true,
-    })).toBe(true)
-  })
-
-  it('流式输出但最后一条不是助手消息时不画', () => {
-    expect(shouldShowRunIndicator({ running: true, streaming: true, messages: [] })).toBe(false)
-    expect(shouldShowRunIndicator({ running: true, streaming: true, messages: [user] })).toBe(false)
-  })
-
-  it('工具间隙：没有正在跑的工具时画，工具自己有状态时不画', () => {
-    expect(shouldShowRunIndicator({
-      running: true,
-      streaming: false,
-      messages: [user, assistant],
-    })).toBe(true)
-    expect(shouldShowRunIndicator({
-      running: true,
-      streaming: false,
-      messages: [user, runningTool],
-    })).toBe(false)
+  it('执行期间常驻：不再随流式/工具/间隙切换显隐', () => {
+    expect(shouldShowRunIndicator({ running: true, streaming: true, messages: [user, assistant] })).toBe(true)
+    expect(shouldShowRunIndicator({ running: true, streaming: false, messages: [user, runningTool] })).toBe(true)
     expect(shouldShowRunIndicator({ running: true, streaming: false, messages: [] })).toBe(true)
-    expect(shouldShowRunIndicator({ running: true, streaming: false, messages: [user] })).toBe(true)
   })
 
-  it('拉历史或初始化工作区时只挡住间隙三点，不挡住流式三点', () => {
+  it('未在执行时不画', () => {
+    expect(shouldShowRunIndicator({ running: false, streaming: true, messages: [assistant] })).toBe(false)
+  })
+
+  it('拉历史或初始化工作区时隐藏（那两种场景自带整块 loading）', () => {
     expect(shouldShowRunIndicator({
       running: true,
       streaming: false,
       messages: [assistant],
       blockIdleIndicator: true,
     })).toBe(false)
-    expect(shouldShowRunIndicator({
-      running: true,
-      streaming: true,
-      messages: [assistant],
-      blockIdleIndicator: true,
-    })).toBe(true)
+  })
+})
+
+describe('runIndicatorStatus', () => {
+  it('等待用户动作优先：提问 > 审批', () => {
+    expect(runIndicatorStatus({ running: true, pendingQuestions: 1, pendingApprovals: 1 }).kind).toBe('waiting-answer')
+    expect(runIndicatorStatus({ running: true, pendingApprovals: 1, messages: [runningTool] }).kind).toBe('waiting-approval')
+  })
+
+  it('工具执行中点名到具体工具（取最后一个在跑的）', () => {
+    const status = runIndicatorStatus({ running: true, messages: [user, runningTool] })
+    expect(status.kind).toBe('tool')
+    expect(status.text).toBe(`正在${getToolDisplayName('read_file')}…`)
+  })
+
+  it('工具已结束不点名工具', () => {
+    expect(runIndicatorStatus({ running: true, messages: [doneTool] }).kind).toBe('waiting-model')
+  })
+
+  it('流式输出与思考阶段各给各的文案', () => {
+    expect(runIndicatorStatus({ running: true, streaming: true, messages: [assistant] }).kind).toBe('streaming')
+    expect(runIndicatorStatus({ running: true, thinking: true, messages: [assistant] }).kind).toBe('thinking')
+    // 流式优先于思考（正文已开始吐字）
+    expect(runIndicatorStatus({ running: true, streaming: true, thinking: true, messages: [assistant] }).kind).toBe('streaming')
+  })
+
+  it('其余间隙显示等待模型响应', () => {
+    expect(runIndicatorStatus({ running: true, messages: [assistant] }).kind).toBe('waiting-model')
+  })
+})
+
+describe('runIndicatorTone', () => {
+  it('执行全程一律中性灰（含等待回答/等待审批）', () => {
+    for (const kind of ['thinking', 'tool', 'streaming', 'waiting-model', 'waiting-answer', 'waiting-approval'] as const) {
+      expect(runIndicatorTone(kind, false), kind).toBe('gray')
+    }
+  })
+
+  it('重试异常是唯一保留橙色的时刻', () => {
+    expect(runIndicatorTone('waiting-model', true)).toBe('warn')
+    expect(runIndicatorTone('thinking', true)).toBe('warn')
+  })
+})
+
+describe('stripTrailingEllipsis', () => {
+  it('剥掉结尾省略号，正文交给溶解动效点承担', () => {
+    expect(stripTrailingEllipsis('正在等待模型响应…')).toBe('正在等待模型响应')
+    expect(stripTrailingEllipsis('正在等待模型响应……')).toBe('正在等待模型响应')
+  })
+
+  it('只剥结尾，句中与英文省略号不动', () => {
+    expect(stripTrailingEllipsis('等待你审批…（3 项）')).toBe('等待你审批…（3 项）')
+    expect(stripTrailingEllipsis('正在读取 a...b')).toBe('正在读取 a...b')
+    expect(stripTrailingEllipsis('正在思考')).toBe('正在思考')
   })
 })

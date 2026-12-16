@@ -7,7 +7,7 @@
 //   3. 复制按钮可访问名称（title + aria-label）
 //   4. 触屏命中区（pointer: coarse 下 44px 命中泡 / 32px 实体内扩）
 //   5. 搜索跳转后焦点回归触发按钮（restoreFocus 闭环 + !rootId 早退不调用）
-//   6. 动态状态播报（queue-title / typing-indicator 的 role="status"）
+//   6. 动态状态播报（queue-title 与 RunIndicator 的 role="status"）
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
@@ -19,6 +19,7 @@ const chatInputSrc = read('./ChatInput.vue')
 const searchPopoverSrc = read('../search/SessionSearchPopover.vue')
 const queuePanelSrc = read('./QueuePanel.vue')
 const chatPanelSrc = read('./ChatPanel.vue')
+const runIndicatorSrc = read('./RunIndicator.vue')
 const globalStyleSrc = read('../../style.css')
 const viewportSrc = read('../../utils/ios-keyboard-viewport.ts')
 
@@ -159,18 +160,18 @@ describe('聊天可达性回归（键盘/焦点/命中区）', () => {
       .toBeGreaterThan(jumpBody.indexOf('beginSearchJumpFocusWindow()'))
   })
 
-  it('动态状态播报：queue-title 与 typing-indicator 带 role="status"', () => {
+  it('动态状态播报：queue-title 与执行状态行带 role="status"', () => {
     const titleAt = queuePanelSrc.indexOf('<span class="queue-title"')
     expect(titleAt, '未找到 queue-title').toBeGreaterThan(-1)
     const titleTag = queuePanelSrc.slice(titleAt, queuePanelSrc.indexOf('>', titleAt))
     expect(titleTag).toContain('role="status"')
     expect(titleTag).toContain('aria-live="polite"')
 
-    const typingAt = chatPanelSrc.indexOf('class="typing-indicator"')
-    expect(typingAt, '未找到 typing-indicator').toBeGreaterThan(-1)
-    const typingTagStart = chatPanelSrc.lastIndexOf('<div', typingAt)
-    const typingTag = chatPanelSrc.slice(typingTagStart, chatPanelSrc.indexOf('>', typingAt))
-    expect(typingTag).toContain('role="status"')
-    expect(typingTag).toContain('aria-label="Agent 正在执行"')
+    const runAt = runIndicatorSrc.indexOf('class="run-indicator"')
+    expect(runAt, '未找到 run-indicator').toBeGreaterThan(-1)
+    const runTagStart = runIndicatorSrc.lastIndexOf('<div', runAt)
+    const runTag = runIndicatorSrc.slice(runTagStart, runIndicatorSrc.indexOf('>', runAt))
+    expect(runTag).toContain('role="status"')
+    expect(runTag).toContain('aria-live="polite"')
   })
 })
