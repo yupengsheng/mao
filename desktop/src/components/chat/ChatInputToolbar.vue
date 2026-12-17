@@ -79,7 +79,7 @@
         <el-icon :size="16" class="is-loading"><Loading /></el-icon>
       </button>
       <button
-        v-else-if="loading && !canSend && !initializingWorkspace"
+        v-else-if="loading && !queueOnly && !canSend && !initializingWorkspace"
         class="send-btn stop"
         title="停止"
         @click="handleStop()"
@@ -146,6 +146,7 @@ const props = defineProps<{
   modelId?: number
   waitingForSave: boolean
   loading: boolean
+  queueOnly?: boolean
   canSend: boolean
   initializingWorkspace: boolean
   canContinue: boolean

@@ -1,3 +1,4 @@
+import * as coordinator from '../session/session-dispatch-coordinator.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { OPEN_RUN_MESSAGE_MAX_LENGTH, OpenRunService, type OpenRunDeps } from './open-run.service.js';
@@ -28,6 +29,8 @@ interface Harness {
     deleteSession: ReturnType<typeof vi.fn>;
   };
   enqueue: ReturnType<typeof vi.fn>;
+  enqueueSignal: ReturnType<typeof vi.fn>;
+  onQueueChanged: ReturnType<typeof vi.fn>;
   finishExecution: ReturnType<typeof vi.fn>;
   beginExecution: ReturnType<typeof vi.fn>;
   findExternalEvent: ReturnType<typeof vi.fn>;
@@ -61,6 +64,8 @@ function makeHarness(options: {
     }),
   };
   const enqueue = vi.fn(async () => undefined);
+  const enqueueSignal = vi.fn(async () => 'inserted' as const);
+  const onQueueChanged = vi.fn(async () => undefined);
   const finishExecution = vi.fn(async () => undefined);
   const beginExecution = vi.fn(async () => ({ duplicate: options.beginDuplicate === true, lease: null }));
   const findExternalEvent = vi.fn(options.externalEventTrace ?? (async () => null));
@@ -69,7 +74,8 @@ function makeHarness(options: {
   const admission = vi.fn(options.admission ?? (async () => undefined));
   const deps: OpenRunDeps = {
     sessionService: sessionService as unknown as OpenRunDeps['sessionService'],
-    messageQueueService: { enqueue },
+    messageQueueService: { enqueue, enqueueSignal },
+    onQueueChanged,
     harnessService: { executeFromEvent: vi.fn(async () => undefined) },
     taskTerminalService: { finishExecution, beginExecution },
     agentLookup: { findById: vi.fn(async () => (options.agentFound === false ? null : { id: 5, name: 'A', enabled: options.agentEnabled ?? 1 })) },
@@ -80,13 +86,45 @@ function makeHarness(options: {
     findExternalEvent,
   };
   return {
-    service: new OpenRunService(deps), sessionService, enqueue, finishExecution, liveExecution,
-    beginExecution, findExternalEvent,
+    service: new OpenRunService(deps), sessionService, enqueue, enqueueSignal, onQueueChanged,
+    finishExecution, liveExecution, beginExecution, findExternalEvent,
     isSessionBusy: deps.isSessionBusy as unknown as Harness['isSessionBusy'], budgetCheck, admission,
   };
 }
 
 describe('OpenRunService（P1/P2 共用执行流）', () => {
+  it.each(['WEBHOOK', 'API', 'SIGNAL'] as const)('%s 准入被拒按原来源入队，不改 phase、不释放他人占位', async (source) => {
+    const dispatch = { tryStart: vi.fn(async () => null), finish: vi.fn(), canAutoDrain: vi.fn(async () => true) };
+    const spy = vi.spyOn(coordinator, 'sessionDispatch').mockReturnValue(dispatch as never);
+    try {
+      const h = makeHarness();
+      const result = await h.service.run({ sessionId: 11, userId: 7, agentId: 5, message: 'go', source, triggerId: 12, callLogId: 23 });
+      expect(dispatch.tryStart).toHaveBeenCalledWith(11, source === 'SIGNAL' ? 'FRESH_SIGNAL' : 'OTHER');
+      expect(result.queued).toBe(true);
+      expect(h.enqueue).toHaveBeenCalledWith(11, 7, 'go', null, null, source, 12, 23, null, null);
+      expect(h.sessionService.updatePhase).not.toHaveBeenCalled();
+      expect(dispatch.finish).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each(['CANCELLED', 'FAILED', 'COMPLETED', 'RELEASED'] as const)('哨兵回读终态 %s，只收尾本次 run', async (status) => {
+    const dispatch = { tryStart: vi.fn(async () => 's'), finish: vi.fn(), canAutoDrain: vi.fn(async () => true) };
+    const spy = vi.spyOn(coordinator, 'sessionDispatch').mockReturnValue(dispatch as never);
+    try {
+      const h = makeHarness();
+      const input = { sessionId: 11, userId: 7, agentId: 5, message: 'go', source: 'SIGNAL' as const };
+      if (status === 'RELEASED') {
+        h.sessionService.saveMessage.mockRejectedValueOnce(new Error('save'));
+        await expect(h.service.run(input)).rejects.toThrow('save');
+        expect(h.liveExecution).not.toHaveBeenCalled();
+      } else {
+        h.liveExecution.mockImplementationOnce(async () => h.sessionService.getSession.mockResolvedValue(session({ phase: status })));
+        expect((await h.service.run(input)).terminalPhase).toBe(status);
+      }
+      expect(dispatch.finish).toHaveBeenCalledTimes(1);
+      expect(dispatch.finish).toHaveBeenCalledWith(11, 's', status);
+    } finally { spy.mockRestore(); }
+  });
   it('Agent 不存在 / 停用拒绝', async () => {
     const missing = makeHarness({ agentFound: false });
     await expect(missing.service.run({ userId: 7, agentId: 5, message: 'go', source: 'API' })).rejects.toMatchObject({ code: 3001 });
@@ -347,5 +385,123 @@ describe('message 门禁与队列列宽契约（BUG-4）', () => {
       'utf8',
     );
     expect(migration).toMatch(/MODIFY COLUMN\s+`?content`?\s+MEDIUMTEXT/);
+  });
+});
+
+describe('哨兵相邻排队消息追加合并（技术方案 2026-12-15）', () => {
+  const triggeredAt = '2026-12-15 10:00:00';
+  const signal = { watcherId: 5, triggeredAt };
+
+  function mockDispatch(tryStart: () => Promise<string | null>, canAutoDrain = true) {
+    const dispatch = { tryStart: vi.fn(tryStart), finish: vi.fn(async () => undefined), canAutoDrain: vi.fn(async () => canAutoDrain) };
+    return { dispatch, spy: vi.spyOn(coordinator, 'sessionDispatch').mockReturnValue(dispatch as never) };
+  }
+
+  it('会话忙：一次事务合并或插入，不再启动新一轮', async () => {
+    const { dispatch, spy } = mockDispatch(async () => null);
+    try {
+      const h = makeHarness();
+      h.isSessionBusy.mockReturnValue(true);
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+      expect(result).toEqual({ sessionId: 11, messageId: null, queued: true, terminalPhase: 'COMPLETED' });
+      expect(h.enqueueSignal).toHaveBeenCalledWith(
+        { sessionId: 11, userId: 7, content: 'go', watcherId: 5, triggeredAt }, 'always',
+      );
+      // 忙时根本不申请调度，通用 enqueue 也不参与（哨兵走专用入队）
+      expect(dispatch.tryStart).not.toHaveBeenCalled();
+      expect(h.enqueue).not.toHaveBeenCalled();
+      // 事务提交后刷新队列快照
+      expect(h.onQueueChanged).toHaveBeenCalledWith(11, 7);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('看似空闲但队尾有同源消息：追加后按排队返回，不抢占直接执行', async () => {
+    const { dispatch, spy } = mockDispatch(async () => 'r1');
+    try {
+      const h = makeHarness();
+      h.enqueueSignal.mockResolvedValue('merged');
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+      expect(result.queued).toBe(true);
+      expect(h.enqueueSignal).toHaveBeenNthCalledWith(1, expect.objectContaining({ watcherId: 5 }), 'onlyIfMatching');
+      expect(dispatch.tryStart).not.toHaveBeenCalled();
+      expect(h.liveExecution).not.toHaveBeenCalled();
+      expect(h.onQueueChanged).toHaveBeenCalledTimes(1);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('队列不会被自动消费（失败暂停 / 调度暂停 / 子任务在等）：跳过探测，按原逻辑直接执行', async () => {
+    const { dispatch, spy } = mockDispatch(async () => 'r1', false);
+    try {
+      const h = makeHarness();
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+      // 合进一个不会自动消费的队列 = 触发记成功却永不执行，宁可按原口径直跑一轮
+      expect(result.queued).toBe(false);
+      expect(h.enqueueSignal).not.toHaveBeenCalled();
+      expect(dispatch.tryStart).toHaveBeenCalledWith(11, 'FRESH_SIGNAL');
+    } finally { spy.mockRestore(); }
+  });
+
+  it('探测未命中：按原逻辑申请 FRESH_SIGNAL 直接执行，不额外写队列', async () => {
+    const { dispatch, spy } = mockDispatch(async () => 'r1');
+    try {
+      const h = makeHarness();
+      h.enqueueSignal.mockResolvedValue('miss');
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+      expect(result.queued).toBe(false);
+      expect(dispatch.tryStart).toHaveBeenCalledWith(11, 'FRESH_SIGNAL');
+      expect(h.onQueueChanged).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
+  });
+
+  it('预约被拒：必须重新按 always 读取队尾，不复用探测结果', async () => {
+    const { dispatch, spy } = mockDispatch(async () => null);
+    try {
+      const h = makeHarness();
+      h.enqueueSignal.mockResolvedValueOnce('miss').mockResolvedValueOnce('inserted');
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+      expect(result.queued).toBe(true);
+      expect(h.enqueueSignal.mock.calls).toEqual([
+        [expect.objectContaining({ sessionId: 11 }), 'onlyIfMatching'],
+        [expect.objectContaining({ sessionId: 11 }), 'always'],
+      ]);
+      expect(h.onQueueChanged).toHaveBeenCalledTimes(1);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('新建会话跳过空闲探测：不查队尾，直接申请新执行', async () => {
+    const { dispatch, spy } = mockDispatch(async () => 'r1');
+    try {
+      const h = makeHarness();
+      const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', source: 'SIGNAL', signal });
+      expect(result.sessionId).toBe(99);
+      expect(h.enqueueSignal).not.toHaveBeenCalled();
+      expect(dispatch.tryStart).toHaveBeenCalledWith(99, 'FRESH_SIGNAL');
+    } finally { spy.mockRestore(); }
+  });
+
+  it('身份不完整或来源不是 SIGNAL：按原逻辑入队，不参与合并', async () => {
+    const { spy } = mockDispatch(async () => null);
+    try {
+      const h = makeHarness();
+      h.isSessionBusy.mockReturnValue(true);
+      await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal: { watcherId: 0, triggeredAt } });
+      await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'API', signal });
+      expect(h.enqueueSignal).not.toHaveBeenCalled();
+      expect(h.enqueue).toHaveBeenCalledTimes(2);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('队列刷新推送失败不影响已提交的触发结果', async () => {
+    const { spy } = mockDispatch(async () => null);
+    try {
+      const h = makeHarness();
+      h.isSessionBusy.mockReturnValue(true);
+      h.onQueueChanged.mockRejectedValue(new Error('ws down'));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const result = await h.service.run({ userId: 7, agentId: 5, message: 'go', sessionId: 11, source: 'SIGNAL', signal });
+        expect(result.queued).toBe(true);
+      } finally { warn.mockRestore(); }
+    } finally { spy.mockRestore(); }
   });
 });

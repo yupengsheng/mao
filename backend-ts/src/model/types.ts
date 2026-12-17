@@ -29,6 +29,8 @@ export interface LlmModel {
   /** 每百万输出 token 价格（成本单位）。语义同 priceInput。 */
   priceOutput?: string | number | null;
   status?: number | null;
+  /** 0-仅管理端可见；缺省或 1 为客户端可选。 */
+  clientVisible?: number | null;
   supportsVision?: number | null;
   isDefault?: number | null;
   deleted?: number;
@@ -42,6 +44,12 @@ export interface ModelTestResult {
   error?: string | null;
   durationMs: number;
   audioTest?: boolean;
+  /** 决策模型探针：固定只读 read_file 载荷，返回 P(高风险)。 */
+  decisionTest?: boolean;
+  /** answers.probe.noul */
+  decisionProbability?: number;
+  /** 上游返回的 model */
+  decisionModel?: string;
   audioFormat?: string | null;
   audioData?: string | null;
   audioSizeBytes?: number | null;
@@ -58,6 +66,7 @@ export interface LlmModelRepository {
   ): Promise<{ records: LlmModel[]; total: number }>;
   listProviders(): Promise<string[]>;
   listActiveText(): Promise<LlmModel[]>;
+  listActiveByType(modelType: string): Promise<LlmModel[]>;
   findFirstActiveByType(modelType: string): Promise<LlmModel | null>;
   findDefault(): Promise<LlmModel | null>;
   findById(id: number): Promise<LlmModel | null>;

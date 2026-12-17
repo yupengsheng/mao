@@ -34,6 +34,25 @@ export function llmCallSceneLabel(scene?: string | null): string {
 }
 
 /**
+ * 模型类型中文名（llm_model.model_type）。文案与模型管理页的 tab 标签同一套
+ * （ModelListView.vue：文本模型 / 语音模型 / 图片模型 / 决策模型）。
+ *
+ * 用于「按模型」汇总的分组（技术方案 2026-11-24 §7.2）：图片模型的 token 量级与
+ * 文本模型不可比，混排会扭曲榜单，故按类型分组展示。NULL（模型行已删 / 历史行）归「未知」。
+ */
+const MODEL_TYPE_LABELS: Record<string, string> = {
+  text: '文本',
+  audio: '语音',
+  image: '图片',
+  decision: '决策',
+}
+
+export function modelTypeLabel(modelType?: string | null): string {
+  if (!modelType) return '未知'
+  return MODEL_TYPE_LABELS[modelType] ?? modelType
+}
+
+/**
  * 协议中文名。键类型是契约联合 `ApiProtocol`（外加后端 NULL 归一的 `unknown`），漏一项编译期即失败。
  *
  * 与 desktop 的 `src/utils/llmCallLabels.ts` 保持同一份文案：llm_call.protocol 两端都展示。

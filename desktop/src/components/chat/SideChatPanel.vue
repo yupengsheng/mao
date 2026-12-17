@@ -65,7 +65,7 @@
         <ChatRoundList
           v-if="displayMessages.length > 0"
           :messages="displayMessages"
-          :sending="sending"
+          :sending="mainRunning"
           :session-id="hasRealSession ? String(realSessionId) : ''"
           :compaction-events="compactionEvents"
           :progress-notes="progressNotes"
@@ -136,7 +136,7 @@
 
       <ExecutionErrorBanner
         :message="executionError"
-        :can-retry="!sending && hasRealSession"
+        :can-retry="!mainRunning && hasRealSession"
         :session-id="realSessionId > 0 ? String(realSessionId) : ''"
         @retry="handleRetryExecution"
       />
@@ -157,7 +157,10 @@
         ref="chatInputRef"
         :register-key="tabId"
         :draft-key="tabId"
-        :loading="sending"
+        :loading="mainRunning"
+        :dispatch="dispatch"
+        @stop-task="stopTask"
+        @resume-task="handleRetryExecution"
         :can-continue="canContinue"
         :waiting-for-save="waitingForSave"
         :workspace="parentWorkspace"
@@ -640,16 +643,21 @@ const sideCompacting = computed(() => {
   return sessionStore.isSessionCompacting(String(realSessionId.value))
 })
 
+const dispatch = computed(() => sessionStore.getSessionDispatch(String(realSessionId.value)))
+const mainRunning = computed(() => dispatch.value ? dispatch.value.mainState !== 'IDLE' : sending.value)
+
 /** 执行期间常驻的状态行：running 期间恒定显示（固定高度），不再随流式/工具/间隙闪现。 */
 const showTypingIndicator = computed(() => shouldShowRunIndicator({
-  running: sending.value,
+  running: mainRunning.value,
+  dispatch: dispatch.value,
 }))
 
 /** 执行期间常驻的状态行：running 期间恒定显示（固定高度），不再随流式/工具/间隙闪现。 */
 const runStatus = computed(() => {
   const sid = hasRealSession.value ? String(realSessionId.value) : placeholderCacheKey.value
   return runIndicatorStatus({
-    running: sending.value,
+    running: mainRunning.value,
+    dispatch: dispatch.value,
     streaming: sessionStore.isSessionStreaming(sid),
     thinking: sessionStore.isSessionThinking(sid),
     messages: displayMessages.value,
@@ -688,8 +696,14 @@ const executionError = computed(() => {
 const ACTIVE_PHASES = new Set(['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING'])
 const TERMINAL_PHASES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'IDLE'])
 
+async function stopTask() {
+  if (dispatch.value?.mainState !== 'IDLE' || !dispatch.value.canStopTask) return
+  if (!await cancel(String(realSessionId.value), true)) ElMessage.error('停止失败，网络连接不可用，请重试')
+}
+
 /** 边路任务 session 是否正在执行中 */
 const isSideActive = computed(() => {
+  if (dispatch.value) return dispatch.value.mainState !== 'IDLE' || !dispatch.value.canSendNow
   if (!hasRealSession.value) return false
   const phase = sessionStore.getSessionPhase(String(realSessionId.value))
   return phase != null && ACTIVE_PHASES.has(phase)
@@ -783,6 +797,7 @@ async function loadSideSessionMeta() {
         )
       }
     }
+    if (data?.dispatch) sessionStore.applySessionDispatch(String(sid), data.dispatch)
     if (data?.phase) {
       // 补拉可能读到执行启动前的旧 phase（IDLE）：WS 已登记实时 phase 时不得回退，
       // 否则刚开始运行的边路任务会被打回空闲态（徽标与圆点一起消失）。
@@ -1187,7 +1202,8 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
           await fetchMessages()
         }
 
-        const optimisticUserId = 'side_user_' + Date.now()
+        const eventId = generateUUID()
+        const optimisticUserId = 'side_user_' + eventId
         sessionStore.addUserMessage(sid, {
           id: optimisticUserId,
           role: 'user',
@@ -1196,7 +1212,7 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
           images: imageUrls.length > 0 ? imageUrls : undefined,
         })
         sessionStore.ensureStreamingAssistantMessage(sid)
-        const sent = await sendMessage(sid, resolvedText, generateUUID(), imageUrls, localSkills, agentsMdContent, currentModelId.value)
+        const sent = await sendMessage(sid, resolvedText, eventId, imageUrls, localSkills, agentsMdContent, currentModelId.value)
         if (!sent) {
           rollbackOptimisticMessages(sid, optimisticUserId)
           waitingForSave.value = false

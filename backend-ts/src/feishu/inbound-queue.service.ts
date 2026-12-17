@@ -1,15 +1,37 @@
 import type { FeishuInboundQueueRow, FeishuTaskQueuePort, FeishuCardActionPort } from './types.js';
 import type { FeishuInboundQueueRepository } from './inbound-queue.repository.js';
+import { errorText } from '../common/errors.js';
 
 const RECOVERY_ORPHAN_BATCH_SIZE = 5000;
 const RECOVERY_ORPHAN_MAX_BATCHES = 20;
+
+/**
+ * 队列变化钩子：用于向 web/桌面端推送 `inbound_queue_updated`。
+ * 通过对象属性晚绑定（装配时先构造 service，handler 就绪后再赋值 onChanged），避免构造顺序死锁。
+ */
+export interface FeishuQueueChangeHooks {
+  onChanged?: (sessionId: number) => void;
+}
 
 /**
  * 飞书入站任务队列服务：FIFO 排队 + CAS 认领 + 跳队首 + 取消 + 启动恢复。
  * 实现 FeishuTaskQueuePort（handler 消费）与 FeishuCardActionPort（卡片按钮回调）两个端口。
  */
 export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardActionPort {
-  constructor(private readonly repo: FeishuInboundQueueRepository) {}
+  constructor(
+    private readonly repo: FeishuInboundQueueRepository,
+    private readonly hooks: FeishuQueueChangeHooks = {},
+  ) {}
+
+  /** 队列变化通知（尽力而为：不阻塞队列主流程，异常只记日志）。 */
+  private notify(sessionId: number | null | undefined): void {
+    if (sessionId == null) return;
+    try {
+      this.hooks.onChanged?.(sessionId);
+    } catch (error) {
+      console.warn(`飞书队列变化通知失败, sessionId=${sessionId}: ${errorText(error)}`);
+    }
+  }
 
   async enqueue(params: {
     sessionId: number;
@@ -20,11 +42,12 @@ export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardAc
     payload: string;
   }): Promise<number> {
     try {
-      return await this.repo.transaction(async (tx) => {
-        const maxRank = await tx.findMaxRankForUpdate(params.sessionId);
+      const id = await this.repo.transaction(async (tx) => {
+        // 负 rank 专用于已授权的「立即发送」，普通项不得继承。
+        const maxRank = Math.max(0, await tx.findMaxRankForUpdate(params.sessionId));
         const existing = await tx.findByBotAndMessage(params.botId, params.messageId);
         if (existing != null) return existing.id;
-        const id = await tx.insert({
+        return tx.insert({
           botId: params.botId,
           sessionId: params.sessionId,
           messageId: params.messageId,
@@ -35,13 +58,17 @@ export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardAc
           status: 'QUEUED',
           payload: params.payload,
         });
-        return id;
       });
+      this.notify(params.sessionId);
+      return id;
     } catch (error) {
       // 唯一键冲突等并发重复入队（事件重投 / 双实例竞争）：查询已有行，视为已入队（幂等）。
       console.warn(`飞书消息入队冲突，回退查找已有行, botId=${params.botId}, messageId=${params.messageId}`, error);
       const existing = await this.repo.findByBotAndMessage(params.botId, params.messageId);
-      if (existing != null) return existing.id;
+      if (existing != null) {
+        this.notify(existing.sessionId);
+        return existing.id;
+      }
       throw error;
     }
   }
@@ -50,12 +77,29 @@ export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardAc
     await this.repo.setCardMessageId(id, cardMessageId);
   }
 
-  claimNext(sessionId: number): Promise<FeishuInboundQueueRow | null> {
-    return this.repo.claimNextQueued(sessionId);
+  async hasMessage(botId: number, messageId: string): Promise<boolean> {
+    return (await this.repo.findByBotAndMessage(botId, messageId)) != null;
   }
 
-  async complete(id: number): Promise<void> {
+  peekNext(sessionId: number) { return this.repo.peekNext(sessionId); }
+
+  async claimNext(sessionId: number, expectedId?: number): Promise<FeishuInboundQueueRow | null> {
+    const row = await this.repo.claimNextQueued(sessionId, expectedId);
+    // 认领成功后该行从「排队」消失，面板需要刷新（与随后 user_message_saved 的顺序不作保证）。
+    if (row != null) this.notify(sessionId);
+    return row;
+  }
+
+  async complete(id: number, sessionId?: number): Promise<void> {
+    // 调用方（executeQueued）手里有 row.sessionId，正常路径不需要额外查询；
+    // 未透传时在删行前补查一次，否则删完就取不到 sessionId 了。
+    let resolved = sessionId ?? null;
+    if (resolved == null) {
+      const row = await this.repo.findById(id).catch(() => null);
+      resolved = row?.sessionId ?? null;
+    }
     await this.repo.deleteById(id);
+    this.notify(resolved);
   }
 
   hasPending(sessionId: number): Promise<boolean> {
@@ -66,8 +110,11 @@ export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardAc
     return this.repo.findByCardMessageId(cardMessageId);
   }
 
-  jumpToFront(id: number): Promise<boolean> {
-    return this.repo.jumpToFront(id);
+  async jumpToFront(id: number): Promise<boolean> {
+    const row = await this.repo.findById(id);
+    const ok = await this.repo.jumpToFront(id);
+    if (ok) this.notify(row?.sessionId);
+    return ok;
   }
 
   async cancel(id: number): Promise<'CANCELLED' | 'ALREADY_STARTED' | 'NOT_FOUND'> {
@@ -78,6 +125,7 @@ export class FeishuTaskQueueService implements FeishuTaskQueuePort, FeishuCardAc
     const ok = await this.repo.cancelQueued(id);
     if (!ok) return 'ALREADY_STARTED';
     await this.repo.deleteById(id);
+    this.notify(row.sessionId);
     return 'CANCELLED';
   }
 

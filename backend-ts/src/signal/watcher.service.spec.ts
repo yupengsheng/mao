@@ -547,6 +547,9 @@ describe('WatcherService.runCheck', () => {
     expect(arg.agentId).toBe(3);
     expect(arg.sessionId).toBeNull();
     expect(arg.admissionBinding).toEqual({ kind: 'SIGNAL_WATCHER', watcherId: 1 });
+    // 内部哨兵身份（技术方案 2026-12-15 §3.1）：稳定 watcherId + 秒精度触发时间，仅内部传参
+    expect(arg.signal).toMatchObject({ watcherId: 1 });
+    expect((arg.signal as { triggeredAt: string }).triggeredAt).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(String(arg.message)).toContain('new-body');
     expect(String(arg.message)).toContain('old-body');
     expect(h.checks[0]!.changed).toBe(1);
@@ -1910,7 +1913,7 @@ describe('WatcherService 指定执行会话（SPECIFIED_SESSION，V197）', () =
     await h.service.runCheck(1);
     expect(h.getSession).toHaveBeenCalledWith(42);
     expect(h.openRun.run).toHaveBeenCalledTimes(1);
-    expect(h.openRun.run.mock.calls[0]![0].sessionId).toBe(42);
+    expect(h.openRun.run).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 42, source: 'SIGNAL' }));
     expect(h.watchers.get(1)!.specifiedSessionId).toBe(42);
     expect(h.watchers.get(1)!.reuseSessionId).toBeNull();
     expect(h.checks[0]!.triggeredSessionId).toBe(42);

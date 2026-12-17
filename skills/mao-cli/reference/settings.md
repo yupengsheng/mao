@@ -45,7 +45,7 @@ mao settings set --key shell.envVars.enabled --value false
 | 列出设置 | `settings list` |
 | 更新某项 | `settings set` |
 | 批量保存 | `settings batch` |
-| 测试集成配置连通性 | `settings test ldap\|feishu\|oss\|jev\|smtp` |
+| 测试集成配置连通性 | `settings test ldap\|feishu\|oss\|smtp` |
 
 ## 命令：settings list
 
@@ -95,15 +95,14 @@ mao settings batch --items '[{"key":"weixin.agentId","value":"1"},{"key":"sessio
 | `ldap` | `--url` `--base-dn` `--user-dn` `--password` `--user-search-base` | LDAP 连接测试 |
 | `feishu` | `--app-id` `--app-secret` | 飞书 OAuth 凭证测试 |
 | `oss` | `--region` `--access-key-id` `--access-key-secret` `--bucket` `--sts-region-id` `--sts-endpoint` `--sts-access-key-id` `--sts-access-key-secret` `--sts-role-arn` | OSS 凭证与 STS 试签 |
-| `jev` | `--endpoint` `--model` `--api-key` | Jev 前置决策端点与 API Key：发一次只读探测，校验 Key 与决策协议响应 |
 | `smtp` | `--smtp-host` `--smtp-port` `--smtp-secure` `--smtp-user` `--smtp-password` `--from-addr` | 邮件（SMTP）配置：发一封测试邮件到当前管理员个人资料邮箱 |
 
-`POST /system-settings/test/{ldap|feishu|oss|jev|smtp}`
+`POST /system-settings/test/{ldap|feishu|oss|smtp}`
 
 ```bash
 mao settings test ldap
 mao settings test oss --region cn-hangzhou --access-key-id AK --access-key-secret SK
-mao settings test jev --endpoint https://api.typesafe.ai/v1/systemone --model jev-latest --api-key sk-...
+mao settings test smtp --smtp-host smtp.example.com --smtp-port 465 --smtp-secure 1 --smtp-user sender@example.com --smtp-password '***' --from-addr noreply@example.com
 mao settings test smtp --smtp-host smtp.example.com --smtp-port 465 --smtp-secure 1 --smtp-user sender@example.com --smtp-password '***' --from-addr noreply@example.com
 ```
 
@@ -150,13 +149,9 @@ mao settings test smtp --smtp-host smtp.example.com --smtp-port 465 --smtp-secur
 | key | 默认 | 说明 |
 |-----|------|------|
 | `approval.modelId` | 空 | LOCAL 模式工具审批（智能预审/替我审批）使用的 LLM 模型；留空则使用会话模型 |
-| `approval.jev.endpoint` | `https://api.typesafe.ai/v1/systemone` | Jev 前置决策端点；OpenRouter 通道填 `https://openrouter.ai/api/alpha/decisions` |
-| `approval.jev.model` | `jev-latest` | Jev 前置决策模型名；OpenRouter 通道填 `typesafe/jev-1.13` |
-| `approval.jev.apiKey` | 空（secret） | Jev 前置决策 API Key；留空则关闭前置决策，直接由审批模型推理 |
+| `approval.decisionModelId` | 空 | 前置决策模型（模型管理 → 决策模型）；留空则关闭前置决策，直接由审批模型推理 |
 
-Jev 前置决策：低风险工具调用直接放行（跳过审批模型推理），高风险才交审批模型；工具名与参数会发往该第三方服务，配置 apiKey 即视为开启。前置决策异常/未配置时自动降级为直接走审批模型。
-
-管理后台「审批」卡片提供「测试连接」：用当前表单（可未保存）向端点发一次只读探测，校验 API Key 与决策协议响应。留空的端点 / 模型名 / API Key 回落已存配置。等价命令：`mao settings test jev`。
+Jev 前置决策：由系统设置选中的 `decision` 模型发起——低风险工具调用直接放行（跳过审批模型推理），高风险才交审批模型；工具名与参数会发往该决策模型对应的第三方服务。前置决策异常/未配置时仍自动降级为直接走审批模型。决策模型的维护与连通性测试在「模型管理 → 决策模型」的「测试决策」，系统设置页不再提供测试按钮；测试探针只发送固定的只读载荷，不写调用流水。
 
 ## 上下文压缩模型（`compaction.modelId`，0.0.243 起）
 

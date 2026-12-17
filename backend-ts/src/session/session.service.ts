@@ -117,6 +117,8 @@ export class SessionService {
   private readonly sessionCompactionEventService: SessionCompactionEventService;
   private readonly todoRepo?: SessionTodoRepository;
   private readonly cleanupRuntimeDir?: (userId: number, sessionId: number) => void;
+  /** 会话删除时停止其浏览器直播（租约方案 §3.2/D7：先停浏览器、再删运行时目录）。 */
+  private readonly stopSessionBrowserLive?: (sessionId: number) => void;
   private readonly closeSessionTerminals?: (sessionId: number) => void;
   private readonly onSessionDeleted?: (sessionId: number) => Promise<void> | void;
   private readonly deleteSessionApprovalRules?: (sessionId: number) => Promise<void>;
@@ -138,6 +140,7 @@ export class SessionService {
     sessionCompactionEventService: SessionCompactionEventService,
     todoRepo?: SessionTodoRepository,
     cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    stopSessionBrowserLive?: (sessionId: number) => void,
     closeSessionTerminals?: (sessionId: number) => void,
     onSessionDeleted?: (sessionId: number) => Promise<void> | void,
     deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
@@ -160,6 +163,7 @@ export class SessionService {
     sessionCompactionEventService: SessionCompactionEventService,
     todoRepo?: SessionTodoRepository,
     cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    stopSessionBrowserLive?: (sessionId: number) => void,
     closeSessionTerminals?: (sessionId: number) => void,
     onSessionDeleted?: (sessionId: number) => Promise<void> | void,
     deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
@@ -198,15 +202,15 @@ export class SessionService {
     this.sessionCompactionEventService = values[5] as SessionCompactionEventService;
     this.todoRepo = values[6] as SessionTodoRepository | undefined;
     this.cleanupRuntimeDir = values[7] as ((userId: number, sessionId: number) => void) | undefined;
-    this.closeSessionTerminals = values[8] as ((sessionId: number) => void) | undefined;
-    this.onSessionDeleted = values[9] as ((sessionId: number) => Promise<void> | void) | undefined;
-    this.deleteSessionApprovalRules = values[10] as ((sessionId: number) => Promise<void>) | undefined;
-    this.beforeSessionDeleted = values[11] as ((sessionId: number, tx: Db) => Promise<void>) | undefined;
-    this.experienceMount = values[12] as ExperienceMountService | null | undefined;
-    this.clearSessionMcpSnapshot = values[13] as ((sessionId: number) => void) | undefined;
-    this.searchLimiter = (values[14] as SearchConcurrencyLimiter | undefined) ?? new SearchConcurrencyLimiter();
+    this.stopSessionBrowserLive = values[8] as ((sessionId: number) => void) | undefined;
+    this.closeSessionTerminals = values[9] as ((sessionId: number) => void) | undefined;
+    this.onSessionDeleted = values[10] as ((sessionId: number) => Promise<void> | void) | undefined;
+    this.deleteSessionApprovalRules = values[11] as ((sessionId: number) => Promise<void>) | undefined;
+    this.beforeSessionDeleted = values[12] as ((sessionId: number, tx: Db) => Promise<void>) | undefined;
+    this.experienceMount = values[13] as ExperienceMountService | null | undefined;
+    this.clearSessionMcpSnapshot = values[14] as ((sessionId: number) => void) | undefined;
+    this.searchLimiter = (values[15] as SearchConcurrencyLimiter | undefined) ?? new SearchConcurrencyLimiter();
   }
-
 
   /** 同一会话的 context token / manifest 写入按调用顺序串行，避免并发 UPDATE 把旧快照写回去。 */
   private readonly contextTokenWrites = new Map<number, Promise<void>>();
@@ -345,6 +349,11 @@ export class SessionService {
       targetDeviceId: session.targetDeviceId ?? null,
       targetDeviceName: session.targetDeviceName ?? null,
     };
+  }
+
+  /** 执行端技能目录落库（客户端 skill_sync_done 自报）：仅供提示词拼技能文档路径。 */
+  async updateLocalSkillsDir(sessionId: number, localSkillsDir: string | null): Promise<void> {
+    await this.sessionRepo.updateLocalSkillsDir(sessionId, localSkillsDir);
   }
 
   /**
@@ -849,7 +858,7 @@ export class SessionService {
       if (fresh == null) {
         return;
       }
-      if (fresh.phase === 'RUNNING' || fresh.phase === 'WAITING_APPROVAL'
+      if (('activeRunId' in fresh && fresh.activeRunId) || fresh.phase === 'RUNNING' || fresh.phase === 'WAITING_APPROVAL'
         || fresh.phase === 'RESUMING' || fresh.phase === 'CANCELLING') {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '会话运行中，无法删除');
       }
@@ -900,6 +909,14 @@ export class SessionService {
     }
     // 文件清理失败不影响会话删除本身（记录日志即可）
     if (session != null) {
+      // 浏览器租约（§3.2/D7）：终态不再关浏览器，删除是最后一个显式收口点。必须先于
+      // cleanupRuntimeDir——.mao-browser 被删会触发 sidecar killBrowserEntry('browser_exit')
+      // （不发 Browser.close），叠加 --idle-timeout=0 后 Chrome 永久存活无人管。
+      try {
+        this.stopSessionBrowserLive?.(id);
+      } catch (e) {
+        console.error(`Failed to stop session browser live for session ${id}`, e);
+      }
       try {
         this.cleanupRuntimeDir?.(session.userId, id);
       } catch (e) {
@@ -978,6 +995,8 @@ export class SessionService {
         platform: source.platform,
         shellPath: source.shellPath,
         osVersion: source.osVersion,
+        // 边路提升后仍是同一台机器 / 同一 Agent 技能集：沿用执行端技能目录，避免提示词丢路径。
+        localSkillsDir: source.localSkillsDir,
         phase: 'IDLE',
         summary: source.summary,
         elapsedMs: 0,

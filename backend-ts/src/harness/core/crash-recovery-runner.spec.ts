@@ -72,6 +72,7 @@ function makeRunner(
     removeCancelFlag: vi.fn(),
   };
   const registry = { send: vi.fn() };
+  const heartbeat = { clear: vi.fn() };
   const onExecutionFinished = vi.fn().mockResolvedValue(undefined) as (
     sessionId: number, userId: number, phase: 'COMPLETED' | 'FAILED' | 'CANCELLED',
   ) => Promise<void>;
@@ -83,7 +84,7 @@ function makeRunner(
     agentLoop as never,
     registry as never,
     {} as never,
-    { clear: vi.fn() } as never,
+    heartbeat as never,
     { selectBySessionId: vi.fn().mockResolvedValue([]) } as never,
     { selectById: vi.fn().mockResolvedValue(null), selectDefault: vi.fn().mockResolvedValue(null) } as never,
     runtimeDir,
@@ -92,11 +93,63 @@ function makeRunner(
     undefined,
     extra,
     undefined,
-    undefined,
+    9081,
     options.recoveryDeps,
   );
-  return { runner, registry, taskTerminalService, harnessService, pending, onExecutionFinished, sessionService };
+  return {
+    runner, registry, taskTerminalService, harnessService, pending, onExecutionFinished, sessionService,
+    sessionMapper, session, agentLoop, heartbeat,
+  };
 }
+
+describe('CrashRecoveryRunner dispatch ownership', () => {
+  it('excludes result wakes and unexpired dispatches from startup and orphan scans', async () => {
+    const { runner, sessionMapper, session, pending } = makeRunner();
+    sessionMapper.selectByPhase.mockImplementation(async (phase: string) => phase === 'RUNNING' ? [
+      { ...session, dispatchKind: 'RESULT_WAKE', dispatchLeaseUntil: '2000-01-01 00:00:00.000' },
+      { ...session, id: 8, dispatchKind: 'FRESH_USER', dispatchLeaseUntil: '2099-01-01 00:00:00.000' },
+    ] : []);
+
+    await runner.run();
+    await runner.sweepOrphans();
+    expect(pending).toHaveLength(0);
+    expect(sessionMapper.selectById).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { phase: 'RUNNING', dispatchKind: 'RESULT_WAKE', dispatchLeaseUntil: null },
+    { phase: 'RESUMING', dispatchKind: 'RESULT_WAKE', dispatchLeaseUntil: '2000-01-01 00:00:00.000' },
+    { phase: 'RUNNING', dispatchKind: 'FRESH_USER', dispatchLeaseUntil: '2099-01-01 00:00:00.000' },
+  ])('rechecks $phase/$dispatchKind before any recovery or cleanup', async dispatch => {
+    const extra = vi.fn();
+    const ctx = makeRunner(extra);
+    // 候选快照仍是普通用户执行，等到实际开跑时调度权已变更。
+    ctx.sessionMapper.selectById.mockResolvedValue({ ...ctx.session, ...dispatch });
+    await ctx.runner.run();
+    await Promise.all(ctx.pending);
+    expect(ctx.sessionMapper.selectById).toHaveBeenCalledWith(7);
+    expect(ctx.sessionService.cleanupIncompleteTail).not.toHaveBeenCalled();
+    expect(ctx.sessionService.updatePhase).not.toHaveBeenCalled();
+    expect(ctx.registry.send).not.toHaveBeenCalled();
+    expect(ctx.agentLoop.registerCancelFlag).not.toHaveBeenCalled();
+    expect(extra).not.toHaveBeenCalled();
+    expect(ctx.harnessService.execute).not.toHaveBeenCalled();
+    expect(ctx.taskTerminalService.finishExecution).not.toHaveBeenCalled();
+    expect(ctx.agentLoop.removeCancelFlag).not.toHaveBeenCalled();
+    expect(ctx.heartbeat.clear).not.toHaveBeenCalled();
+    expect(ctx.onExecutionFinished).not.toHaveBeenCalled();
+  });
+
+  it('still recovers ordinary executions after lease expiry', async () => {
+    const { runner, sessionMapper, session, pending, harnessService } = makeRunner();
+    const expired = { ...session, dispatchKind: 'FRESH_USER', dispatchLeaseUntil: '2000-01-01 00:00:00.000' };
+    sessionMapper.selectByPhase.mockResolvedValue([expired]);
+    sessionMapper.selectById.mockResolvedValue(expired);
+    await runner.run();
+    await Promise.all(pending);
+    expect(harnessService.execute).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('CrashRecoveryRunner.createExtraListeners', () => {
   it('composesExtraListenerWithWsListener', async () => {
@@ -1239,5 +1292,185 @@ describe('CrashRecoveryRunner orphan sweep', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('CrashRecoveryRunner.recoverFailedSessions', () => {
+  /** 批量恢复专用 harness：executor 只收集任务不执行（手动放跑），便于构造提交窗口内的并发场景。 */
+  function makeFailedRunner(options: {
+    phase?: string;
+    executionMode?: string;
+    extra?: (sessionId: number, userId: number | null, executionId: string) => Promise<RecoveryExtraListener | null>;
+    isSessionLocallyActive?: (sessionId: number) => boolean;
+    submitThrows?: Error;
+  } = {}) {
+    const session = {
+      id: 7, userId: 42, sessionType: 'NORMAL', phase: options.phase ?? 'FAILED',
+      executionMode: options.executionMode ?? 'CLOUD', modelId: null,
+      lastRuntimeUserId: 67,
+    };
+    const sessionMapper = {
+      selectByPhase: vi.fn().mockResolvedValue([]),
+      selectById: vi.fn().mockResolvedValue(session),
+    };
+    const sessionService = {
+      cleanupIncompleteTail: vi.fn().mockResolvedValue(0),
+      updatePhase: vi.fn().mockResolvedValue(undefined),
+      getMessages: vi.fn().mockResolvedValue([]),
+      extractVisibleText: (content: string | null) => content,
+    };
+    const taskTerminalService = { finishExecution: vi.fn().mockResolvedValue(undefined) };
+    const harnessService = { execute: vi.fn().mockResolvedValue(undefined) };
+    const agentLoop = {
+      registerCancelFlag: vi.fn().mockReturnValue({ get: () => false, set: () => undefined }),
+      removeCancelFlag: vi.fn(),
+    };
+    const registry = { send: vi.fn() };
+    const onExecutionFinished = vi.fn().mockResolvedValue(undefined);
+    const submitted: Array<() => Promise<void>> = [];
+    const agentExecutor = options.submitThrows != null
+      ? { submit: vi.fn(() => { throw options.submitThrows; }) }
+      : { submit: vi.fn((fn: () => Promise<void>) => { submitted.push(fn); }) };
+    const runner = new CrashRecoveryRunner(
+      sessionMapper as never,
+      sessionService as never,
+      taskTerminalService as never,
+      harnessService as never,
+      agentLoop as never,
+      registry as never,
+      {} as never,
+      { clear: vi.fn() } as never,
+      { selectBySessionId: vi.fn().mockResolvedValue([]) } as never,
+      { selectById: vi.fn().mockResolvedValue(null), selectDefault: vi.fn().mockResolvedValue(null) } as never,
+      '/tmp/mao-crash-recovery-spec-runtime-missing',
+      agentExecutor,
+      onExecutionFinished,
+      undefined,
+      options.extra,
+      options.isSessionLocallyActive,
+    );
+    return { runner, sessionMapper, harnessService, taskTerminalService, onExecutionFinished, submitted, agentExecutor };
+  }
+
+  it('acceptsFailedSessionAndRunsRecovery', async () => {
+    const { runner, submitted, harnessService, onExecutionFinished } = makeFailedRunner();
+    const result = await runner.recoverFailedSessions([7]);
+    expect(result).toEqual({ accepted: [7], skipped: [] });
+    expect(harnessService.execute).not.toHaveBeenCalled();
+    await Promise.all(submitted.map((fn) => fn()));
+    expect(harnessService.execute).toHaveBeenCalled();
+    expect(onExecutionFinished).toHaveBeenCalledWith(7, 42, 'COMPLETED');
+  });
+
+  it('skipsWhenPhaseRecheckShowsRunning', async () => {
+    const { runner, submitted } = makeFailedRunner({ phase: 'RUNNING' });
+    const result = await runner.recoverFailedSessions([7]);
+    expect(result).toEqual({ accepted: [], skipped: [{ id: 7, reason: 'NOT_FAILED' }] });
+    expect(submitted).toHaveLength(0);
+  });
+
+  it('skips reserved sessions before submit and suppresses callbacks when a wake wins after submit', async () => {
+    const { runner, sessionMapper, submitted, onExecutionFinished, harnessService } = makeFailedRunner();
+    const onSessionFinished = vi.fn();
+    const wake = { id: 7, userId: 42, phase: 'RUNNING', dispatchKind: 'RESULT_WAKE' };
+    sessionMapper.selectById.mockResolvedValueOnce({ ...wake, phase: 'FAILED' });
+    const skipped = await runner.recoverFailedSessions([7]);
+    expect(skipped.skipped).toEqual([{ id: 7, reason: 'ALREADY_RUNNING' }]);
+    expect(submitted).toHaveLength(0);
+
+    await runner.recoverFailedSessions([7], { onSessionFinished });
+    sessionMapper.selectById.mockResolvedValueOnce(wake);
+    await submitted[0]();
+    expect(harnessService.execute).not.toHaveBeenCalled();
+    expect(onExecutionFinished).not.toHaveBeenCalled();
+    expect(onSessionFinished).not.toHaveBeenCalled();
+  });
+
+  it('skipsLocalModeAndLocallyActiveSessions', async () => {
+    const localMode = await makeFailedRunner({ executionMode: 'LOCAL' }).runner.recoverFailedSessions([7]);
+    expect(localMode.skipped).toEqual([{ id: 7, reason: 'LOCAL_MODE' }]);
+
+    const busy = await makeFailedRunner({ isSessionLocallyActive: () => true }).runner.recoverFailedSessions([7]);
+    expect(busy.skipped).toEqual([{ id: 7, reason: 'ALREADY_RUNNING' }]);
+  });
+
+  it('skipsSecondSubmitWhileFirstStillQueuedAndDedupesWithinRequest', async () => {
+    const { runner, submitted } = makeFailedRunner();
+    const first = await runner.recoverFailedSessions([7]);
+    expect(first.accepted).toEqual([7]);
+    // 第一批已提交、尚未开跑：recovering Set 兜住提交窗口内的二次提交（§4.7 L3）
+    const second = await runner.recoverFailedSessions([7]);
+    expect(second.accepted).toEqual([]);
+    expect(second.skipped).toEqual([{ id: 7, reason: 'RECOVERING' }]);
+    expect(submitted).toHaveLength(1);
+    // 开跑并结束（claim 释放）后可再次受理
+    await Promise.all(submitted.map((fn) => fn()));
+    // 同请求内重复 id 只提交一次
+    const third = await runner.recoverFailedSessions([7, 7]);
+    expect(third.accepted).toEqual([7]);
+    expect(submitted).toHaveLength(2);
+    await Promise.all(submitted.map((fn) => fn()));
+  });
+
+  it('mapsExecutorRejectionToExecutorBusyAndReleasesClaim', async () => {
+    const { runner } = makeFailedRunner({
+      submitThrows: new AgentExecutorRejectedError(4, 8, 4, 8),
+    });
+    const result = await runner.recoverFailedSessions([7]);
+    expect(result.accepted).toEqual([]);
+    expect(result.skipped).toEqual([{ id: 7, reason: 'EXECUTOR_BUSY' }]);
+  });
+
+  it('rejectsConcurrentDuplicateSubmitsAcrossAwaitGap', async () => {
+    // 并发回归：recovering 检查与占位之间隔着 selectById 的 await——两笔并发请求若都
+    // 在对方 add 前通过 has 检查，同一会话会被提交两次（执行池多 worker 下双跑）。
+    const { runner, sessionMapper, submitted } = makeFailedRunner();
+    let resolveSelect!: (session: typeof session) => void;
+    type SessionRow = { id: number; userId: number; sessionType: string; phase: string; executionMode: string; modelId: null; lastRuntimeUserId: number };
+    const session: SessionRow = {
+      id: 7, userId: 42, sessionType: 'NORMAL', phase: 'FAILED',
+      executionMode: 'CLOUD', modelId: null, lastRuntimeUserId: 67,
+    };
+    (sessionMapper.selectById as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<SessionRow>((resolve) => { resolveSelect = resolve; }),
+    );
+    const first = runner.recoverFailedSessions([7]);
+    // 让 first 通过 has 检查、占位并挂起在 selectById 上
+    await Promise.resolve();
+    const second = await runner.recoverFailedSessions([7]);
+    expect(second.accepted).toEqual([]);
+    expect(second.skipped).toEqual([{ id: 7, reason: 'RECOVERING' }]);
+    resolveSelect(session);
+    const firstResult = await first;
+    expect(firstResult.accepted).toEqual([7]);
+    expect(submitted).toHaveLength(1);
+    await Promise.all(submitted.map((fn) => fn()));
+  });
+
+  it('reportsOutcomeToOnSessionFinishedWithoutCard', async () => {
+    const onSessionFinished = vi.fn().mockResolvedValue(undefined);
+    const { runner, submitted } = makeFailedRunner();
+    await runner.recoverFailedSessions([7], { onSessionFinished });
+    await Promise.all(submitted.map((fn) => fn()));
+    expect(onSessionFinished).toHaveBeenCalledWith(7, { phase: 'COMPLETED', hadProgressCard: false });
+  });
+
+  it('reportsHadProgressCardWhenExtraListenersAttached', async () => {
+    const onSessionFinished = vi.fn().mockResolvedValue(undefined);
+    const extra: RecoveryExtraListener = { onContentDelta: () => {} };
+    const { runner, submitted } = makeFailedRunner({ extra: async () => extra });
+    await runner.recoverFailedSessions([7], { onSessionFinished });
+    await Promise.all(submitted.map((fn) => fn()));
+    expect(onSessionFinished).toHaveBeenCalledWith(7, { phase: 'COMPLETED', hadProgressCard: true });
+  });
+
+  it('releasesClaimAfterRunSoFailedSessionCanBeRecoveredAgain', async () => {
+    const { runner, submitted } = makeFailedRunner();
+    const first = await runner.recoverFailedSessions([7]);
+    expect(first.accepted).toEqual([7]);
+    await Promise.all(submitted.map((fn) => fn()));
+    const second = await runner.recoverFailedSessions([7]);
+    expect(second.accepted).toEqual([7]);
+    await Promise.all(submitted.map((fn) => fn()));
   });
 });

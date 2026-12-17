@@ -12,6 +12,7 @@ import type { BackgroundTaskManager } from './harness/core/background-task-manag
 import type { RuntimeDataResolver } from './harness/runtime/runtime-data-resolver.js';
 import type { ModelService } from './model/model.service.js';
 import type { SystemSettingService } from './settings/settings.service.js';
+import type { UserAgentModelService } from './model/user-agent-model.service.js';
 import type { FeishuMessageService } from './feishu/message.service.js';
 import type { MysqlFeishuMessageRepository } from './feishu/message.repository.js';
 import type { DockerSendBytesBridge } from './harness/container/read-bytes-bridge.js';
@@ -110,6 +111,7 @@ export interface HarnessEngineDeps {
   larkUatInjector: any;
   settingService: SystemSettingService;
   activityService: ActivityService;
+  userAgentModelService?: UserAgentModelService | null;
   runtimeResolver: RuntimeDataResolver;
   modelService: ModelService;
   wechatBridges: any;
@@ -383,6 +385,8 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     cfg.app.harness.runtimeIdentityMode,
     d.settingService,
     d.agentReportService ?? null,
+    // 用户级 Agent 模型偏好（2026-12-15）：buildContext 仅在 session.model_id 为空时兜底。
+    d.userAgentModelService ?? null,
   );
   d.holder.harness = harness;
 

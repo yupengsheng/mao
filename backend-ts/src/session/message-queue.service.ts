@@ -1,5 +1,52 @@
 import type { MessageQueue, MessageQueueSource } from './types.js';
 import type { MessageQueueRepository } from './message-queue.repository.js';
+import { OPEN_RUN_MESSAGE_MAX_LENGTH } from '../common/limits.js';
+
+/**
+ * 哨兵排队消息的入队模式（技术方案 2026-12-15 §4.1）：
+ * - always：命中可合并队尾就追加，否则插入新的一条；
+ * - onlyIfMatching：只在命中可合并队尾时写入，否则不写任何数据（空闲探测用）。
+ */
+export type SignalEnqueueMode = 'always' | 'onlyIfMatching';
+export type SignalEnqueueOutcome = 'merged' | 'inserted' | 'miss';
+
+export interface SignalQueueInput {
+  sessionId: number;
+  userId: number;
+  content: string;
+  /** 稳定的哨兵主键：同名、同模板、同 Agent 都不能代替它 */
+  watcherId: number;
+  /** 本次触发时间（上海时间、秒精度），仅在合并时作为正文时间头 */
+  triggeredAt: string;
+}
+
+/** 合并后的段首时间头：单条排队保持原文，第一次合并才把两段时间都写进正文。 */
+export function signalTriggerHeader(triggeredAt: string): string {
+  return `--- 哨兵触发 ${triggeredAt} ---`;
+}
+
+/** 队尾是否可与本次触发合并：同用户、同会话、同哨兵的 SIGNAL 纯文本且仍在排队。 */
+function isMergeableSignalTail(tail: MessageQueue, input: SignalQueueInput): boolean {
+  return tail.status === 'PENDING'
+    && tail.sourceType === 'SIGNAL'
+    && tail.signalWatcherId != null
+    && tail.signalWatcherId === input.watcherId
+    && tail.userId != null
+    && tail.userId === input.userId
+    && (tail.images == null || tail.images === '');
+}
+
+/**
+ * 构造追加后的候选正文（技术方案 2026-12-15 §3.2）：首条只在第一次合并时补时间头，
+ * 之后每次追加「空行 + 时间头 + 完整 prompt」；不重排、不去重、不做摘要。
+ */
+export function mergeSignalPrompt(tail: MessageQueue, triggeredAt: string, prompt: string): string {
+  const existing = tail.content ?? '';
+  const head = tail.signalSingleTriggeredAt != null
+    ? `${signalTriggerHeader(tail.signalSingleTriggeredAt)}\n${existing}`
+    : existing;
+  return `${head}\n\n${signalTriggerHeader(triggeredAt)}\n${prompt}`;
+}
 export class MessageQueueService {
   constructor(private readonly repo: MessageQueueRepository) {}
 
@@ -17,6 +64,8 @@ export class MessageQueueService {
   ): Promise<MessageQueue> {
     // 事务 + FOR UPDATE 锁住队尾，避免并发 enqueue 读到相同 max(sort_order) 产生重复排序值
     return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(sessionId)) throw new Error('会话不存在');
+      await tx.bumpRevision(sessionId);
       const last = await tx.findLastPendingForUpdate(sessionId);
       const maxOrder = last?.sortOrder ?? 0;
       const item: MessageQueue = {
@@ -39,6 +88,50 @@ export class MessageQueueService {
     });
   }
 
+  /**
+   * 哨兵触发入队（技术方案 2026-12-15 §4.1）：同一事务内锁会话、锁队尾，决定「追加到
+   * 队尾」还是「另插一条」。锁序与出队/删除/拖动一致；锁内不发 WS、不调用 Agent。
+   * 返回 merged/inserted 时数据已提交，调用方提交后再刷新队列；miss 表示未写入任何数据。
+   */
+  async enqueueSignal(input: SignalQueueInput, mode: SignalEnqueueMode): Promise<SignalEnqueueOutcome> {
+    return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(input.sessionId)) throw new Error('会话不存在');
+      const tail = await tx.findLastPendingForUpdate(input.sessionId);
+      if (tail != null && isMergeableSignalTail(tail, input)) {
+        const merged = mergeSignalPrompt(tail, input.triggeredAt, input.content);
+        // 用最终拼好的字符串判长：含首段时间头、分隔线与换行；等于上限可合并。
+        if (merged.length <= OPEN_RUN_MESSAGE_MAX_LENGTH) {
+          const affected = await tx.updateSignalContent(
+            tail.id!, input.sessionId, input.userId, input.watcherId, merged, null,
+          );
+          // 条件更新被并发认领/删除挡下时受影响行数为 0：回滚本次触发，不盲目再插一条。
+          if (affected !== 1) throw new Error('队列消息已被消费或删除');
+          await tx.bumpRevision(input.sessionId);
+          return 'merged';
+        }
+      } else if (mode === 'onlyIfMatching') {
+        return 'miss';
+      }
+      // 队列仍按 max(sort_order)+1 追加，与通用 enqueue 同口径。
+      await tx.insert({
+        sessionId: input.sessionId,
+        userId: input.userId,
+        content: input.content,
+        images: null,
+        sortOrder: (tail?.sortOrder ?? 0) + 1,
+        status: 'PENDING',
+        scheduledTaskId: null,
+        sourceType: 'SIGNAL',
+        openTriggerId: null,
+        openCallLogId: null,
+        signalWatcherId: input.watcherId,
+        signalSingleTriggeredAt: input.triggeredAt,
+      });
+      await tx.bumpRevision(input.sessionId);
+      return 'inserted';
+    });
+  }
+
   /** 将消息插回队头（用于 auto-consume 失败补偿），取队首 order-1 保证排在所有现存消息之前。 */
   async enqueueHead(
     sessionId: number,
@@ -51,8 +144,13 @@ export class MessageQueueService {
     openCallLogId?: number | null,
     externalEventId?: string | null,
     externalEventScope?: string | null,
+    // 哨兵身份与单条时间原样回补（技术方案 2026-12-15 §4.2）：回补不重新合并、不重算触发。
+    signalWatcherId?: number | null,
+    signalSingleTriggeredAt?: string | null,
   ): Promise<void> {
     return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(sessionId)) throw new Error('会话不存在');
+      await tx.bumpRevision(sessionId);
       const first = await tx.findFirstPendingForUpdate(sessionId);
       const minOrder = first?.sortOrder ?? 1;
       await tx.insert({
@@ -68,25 +166,80 @@ export class MessageQueueService {
         openCallLogId: openCallLogId ?? null,
         externalEventId: externalEventId ?? null,
         externalEventScope: externalEventScope ?? null,
+        signalWatcherId: signalWatcherId ?? null,
+        signalSingleTriggeredAt: signalSingleTriggeredAt ?? null,
       });
     });
   }
 
-  async dequeue(sessionId: number): Promise<MessageQueue | null> {
-    const head = await this.repo.findHeadPending(sessionId);
-    if (head) {
-      head.status = 'DELETED';
-      await this.repo.updateById(head);
-    }
-    return head;
+  /** 预约成功后再取队头。在同一父锁下复核 run 和队头，竞争失败不能顺带取下一条。 */
+  async dequeue(sessionId: number, reservation?: { runId: string; headId: number }): Promise<MessageQueue | null> {
+    return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(sessionId, reservation?.runId)) return null;
+      const head = await tx.findFirstPendingForUpdate(sessionId);
+      if (!head || (reservation && head.id !== reservation.headId)) return null;
+      if (reservation) await tx.claim(head, reservation.runId);
+      else {
+        head.status = 'DELETED';
+        await tx.updateById(head);
+      }
+      await tx.bumpRevision(sessionId);
+      return head;
+    });
   }
 
-  async delete(queueId: number): Promise<void> {
-    const item = await this.repo.findById(queueId);
-    if (item) {
-      item.status = 'DELETED';
-      await this.repo.updateById(item);
-    }
+  /** 用户删除和手动提升竞争时只允许一个调用方结算这条消息。 */
+  async delete(queueId: number, runId?: string): Promise<boolean> {
+    return this.repo.transaction(async (tx) => {
+      const sessionId = (await tx.findById(queueId))?.sessionId;
+      if (sessionId == null || !await tx.lockSession(sessionId, runId)) return false;
+      const item = await tx.findByIdForUpdate(queueId);
+      if (!item || item.sessionId !== sessionId || item.status !== 'PENDING') return false;
+      if (runId != null) await tx.claim(item, runId);
+      else {
+        item.status = 'DELETED';
+        await tx.updateById(item);
+      }
+      await tx.bumpRevision(sessionId);
+      return true;
+    });
+  }
+
+  /**
+   * 手动发送：锁内取最新正文并认领（技术方案 2026-12-15 §4.2）。预读只用于判断能否发起
+   * 操作；真正交给 Agent 的正文必须来自同一次读取与认领，避免漏掉预读之后提交的追加段。
+   */
+  async takeById(sessionId: number, queueId: number, runId?: string): Promise<MessageQueue | null> {
+    return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(sessionId, runId)) return null;
+      const item = await tx.takeById(sessionId, queueId, runId);
+      if (item == null) return null;
+      await tx.bumpRevision(sessionId);
+      return item;
+    });
+  }
+
+  async saveClaimedMessage(sessionId: number, queueId: number, runId: string, content: unknown) {
+    return this.repo.transaction(async tx => {
+      if (!await tx.lockSession(sessionId, runId)) throw new Error('队列预约已失效');
+      return tx.saveClaimedMessage(sessionId, queueId, runId, content);
+    });
+  }
+
+  async startClaimedMessage(sessionId: number, runId: string): Promise<void> {
+    await this.repo.transaction(async tx => {
+      if (!await tx.lockSession(sessionId, runId)) throw new Error('队列预约已失效');
+      await tx.startClaimedMessage(sessionId, runId);
+    });
+  }
+
+  /** 提交失败时恢复原行与撤销 USER 在同一事务，不以正文或时间推断归属。 */
+  async restore(sessionId: number, queueId: number, runId: string): Promise<void> {
+    await this.repo.transaction(async tx => {
+      if (!await tx.lockSession(sessionId, runId, true)) throw new Error('队列预约已失效');
+      const item = await tx.findByIdForUpdate(queueId);
+      if (item?.sessionId === sessionId && item.status === 'CLAIMED') await tx.recoverClaim(sessionId, runId);
+    });
   }
 
   /** 将消息移动到目标下标（0 = 队首），越界下标收敛到边界，队列规模小可全量重排。 */
@@ -114,6 +267,7 @@ export class MessageQueueService {
       if (located == null || located.sessionId == null) {
         return;
       }
+      if (!await tx.lockSession(located.sessionId)) return;
       const items = await tx.listPendingForUpdate(located.sessionId);
       const from = items.findIndex((item) => item.id === queueId);
       // 不在 pending 集合内：已被消费或删除，静默忽略
@@ -124,6 +278,7 @@ export class MessageQueueService {
       if (from === to) {
         return;
       }
+      await tx.bumpRevision(located.sessionId);
       const [moved] = items.splice(from, 1);
       items.splice(to, 0, moved);
       for (let i = 0; i < items.length; i++) {
@@ -144,7 +299,11 @@ export class MessageQueueService {
   }
 
   clear(sessionId: number): Promise<void> {
-    return this.repo.clearPending(sessionId);
+    return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(sessionId)) return;
+      await tx.clearPending(sessionId);
+      await tx.bumpRevision(sessionId);
+    });
   }
 }
 

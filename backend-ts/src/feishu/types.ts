@@ -147,8 +147,11 @@ export interface FeishuCardActionResponse {
 export interface FeishuTaskQueuePort {
   enqueue(params: { sessionId: number; botId: number; messageId: string; senderOpenId: string; maoUserId: number | null; payload: string }): Promise<number>;
   setCardMessageId(id: number, cardMessageId: string): Promise<void>;
-  claimNext(sessionId: number): Promise<FeishuInboundQueueRow | null>;
-  complete(id: number): Promise<void>;
+  hasMessage?(botId: number, messageId: string): Promise<boolean>;
+  peekNext?(sessionId: number): Promise<{ id: number; rankNo: number } | null>;
+  claimNext(sessionId: number, expectedId?: number): Promise<FeishuInboundQueueRow | null>;
+  /** 执行收尾删行；sessionId 由调用方透传，用于队列变化通知（缺省时回退单查）。 */
+  complete(id: number, sessionId?: number): Promise<void>;
   hasPending(sessionId: number): Promise<boolean>;
 }
 

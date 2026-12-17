@@ -163,6 +163,7 @@
           </div>
         </div>
         <div class="session-item-meta">
+          <span v-if="dispatchLabel(session)" class="session-dispatch-label">{{ dispatchLabel(session) }}</span>
           <span v-if="session.running || session.treeRunning || hasActiveSideTask(session.id)" class="session-spinner"></span>
           <span v-if="(session.unread || hasUnreadSideTask(session.id)) && String(session.id) !== String(activeSessionId)" class="session-unread-dot"></span>
           <span class="session-elapsed">{{ formatElapsed(session) }}</span>
@@ -301,6 +302,7 @@ const props = defineProps<{
   onEditBlur: () => void
   hasActiveSideTask: (sessionId: string) => boolean
   hasUnreadSideTask: (sessionId: string) => boolean
+  dispatchLabel: (session: Session) => string
   formatElapsed: (session: Session) => string
   confirmDelete: (e: MouseEvent, sessionId: string) => void
   cancelDelete: (e?: MouseEvent) => void

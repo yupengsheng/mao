@@ -1,3 +1,4 @@
+import { sessionDispatch } from '../session/session-dispatch-coordinator.js';
 import type { ContentPart, Message, Session } from '../domain/types.js';
 import { isActivePhase } from '../session/session-vo.js';
 import { channelAssistantReply } from '../session/util/citation-markers.js';
@@ -167,9 +168,11 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
       return { text: '抱歉，处理您的消息时出现了错误，请稍后再试。' };
     }
     const sessionId = session.id!;
-    bindWeixinSessionPeer(sessionId, context.fromUserId);
-    const generation = this.nextGeneration(sessionId);
-    this.abortRunningExecution(sessionId, userId);
+    const dispatch = sessionDispatch();
+    if (!dispatch) bindWeixinSessionPeer(sessionId, context.fromUserId);
+    // 协调器在场时普通新消息不能取消其他入口（包括结果唤醒）的有效 run。
+    const generation = dispatch == null ? this.nextGeneration(sessionId) : null;
+    if (dispatch == null) this.abortRunningExecution(sessionId, userId);
 
     const downloadErrors = context.fileDownloadErrors ?? [];
     const files = context.files ?? [];
@@ -191,18 +194,37 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     }
 
     const messageContent = await this.buildMessageContent(context, savedFilePaths, savedImagePaths, session.workspace ?? null);
-    let savedMessage: Message;
+    const runId = await dispatch?.tryStart(sessionId, 'FRESH_USER');
+    if (runId === null) return { text: '当前会话仍在执行，请稍后再发。' };
+    const state: { phase: 'RELEASED' | 'COMPLETED' | 'CANCELLED' | 'FAILED' } = { phase: 'RELEASED' };
     try {
-      savedMessage = await this.deps.sessionService!.saveMessage(sessionId, 'USER', messageContent, null, null, null, 0, null);
-    } catch (e) {
-      console.error(`保存微信用户消息失败, sessionId=${sessionId}`, e);
-      return { text: '抱歉，处理您的消息时出现了错误，请稍后再试。' };
+      // 拒绝的消息不能覆盖正在运行的会话的微信收件人。
+      if (dispatch) bindWeixinSessionPeer(sessionId, context.fromUserId);
+      const current = generation ?? this.nextGeneration(sessionId);
+      let savedMessage: Message;
+      try {
+        savedMessage = await this.deps.sessionService!.saveMessage(sessionId, 'USER', messageContent, null, null, null, 0, null);
+      } catch (e) {
+        console.error(`保存微信用户消息失败, sessionId=${sessionId}`, e);
+        return { text: '抱歉，处理您的消息时出现了错误，请稍后再试。' };
+      }
+      this.deps.registry?.send(userId, wsEvent('user_message_saved', sessionId, this.buildRemoteUserMessageEvent(savedMessage, messageContent)));
+      const executionId = await this.deps.harnessService!.prepareMessage(sessionId, messageContent);
+      return await new Promise<WeixinReply | null>((resolve, reject) => {
+        this.agentExecutor(async () => {
+          try {
+            resolve(await this.runAgent(session, userId, current, executionId, savedMessage.id ?? null, state));
+          } catch (e) { reject(e); }
+        });
+      });
+    } finally {
+      if (runId != null) await dispatch!.finish(sessionId, runId, state.phase);
+      if ((state.phase === 'COMPLETED' || state.phase === 'CANCELLED') && !this.stopped) {
+        try {
+          if (!dispatch || await dispatch.canAutoDrain(sessionId)) this.relayPlatformQueues(sessionId);
+        } catch (error) { console.warn(`微信接力判定失败, sessionId=${sessionId}`, error); }
+      }
     }
-    this.deps.registry?.send(userId, wsEvent('user_message_saved', sessionId, this.buildRemoteUserMessageEvent(savedMessage, messageContent)));
-    const executionId = await this.deps.harnessService!.prepareMessage(sessionId, messageContent);
-    return new Promise<WeixinReply | null>((resolve) => {
-      this.agentExecutor(() => this.runAgent(session, userId, generation, executionId, savedMessage.id ?? null, resolve));
-    });
   }
 
   private async runAgent(
@@ -211,39 +233,32 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     generation: number,
     executionId: string,
     savedMessageId: number | null,
-    resolve: (reply: WeixinReply | null) => void,
-  ): Promise<void> {
+    state: { phase: 'RELEASED' | 'COMPLETED' | 'CANCELLED' | 'FAILED' },
+  ): Promise<WeixinReply | null> {
     const sessionId = session.id!;
-    // 平台队列接力：只在成功/取消终态后置位，等会话锁与执行旗标都释放后再接力——
-    // 否则 WS 侧跨通道忙检查（hasRunningSession 基于 cancelFlags）会挡住自己的接力请求。
-    let shouldRelayQueue = false;
-    await this.withSessionLock(sessionId, async () => {
+    return this.withSessionLock(sessionId, async () => {
       if (this.stopped || !this.isCurrentGeneration(sessionId, generation)) {
         console.info(`微信消息已被更新消息取代, sessionId=${sessionId}, gen=${generation}`);
         // 本条消息已被更新的消息取代且不会被执行：回滚刚落库的 USER 消息，
         // 否则历史中留下没有回复的孤立 USER，持续污染后续 LLM 上下文。
         await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-        resolve(null);
-        return;
+        return null;
       }
       const released = await this.waitForForeignLoop(sessionId);
       if (this.stopped || !this.isCurrentGeneration(sessionId, generation)) {
         await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-        resolve(null);
-        return;
+        return null;
       }
       if (!released) {
         console.warn(`微信消息放弃执行：桌面端循环未在等待期内结束, sessionId=${sessionId}`);
         await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-        resolve({ text: '当前会话仍在执行，请稍后再发。' });
-        return;
+        return { text: '当前会话仍在执行，请稍后再发。' };
       }
       // 同步复检 WS 占位（同飞书/钉钉）：waitForForeignLoop 最后一个 await 之后、注册旗标之前，
       // 关闭「WS 消费刚占位、phase/旗标尚未就绪」的窗口。
       if (this.isSessionExecuting?.(sessionId) === true) {
         await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-        resolve({ text: '当前会话仍在执行，请稍后再发。' });
-        return;
+        return { text: '当前会话仍在执行，请稍后再发。' };
       }
       // 门禁先于阶段写入与 AgentLoop 启动：拿不到归属就不能进入 RUNNING。
       let lease: LeaseHandle | null = null;
@@ -254,15 +269,13 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
           : { duplicate: false, lease: null };
         if (begun.duplicate) {
           await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-          resolve(null);
-          return;
+          return null;
         }
         lease = begun.lease;
       } catch (e) {
         console.warn(`微信消息执行门禁失败, sessionId=${sessionId}`, e);
         await this.rollbackSupersededUserMessage(sessionId, savedMessageId);
-        resolve({ text: '当前会话不可执行，请稍后再试。' });
-        return;
+        return { text: '当前会话不可执行，请稍后再试。' };
       }
       const cancelFlag = this.deps.agentLoop!.registerCancelFlag(sessionId);
       this.cancelFlags.set(sessionId, cancelFlag);
@@ -285,6 +298,7 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
           executionId,
           await this.resolveSupportsVision(session),
         );
+        state.phase = 'FAILED';
         if (lease == null) await this.deps.harnessService!.execute(sessionId, null, listener, cancelFlag, null);
         else await this.deps.harnessService!.execute(sessionId, null, listener, cancelFlag, null, lease);
         if (cancelFlag.get() || !this.isCurrentGeneration(sessionId, generation)) {
@@ -292,16 +306,15 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
           await this.finishCancelledSession(sessionId, userId, executionId, lease);
           // 会话已空闲：置接力标记，锁与旗标释放后消费平台排队消息
           // （定时任务/Webhook/插队），否则「会话忙时入队、之后只有微信执行」的消息会永远停在 QUEUED。
-          shouldRelayQueue = true;
-          resolve(null);
-          return;
+          state.phase = 'CANCELLED';
+          return null;
         }
         await this.deps.taskTerminalService!.finishExecution(
           sessionId, userId, 'COMPLETED', executionId, undefined, undefined, lease,
         );
-        shouldRelayQueue = true;
         const messages = await this.deps.sessionService!.getMessages(sessionId);
-        resolve({ text: this.getLatestAssistantReply(messages) });
+        state.phase = 'COMPLETED';
+        return { text: this.getLatestAssistantReply(messages) };
       } catch (e) {
         if (cancelFlag.get() || !this.isCurrentGeneration(sessionId, generation)) {
           console.info(`微信 Agent 执行异常但已取消, sessionId=${sessionId}, gen=${generation}`);
@@ -310,9 +323,8 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
           } catch {
             await this.deps.taskTerminalService?.releaseExecutionLease?.(lease).catch(() => undefined);
           }
-          shouldRelayQueue = true;
-          resolve(null);
-          return;
+          state.phase = 'CANCELLED';
+          return null;
         }
         console.error(`处理微信消息失败, sessionId=${sessionId}`, e);
         try {
@@ -329,7 +341,7 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
         } catch {
           await this.deps.taskTerminalService?.releaseExecutionLease?.(lease).catch(() => undefined);
         }
-        resolve({ text: '抱歉，处理您的消息时出现了错误，请稍后再试。' });
+        return { text: '抱歉，处理您的消息时出现了错误，请稍后再试。' };
       } finally {
         if (this.cancelFlags.get(sessionId) === cancelFlag) {
           this.cancelFlags.delete(sessionId);
@@ -339,8 +351,6 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
         this.releaseOwnLoopFlag(sessionId, cancelFlag);
       }
     });
-    // 锁与执行旗标均已释放：此刻接力，WS 侧的跨通道忙检查不会挡住自己。
-    if (shouldRelayQueue && !this.stopped) this.relayPlatformQueues(sessionId);
   }
 
   private abortRunningExecution(sessionId: number, userId: number): void {
@@ -374,6 +384,7 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     const foreign = loop.getCancelFlag(sessionId);
     if (foreign === own && foreign != null) return true;
     if (foreign != null) {
+      if (sessionDispatch()) return false;
       foreign.set(true);
       loop.requestCancel?.(sessionId);
     }
@@ -492,7 +503,7 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     return this.generations.get(sessionId) === generation;
   }
 
-  private async withSessionLock(sessionId: number, fn: () => Promise<void>): Promise<void> {
+  private async withSessionLock<T>(sessionId: number, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionLocks.get(sessionId) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((r) => { release = r; });
@@ -502,7 +513,7 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     this.sessionLocks.set(sessionId, chained);
     await prev;
     try {
-      await fn();
+      return await fn();
     } finally {
       release();
       if (this.sessionLocks.get(sessionId) === chained) this.sessionLocks.delete(sessionId);

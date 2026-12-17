@@ -60,14 +60,16 @@ describe('StreamingWsHandler', () => {
     getLastUserMessage: vi.fn(async () => message(3, 'USER')),
     deleteMessageById: vi.fn(async () => undefined),
     claimTargetDevice: vi.fn(async () => null),
+    updateLocalSkillsDir: vi.fn(),
   };
   const taskTerminalService = {
     finishExecution: vi.fn(),
     beginExecution: vi.fn(async () => ({ duplicate: false, lease: null })),
   };
   const onScheduledTaskQueueConsumed = vi.fn(async () => undefined);
+  const userAgentModelService = { resolveForUser: vi.fn(async () => null) };
   const messageQueueService = {
-    listPending: vi.fn(async () => []), enqueue: vi.fn(), dequeue: vi.fn(), getById: vi.fn(),
+    listPending: vi.fn(async () => []), enqueue: vi.fn(), dequeue: vi.fn(), getById: vi.fn(), takeById: vi.fn(async () => null),
     delete: vi.fn(), moveToIndex: vi.fn(), enqueueHead: vi.fn(async () => undefined),
   };
   const localToolSessionRegistry = {
@@ -90,7 +92,7 @@ describe('StreamingWsHandler', () => {
   const agentLoop = {
     registerCancelFlag: vi.fn(() => { let v = false; return { get: () => v, set: (n: boolean) => { v = n; } }; }),
     removeCancelFlag: vi.fn(), requestCancel: vi.fn(),
-    getCancelFlag: vi.fn(() => undefined),
+    getCancelFlag: vi.fn((): { get(): boolean; set(v: boolean): void } | undefined => undefined),
   };
   const shellSessionManager = { closeByConversation: vi.fn() };
   const skillSyncService = { syncToSession: vi.fn(), getRemovedSkillNames: vi.fn(() => []) };
@@ -110,13 +112,455 @@ describe('StreamingWsHandler', () => {
 
   const handler = new StreamingWsHandler({
     registry, titleService, harnessService, sessionService, taskTerminalService, messageQueueService,
-    onScheduledTaskQueueConsumed,
+    userAgentModelService, onScheduledTaskQueueConsumed,
     localToolSessionRegistry, askUserQuestionsRegistry, embedPageToolRegistry, treeSignalPublisher, approvalRegistry, activityService,
     activityHeartbeat, sessionTodoMapper, agentLoop, shellSessionManager, skillSyncService,
     localSkillRegistry, localAgentsMdRegistry, mcpSyncService, mcpClientManager, agentMapper,
     llmModelMapper, jwtService, agentExecutor: (fn) => executor.submit(fn), mcpSyncTimeoutSeconds: 60,
     compactionSignalBus,
   } as unknown as WsHandlerDeps);
+
+describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () => {
+  it('推送完整快照；失败只记日志不外抛', async () => {
+    await handler.refreshQueue(11, 7);
+    expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({ type: 'queue_updated', sessionId: 11 }));
+
+    messageQueueService.listPending.mockRejectedValueOnce(new Error('db down'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(handler.refreshQueue(11, 7)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('sessionId=11'));
+    } finally { warn.mockRestore(); }
+  });
+
+  it('并发刷新同一会话按提交顺序执行，不并发写快照', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    messageQueueService.listPending.mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      return [];
+    });
+    await Promise.all([handler.refreshQueue(11, 7), handler.refreshQueue(11, 7)]);
+    expect(maxInFlight).toBe(1);
+  });
+});
+
+  describe('后台子代理会话调度', () => {
+    const snapshot = { sessionId: 11, revision: 37, mainState: 'IDLE', activeChildren: 2,
+      unhandledResults: 0, queuePausedReason: 'CHILDREN_ACTIVE', queuedCount: 1, canSendNow: true, canStopTask: true };
+    const row = { id: 23, status: 'PENDING', sessionId: 11, userId: 7, content: '旧任务', scheduledTaskId: 8 };
+    function setup(side?: Session) {
+      vi.clearAllMocks();
+      executor.tasks.length = 0;
+      registry.getUserId.mockReturnValue(7);
+      sessionService.getSession.mockResolvedValue(session('CLOUD', 'COMPLETED'));
+      sessionService.saveMessage.mockResolvedValue(message(99, 'USER'));
+      harnessService.executeFromEvent.mockResolvedValue(undefined);
+      const dispatch = {
+        tryStart: vi.fn(async (_sid: number, kind: string): Promise<string | null> => kind === 'AUTO_DRAIN' ? null : 'r1'),
+        isReserved: vi.fn(async () => false),
+        finish: vi.fn(async (_sid: number, _runId: string, _outcome: string) => undefined), canAutoDrain: vi.fn(async () => false),
+        snapshot: vi.fn(async (): Promise<Record<string, unknown>> => snapshot),
+      };
+      const queue = { ...messageQueueService, listPending: vi.fn(async () => [row]), getById: vi.fn(async () => row),
+        dequeue: vi.fn(async () => row), takeById: vi.fn(async () => ({ ...row, status: 'CLAIMED' })), delete: vi.fn(async () => true), restore: vi.fn(),
+        saveClaimedMessage: vi.fn(async () => ({ id: 99 })), startClaimedMessage: vi.fn(async () => undefined) };
+      const manager = { cancelAllForParent: vi.fn(), cancelForChild: vi.fn(async () => true) };
+      const agentExecutor = vi.fn((fn: () => Promise<void>) => executor.submit(fn));
+      const h = new StreamingWsHandler({
+        registry, titleService, harnessService,
+        sessionService: side ? { ...sessionService, updatePhase: async (_id: number, phase: string) => { side.phase = phase; } } : sessionService,
+        taskTerminalService: side ? { finishExecution: async (_id: number, _uid: number, phase: string) => { side.phase = phase; } } : taskTerminalService,
+        messageQueueService: queue,
+        localToolSessionRegistry, askUserQuestionsRegistry, embedPageToolRegistry, treeSignalPublisher, approvalRegistry,
+        activityService, activityHeartbeat, sessionTodoMapper, agentLoop, shellSessionManager, skillSyncService,
+        localSkillRegistry, localAgentsMdRegistry, mcpSyncService, mcpClientManager, agentMapper, llmModelMapper,
+        jwtService, agentExecutor, onScheduledTaskQueueConsumed, dispatch, backgroundSubagentManager: manager,
+      } as unknown as WsHandlerDeps);
+      const send = (type: string, data = {}) => h.handleTextMessage(ws, JSON.stringify({ type, sessionId: 11, data }));
+      return { h, dispatch, queue, send, manager, agentExecutor };
+    }
+
+    function setupSide() {
+      const side: Session = { ...session('CLOUD', 'IDLE'), id: 13, sessionType: 'SIDE_TASK' };
+      const ctx = setup(side);
+      const { h, dispatch, queue } = ctx;
+      queue.listPending.mockResolvedValue([]);
+      sessionService.save.mockImplementationOnce(async (s: Session) => { s.id = 13; });
+      sessionService.getSession.mockImplementation(async (id: number) => id === 13 ? side : session('CLOUD', 'IDLE'));
+      // 模拟协调器的 notify 回调；只有执行权已归还且相位已收尾，快照才会空闲。
+      let reserved = false;
+      let revision = 0;
+      dispatch.snapshot.mockImplementation(async () => {
+        const busy = reserved || side.phase === 'RUNNING';
+        return { ...snapshot, sessionId: 13, revision: ++revision, activeChildren: 0, queuedCount: 0,
+          mainState: busy ? 'RUNNING' : 'IDLE', canSendNow: !busy, canStopTask: busy, queuePausedReason: null };
+      });
+      dispatch.tryStart.mockImplementation(async sid => {
+        if (reserved) return null;
+        reserved = true;
+        await h.broadcastDispatch(sid);
+        return 'side-run';
+      });
+      dispatch.finish.mockImplementation(async (sid, runId) => {
+        if (runId === 'side-run') reserved = false;
+        await h.broadcastDispatch(sid);
+      });
+      const create = () => ctx.send('create_side_session', { content: '首问', contextMode: 'fork' });
+      const sendSide = (type: string, data = {}) => h.handleTextMessage(ws, JSON.stringify({ type, sessionId: 13, sideSessionId: 13, data }));
+      const lastDispatch = () => registry.send.mock.calls.map(([, e]) => e as WsEvent)
+        .filter(e => e.sessionId === 13 && e.type === 'session_dispatch_updated').at(-1)?.data;
+      return { ...ctx, create, sendSide, lastDispatch };
+    }
+
+    it('边路首轮运行中订阅，空队列完成后推送新版 IDLE，下一条消息直接启动', async () => {
+      const { h, create, sendSide, lastDispatch, dispatch, queue } = setupSide();
+      harnessService.executeSideFirstMessage.mockImplementationOnce(() => sendSide('subscribe'));
+      await create();
+      expect(dispatch.tryStart).toHaveBeenCalledExactlyOnceWith(13, 'FRESH_USER');
+      expect(lastDispatch()).toMatchObject({ mainState: 'RUNNING', canSendNow: false });
+      await executor.runAll();
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(13, 'side-run', 'COMPLETED');
+      expect(lastDispatch()).toMatchObject({ mainState: 'IDLE', canSendNow: true, revision: 3 });
+      expect(h.hasExecutionClaim(13)).toBe(false);
+      await sendSide('send_message', { content: '追问', eventId: 'next' });
+      expect(queue.enqueue).not.toHaveBeenCalled();
+      expect(executor.tasks).toHaveLength(1);
+      await executor.runAll();
+      expect(harnessService.executeFromEvent).toHaveBeenCalled();
+    });
+
+    it.each(['cancel', 'cancel_side_task'])('边路 Fork 期间 %s 不提前交还执行权，取消后不再执行', async type => {
+      const { h, create, sendSide, lastDispatch, dispatch } = setupSide();
+      harnessService.forkParentMessages.mockImplementationOnce(async () => {
+        await sendSide(type);
+        expect(dispatch.finish).not.toHaveBeenCalled();
+        expect(lastDispatch()).toMatchObject({ mainState: 'RUNNING' });
+      });
+      await create();
+      await executor.runAll();
+      expect(harnessService.executeSideFirstMessage).not.toHaveBeenCalled();
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(13, 'side-run', 'CANCELLED');
+      expect(h.hasExecutionClaim(13)).toBe(false);
+      expect(lastDispatch()).toMatchObject({ mainState: 'IDLE', canSendNow: true });
+    });
+
+    it('边路首轮执行中停止，退出后才释放预约，不接力队列', async () => {
+      const { create, sendSide, lastDispatch, dispatch, queue } = setupSide();
+      let duringCancel: unknown;
+      harnessService.executeSideFirstMessage.mockImplementationOnce(async () => {
+        await sendSide('cancel');
+        duringCancel = lastDispatch();
+      });
+      await create();
+      await executor.runAll();
+      expect(duringCancel).toMatchObject({ mainState: 'RUNNING', canSendNow: false });
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(13, 'side-run', 'CANCELLED');
+      expect(queue.listPending).not.toHaveBeenCalled();
+      expect(lastDispatch()).toMatchObject({ mainState: 'IDLE', canSendNow: true });
+    });
+
+    it('边路预约失败时拒绝创建，不启动或释放其他执行', async () => {
+      const { h, send, dispatch } = setup();
+      sessionService.save.mockImplementationOnce(async (s: Session) => { s.id = 13; });
+      dispatch.tryStart.mockResolvedValueOnce(null);
+      await send('create_side_session', { content: '首问' });
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({
+        type: 'error', sessionId: 11, data: expect.objectContaining({ code: 'side_session_rejected' }),
+      }));
+      expect(sessionService.saveMessage).not.toHaveBeenCalled();
+      expect(h.hasExecutionClaim(13)).toBe(false);
+      expect(dispatch.finish).not.toHaveBeenCalled();
+    });
+
+    it.each(['执行失败', '执行池拒绝', 'Fork 失败'])('边路首轮%s 时归还执行权并恢复可发送', async reason => {
+      const { h, create, lastDispatch, dispatch, agentExecutor } = setupSide();
+      const error = new Error(reason);
+      if (reason === '执行池拒绝') agentExecutor.mockImplementationOnce(() => { throw error; });
+      else if (reason === 'Fork 失败') harnessService.forkParentMessages.mockRejectedValueOnce(error);
+      else harnessService.executeSideFirstMessage.mockRejectedValueOnce(error);
+      await create();
+      await executor.runAll();
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(13, 'side-run', 'FAILED');
+      expect(h.hasExecutionClaim(13)).toBe(false);
+      expect(lastDispatch()).toMatchObject({ mainState: 'IDLE', canSendNow: true });
+    });
+
+    it('订阅校准和队列变更都推送快照；跨用户订阅不得获取快照', async () => {
+      const { send, dispatch } = setup();
+      await send('subscribe');
+      await send('enqueue_message', { content: 'next' });
+      expect(dispatch.snapshot).toHaveBeenCalledTimes(2);
+      expect(registry.send).toHaveBeenCalledWith(7, { type: 'session_dispatch_updated', sessionId: 11, data: snapshot });
+      sessionService.getSession.mockResolvedValueOnce({ ...session('CLOUD', 'IDLE'), userId: 8 });
+      await send('subscribe');
+      expect(dispatch.snapshot).toHaveBeenCalledTimes(2);
+    });
+
+    it('新输入直达，收尾后 AUTO_DRAIN 被拒，旧定时项不动', async () => {
+      const { send, dispatch, queue } = setup();
+      await send('send_message', { content: '不要发布', eventId: 'user' });
+      expect(dispatch.finish).not.toHaveBeenCalled();
+      await executor.runAll();
+      expect(dispatch.tryStart.mock.calls).toEqual([[11, 'FRESH_USER'], [11, 'AUTO_DRAIN']]);
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'r1', 'COMPLETED');
+      expect(queue.dequeue).not.toHaveBeenCalled();
+      expect(onScheduledTaskQueueConsumed).not.toHaveBeenCalled();
+      expect(sessionService.saveMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('抢占失败按忙入队，不能从客户端注入内部占位、来源或回滚 ID', async () => {
+      const { send, dispatch, queue } = setup();
+      dispatch.tryStart.mockResolvedValue(null);
+      await send('send_message', { content: '排队', images: ['x'], executionClaimHeld: true, replaceExecution: true,
+        autoSavedMessageId: 100, kind: 'MANUAL_PROMOTE', runId: 'fake' });
+      expect(dispatch.tryStart).toHaveBeenCalledWith(11, 'FRESH_USER');
+      expect(queue.enqueue).toHaveBeenCalledWith(11, 7, '排队', '["x"]');
+      expect(sessionService.saveMessage).not.toHaveBeenCalled();
+      expect(sessionService.deleteMessageById).not.toHaveBeenCalled();
+      expect(dispatch.finish).not.toHaveBeenCalled();
+    });
+
+    it('空平台队列和查询失败不绕过 IM 接力门槛', async () => {
+      const { h, dispatch, queue } = setup();
+      queue.listPending.mockResolvedValue([]);
+      const relay = vi.fn();
+      h.registerImQueueDrainHandler(relay);
+      await h.autoConsumeQueue(11, 7);
+      dispatch.canAutoDrain.mockRejectedValueOnce(new Error('db'));
+      await h.autoConsumeQueue(11, 7);
+      expect(relay).not.toHaveBeenCalled();
+      dispatch.canAutoDrain.mockResolvedValue(true);
+      await h.autoConsumeQueue(11, 7);
+      expect(relay).toHaveBeenCalledExactlyOnceWith(11);
+    });
+
+    it('空闲显式整体停止也取消子任务，普通空闲 cancel 不清后台', async () => {
+      const { send, manager, dispatch, queue } = setup();
+      await send('cancel');
+      expect(manager.cancelAllForParent).not.toHaveBeenCalled();
+      await send('cancel', { stopTask: true });
+      expect(manager.cancelAllForParent).toHaveBeenCalledExactlyOnceWith(11);
+      expect(dispatch.snapshot).toHaveBeenCalledWith(11);
+      expect(dispatch.tryStart).not.toHaveBeenCalled();
+      expect(queue.dequeue).not.toHaveBeenCalled();
+    });
+
+    it('尚无 flag 的子任务按已鉴权的父子关系持久取消，不整体停止或伪造终态', async () => {
+      const { send, manager, dispatch } = setup();
+      sessionService.getSession.mockResolvedValueOnce({ ...session('CLOUD', 'IDLE'), sessionType: 'SUBAGENT', parentSessionId: 10 });
+      await send('cancel', { parentSessionId: 999, stopTask: true });
+      expect(manager.cancelForChild).toHaveBeenCalledExactlyOnceWith(10, 11);
+      expect(manager.cancelAllForParent).not.toHaveBeenCalled();
+      expect(taskTerminalService.finishExecution).not.toHaveBeenCalled();
+      expect(agentLoop.requestCancel).not.toHaveBeenCalled();
+      expect(dispatch.snapshot).toHaveBeenCalledWith(10);
+    });
+
+    it('子任务已结束或尝试已变更，不能误报取消或中断新尝试', async () => {
+      const { send, manager } = setup();
+      sessionService.getSession.mockResolvedValueOnce({ ...session('CLOUD', 'RUNNING'), sessionType: 'SUBAGENT', parentSessionId: 10 });
+      manager.cancelForChild.mockResolvedValueOnce(false);
+      agentLoop.getCancelFlag.mockReturnValueOnce(agentLoop.registerCancelFlag());
+      await send('cancel');
+      expect(manager.cancelForChild).toHaveBeenCalledExactlyOnceWith(10, 11);
+      expect(agentLoop.requestCancel).not.toHaveBeenCalled();
+      expect(registry.send).not.toHaveBeenCalledWith(7, expect.objectContaining({ type: 'cancelled' }));
+      expect(taskTerminalService.finishExecution).not.toHaveBeenCalled();
+    });
+
+    it('唤醒占位无 WS 簿记，插队打断迟注册的 flag，等待释放事务，不让接力抢先', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, send, manager, dispatch, queue } = setup();
+        dispatch.isReserved.mockResolvedValue(true);
+        await send('insert_message', { queueId: 23 });
+        const promotion = executor.tasks.shift()!();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.isPromotionPending(11)).toBe(true);
+        expect(dispatch.isReserved).toHaveBeenCalledWith(11);
+        expect(agentLoop.requestCancel).not.toHaveBeenCalled();
+        agentLoop.getCancelFlag.mockReturnValueOnce(agentLoop.registerCancelFlag());
+        await vi.advanceTimersByTimeAsync(300);
+        await h.autoConsumeQueue(11, 7);
+        expect(agentLoop.requestCancel).toHaveBeenCalledExactlyOnceWith(11);
+        expect(manager.cancelAllForParent).not.toHaveBeenCalled();
+        expect(dispatch.tryStart).not.toHaveBeenCalled();
+        expect(queue.delete).not.toHaveBeenCalled();
+        dispatch.isReserved.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(100);
+        await promotion;
+        expect(h.isPromotionPending(11)).toBe(false);
+        expect(dispatch.tryStart).toHaveBeenCalledExactlyOnceWith(11, 'MANUAL_PROMOTE');
+        expect(queue.saveClaimedMessage).toHaveBeenCalledExactlyOnceWith(11, 23, 'r1', '旧任务');
+        expect(sessionService.saveMessage).not.toHaveBeenCalled();
+        expect(queue.startClaimedMessage).not.toHaveBeenCalled();
+        await executor.runAll();
+        expect(queue.startClaimedMessage).toHaveBeenCalledExactlyOnceWith(11, 'r1');
+        expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({ type: 'queue_message_consumed' }));
+        expect(queue.startClaimedMessage.mock.invocationCallOrder[0]).toBeLessThan(harnessService.executeFromEvent.mock.invocationCallOrder[0]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('手动发送用锁内最新正文：预读之后提交的追加段不会漏', async () => {
+      const { h, send, queue } = setup();
+      queue.getById.mockResolvedValue({ ...row, content: '旧任务' });
+      queue.takeById.mockResolvedValue({ ...row, status: 'CLAIMED', content: '旧任务\n\n--- 哨兵触发 2026-12-15 10:00:00 ---\n追加段' });
+      await send('insert_message', { queueId: 23 });
+      await executor.runAll();
+      expect(queue.takeById).toHaveBeenCalledWith(11, 23, 'r1');
+      // 交给 Agent 的正文必须来自认领时读到的同一行，不能用预读快照
+      expect(queue.saveClaimedMessage).toHaveBeenCalledWith(11, 23, 'r1', '旧任务\n\n--- 哨兵触发 2026-12-15 10:00:00 ---\n追加段');
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({
+        type: 'queue_message_consumed',
+        data: expect.objectContaining({ content: '旧任务\n\n--- 哨兵触发 2026-12-15 10:00:00 ---\n追加段' }),
+      }));
+      expect(queue.delete).not.toHaveBeenCalled();
+      expect(h.isPromotionPending(11)).toBe(false);
+    });
+
+    it('唤醒释放超时不抢占、不出队，清理提升意图', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, send, dispatch, queue } = setup();
+        dispatch.isReserved.mockResolvedValue(true);
+        await send('insert_message', { queueId: 23 });
+        const promotion = executor.tasks.shift()!();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await promotion;
+        expect(h.isPromotionPending(11)).toBe(false);
+        expect(dispatch.tryStart).not.toHaveBeenCalled();
+        expect(queue.delete).not.toHaveBeenCalled();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('查到释放后抢占失败：不能越过最终预约领取指定项', async () => {
+      const { h, dispatch, send, queue } = setup();
+      dispatch.tryStart.mockResolvedValueOnce(null);
+      await send('insert_message', { queueId: 23 });
+      await executor.runAll();
+      expect(dispatch.isReserved).toHaveBeenCalledWith(11);
+      expect(dispatch.tryStart).toHaveBeenCalledExactlyOnceWith(11, 'MANUAL_PROMOTE');
+      expect(queue.delete).not.toHaveBeenCalled();
+      expect(queue.saveClaimedMessage).not.toHaveBeenCalled();
+      expect(h.isPromotionPending(11)).toBe(false);
+      expect(dispatch.finish).not.toHaveBeenCalled();
+    });
+
+    it('执行池中取消：不进入 RUNNING、不结算，RELEASED 交给释放事务补偿', async () => {
+      const { send, dispatch, queue } = setup();
+      await send('insert_message', { queueId: 23 });
+      await executor.tasks.shift()!();
+      await send('cancel', { stopTask: true });
+      await executor.runAll();
+      expect(queue.saveClaimedMessage).toHaveBeenCalledTimes(1);
+      expect(queue.startClaimedMessage).not.toHaveBeenCalled();
+      expect(registry.send).not.toHaveBeenCalledWith(7, expect.objectContaining({ type: 'queue_message_consumed' }));
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'r1', 'RELEASED');
+      expect(onScheduledTaskQueueConsumed).not.toHaveBeenCalled();
+    });
+
+    it('插队交接等原执行归还预约，不整体取消，指定项只执行一次', async () => {
+      vi.useFakeTimers();
+      try {
+        const { send, manager, dispatch, queue } = setup();
+        dispatch.tryStart.mockResolvedValueOnce('first').mockResolvedValueOnce('promoted');
+        await send('send_message', { content: '第一条', eventId: 'e1' });
+        await send('insert_message', { queueId: 23 });
+        const first = executor.tasks.shift()!;
+        const promotion = executor.tasks.shift()!();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(agentLoop.requestCancel).toHaveBeenCalledWith(11);
+        expect(queue.delete).not.toHaveBeenCalled();
+        await first();
+        await vi.advanceTimersByTimeAsync(100);
+        await promotion;
+        await executor.runAll();
+        expect(manager.cancelAllForParent).not.toHaveBeenCalled();
+        expect(dispatch.tryStart.mock.calls[1]).toEqual([11, 'MANUAL_PROMOTE']);
+        expect(queue.takeById).toHaveBeenCalledExactlyOnceWith(11, 23, 'promoted');
+        expect(queue.dequeue).not.toHaveBeenCalled();
+        expect(dispatch.finish.mock.calls).toEqual([[11, 'first', 'CANCELLED'], [11, 'promoted', 'COMPLETED']]);
+        expect(onScheduledTaskQueueConsumed).toHaveBeenCalledExactlyOnceWith(8, 'COMPLETED');
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('插队提交被拒先原位回滚，再 RELEASED', async () => {
+      const { send, dispatch, queue, agentExecutor, h } = setup();
+      await send('insert_message', { queueId: 23 });
+      agentExecutor.mockImplementationOnce(() => { throw new Error('busy'); });
+      await executor.runAll();
+      expect(queue.restore).toHaveBeenCalledExactlyOnceWith(11, 23, 'r1');
+      expect(queue.restore.mock.invocationCallOrder[0]).toBeLessThan(dispatch.finish.mock.invocationCallOrder[0]);
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'r1', 'RELEASED');
+      expect(h.hasExecutionClaim(11)).toBe(false);
+    });
+
+    it('主执行失败不接力；重试前必须重新预约', async () => {
+      const { send, dispatch, queue } = setup();
+      harnessService.executeFromEvent.mockRejectedValueOnce(new Error('failed'));
+      await send('send_message', { content: '失败', eventId: 'e1' });
+      await executor.runAll();
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'r1', 'FAILED');
+      expect(queue.listPending).not.toHaveBeenCalled();
+      dispatch.tryStart.mockResolvedValueOnce(null);
+      await send('retry_execution');
+      expect(dispatch.tryStart).toHaveBeenLastCalledWith(11, 'FRESH_USER');
+      expect(sessionService.cleanupIncompleteTail).not.toHaveBeenCalled();
+      expect(executor.tasks).toHaveLength(0);
+    });
+
+    it('编辑被拒不截断，保存失败只释放本次预约', async () => {
+      const { send, dispatch, h } = setup();
+      dispatch.tryStart.mockResolvedValueOnce(null);
+      await h.handleTextMessage(ws, JSON.stringify({ type: 'edit_and_resend', sessionId: 11, messageId: 3, content: 'edit' }));
+      expect(sessionService.editMessageAndTruncate).not.toHaveBeenCalled();
+      sessionService.saveMessage.mockRejectedValueOnce(new Error('db'));
+      await send('send_message', { content: 'hello' });
+      expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'r1', 'RELEASED');
+      expect(h.hasExecutionClaim(11)).toBe(false);
+    });
+
+    it('自动消费延迟内整体停止，归还原项、不结算来源也不接力', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, dispatch, queue, manager } = setup();
+        dispatch.tryStart.mockResolvedValueOnce('old');
+        await h.autoConsumeQueue(11, 7);
+        await h.handleTextMessage(ws, JSON.stringify({ type: 'cancel', sessionId: 11, stopTask: true }));
+        const running = executor.runAll();
+        await vi.advanceTimersByTimeAsync(500);
+        await running;
+        expect(manager.cancelAllForParent).toHaveBeenCalledExactlyOnceWith(11);
+        expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'old', 'RELEASED');
+        expect(queue.restore).toHaveBeenCalledExactlyOnceWith(11, 23, 'old');
+        expect(harnessService.executeFromEvent).not.toHaveBeenCalled();
+        expect(onScheduledTaskQueueConsumed).not.toHaveBeenCalled();
+        expect(dispatch.tryStart).toHaveBeenCalledTimes(1);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('自动认领先占位，延迟提交复用 run，成功才结算一次', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, dispatch, queue } = setup();
+        dispatch.tryStart.mockResolvedValueOnce('old');
+        queue.listPending.mockResolvedValueOnce([row]).mockResolvedValue([]);
+        await h.autoConsumeQueue(11, 7);
+        expect(queue.dequeue).toHaveBeenCalledWith(11, { runId: 'old', headId: 23 });
+        expect(dispatch.finish).not.toHaveBeenCalled();
+        const running = executor.runAll();
+        await vi.advanceTimersByTimeAsync(500);
+        await running;
+        expect(dispatch.tryStart).toHaveBeenCalledTimes(1);
+        expect(dispatch.finish).toHaveBeenCalledExactlyOnceWith(11, 'old', 'COMPLETED');
+        expect(onScheduledTaskQueueConsumed).toHaveBeenCalledExactlyOnceWith(8, 'COMPLETED');
+      } finally { vi.useRealTimers(); }
+    });
+  });
 
   it('sendMessagePersistsUserMessageAndRunsCloudExecution', async () => {
     registry.getUserId.mockReturnValue(7);
@@ -737,6 +1181,35 @@ describe('StreamingWsHandler', () => {
       11, 3, '转成CAD\n\n[图片 1] https://a/b.png', ['https://a/b.png'],
     );
     expect(harnessService.executeFromEvent).toHaveBeenCalled();
+  });
+
+  it('autoConsumeQueue 消费定时任务来源前应用入队用户偏好', async () => {
+    vi.clearAllMocks();
+    registry.getUserId.mockReturnValue(7);
+    const queued = {
+      id: 9, sessionId: 99, content: 'scheduled', sortOrder: 1, images: null,
+      createdAt: '2026-12-15T10:00:00', scheduledTaskId: 3, userId: 7, sourceType: null,
+    };
+    const current = { ...session('CLOUD', 'IDLE'), id: 99, modelId: 88 };
+    sessionService.getSession.mockResolvedValue(current);
+    sessionService.saveMessage.mockResolvedValue(message(100, 'USER'));
+    messageQueueService.listPending.mockResolvedValue([queued]);
+    messageQueueService.dequeue.mockResolvedValue(queued);
+    userAgentModelService.resolveForUser.mockResolvedValue(21);
+
+    try {
+      await handler.autoConsumeQueue(99, 7);
+      expect(userAgentModelService.resolveForUser).toHaveBeenCalledWith(7, 5);
+      expect(sessionService.updateModelId).toHaveBeenCalledWith(99, 21);
+    } finally {
+      // 清掉本用例的会话占位与延迟执行任务，避免污染后续共享 handler 的用例。
+      (handler as unknown as { executionClaims: Set<number> }).executionClaims.delete(99);
+      (handler as unknown as { autoConsumeDispatching: Set<number> }).autoConsumeDispatching.delete(99);
+      executor.tasks.length = 0;
+      messageQueueService.listPending.mockResolvedValue([]);
+      messageQueueService.dequeue.mockReset();
+      userAgentModelService.resolveForUser.mockResolvedValue(null);
+    }
   });
 
   it('queueAndToolMessagesAreRoutedToCollaborators', async () => {
@@ -1381,7 +1854,7 @@ describe('StreamingWsHandler', () => {
       submit.mockRestore();
     }
     // 回补队首的同时必须删掉已落库的 USER，否则下次消费会重复落库同一条消息
-    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null);
+    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null);
     expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 100);
   });
 
@@ -1405,7 +1878,7 @@ describe('StreamingWsHandler', () => {
     } finally {
       registry.send.mockReset();
     }
-    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null);
+    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null);
     expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 101);
   });
 
@@ -1654,10 +2127,12 @@ describe('StreamingWsHandler', () => {
     // 同步帧仍按 deviceId 投给该设备下所有存活连接，桌面端可直接接手响应。
     localToolSessionRegistry.resolveTarget.mockResolvedValue({ userId: 7, deviceId: 'shared-device' });
     registry.hasDeviceConnection.mockReturnValue(false);
-    // 客户端回报完成：echo 服务端刚下发的 syncId（handleSkillSyncDone 按轮次匹配）
-    registry.sendToDeviceFamily.mockImplementationOnce((_userId: number, _deviceId: string, event: { data?: { syncId?: string } }) => {
+    // 客户端回报完成：echo 服务端刚下发的 syncId（handleSkillSyncDone 按轮次匹配），
+    // 并上报执行端技能目录（提示词据此拼 SKILL.md）。
+    registry.sendToDeviceFamily.mockImplementation((_userId: number, _deviceId: string, event: { data?: { syncId?: string } }) => {
       void handler.handleTextMessage(ws, JSON.stringify({
         type: 'skill_sync_done', sessionId: 11, success: true, syncId: event?.data?.syncId,
+        localSkillsDir: '~/.mao/runtime/mao.example.com/11/skills',
       }));
       return { targetCount: 1, successCount: 1, failureCount: 0 };
     });
@@ -1674,6 +2149,9 @@ describe('StreamingWsHandler', () => {
     );
     // 同步成功，执行继续
     expect(harnessService.executeFromEvent).toHaveBeenCalled();
+    expect(sessionService.updateLocalSkillsDir).toHaveBeenCalledWith(
+      11, '~/.mao/runtime/mao.example.com/11/skills',
+    );
     expect(taskTerminalService.finishExecution).not.toHaveBeenCalledWith(
       11, 7, 'FAILED', expect.anything(), expect.anything(),
     );
@@ -1804,7 +2282,7 @@ describe('StreamingWsHandler', () => {
     function buildManagerMock() {
       return {
         cancelAllForParent: vi.fn(),
-        beginRetry: vi.fn(async () => ({ ok: true, taskId: 55 })),
+        beginRetry: vi.fn(async () => ({ ok: true, taskId: 55, attemptNo: 2 })),
         completeRetry: vi.fn(),
         // 重试上下文走 buildSubContext 裁剪（BUG-2 修复）：WS 侧经 buildRetryContext + executePrepared
         buildRetryContext: vi.fn(async (childSessionId: number) => ({ sessionId: childSessionId })),
@@ -1843,7 +2321,7 @@ describe('StreamingWsHandler', () => {
       expect(manager.beginRetry).toHaveBeenCalledWith(10, 11);
       expect(manager.buildRetryContext).toHaveBeenCalledWith(11);
       expect(harnessService.executePrepared).toHaveBeenCalled();
-      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'COMPLETED');
+      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'COMPLETED', 2);
     });
 
     it('marks FAILED when retry execution throws', async () => {
@@ -1859,7 +2337,7 @@ describe('StreamingWsHandler', () => {
       await subHandler.handleTextMessage(ws, JSON.stringify({ type: 'retry_execution', sessionId: 11 }));
       await executor.runAll();
 
-      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'FAILED');
+      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'FAILED', 2);
     });
 
     it('rejects retry when beginRetry fails without running execution', async () => {
@@ -1898,7 +2376,7 @@ describe('StreamingWsHandler', () => {
       await subHandler.handleTextMessage(ws, JSON.stringify({ type: 'retry_execution', sessionId: 11 }));
       await executor.runAll();
 
-      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'FAILED');
+      expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'FAILED', 2);
     });
 
     it('rejected executor rolls phase back to entry phase instead of staying RESUMING', async () => {
@@ -2197,7 +2675,7 @@ describe('StreamingWsHandler', () => {
     });
 
     it('insert_message compensates when a failure lands after the queue row was deleted', async () => {
-      // 插队：saveMessage 落库 → delete 队列行 → sendQueueUpdated 抛 DB 异常 →
+      // 插队：条件认领指定行 → saveMessage 落库 → sendQueueUpdated 抛 DB 异常 →
       // 必须删孤儿 USER 消息 + 回补队首（透传 scheduledTaskId），失败可观测不再静默。
       vi.clearAllMocks();
       executor.tasks.length = 0;
@@ -2206,7 +2684,8 @@ describe('StreamingWsHandler', () => {
       sessionService.saveMessage.mockResolvedValue(message(77, 'USER'));
       sessionService.deleteMessageById.mockResolvedValue(undefined);
       messageQueueService.getById.mockResolvedValue({ id: 5, sessionId: 11, status: 'PENDING', content: 'insert-me', images: null, scheduledTaskId: 9 });
-      messageQueueService.delete.mockResolvedValue(undefined);
+      // 预读只用于判断能否发起操作；认领与正文都来自锁内最新行
+      messageQueueService.takeById.mockResolvedValue({ id: 5, sessionId: 11, userId: 7, status: 'CLAIMED', content: 'insert-me', images: null, scheduledTaskId: 9 });
       messageQueueService.enqueueHead.mockResolvedValue(undefined);
       // 第一次 listPending（删行后的 sendQueueUpdated）抛 DB 异常，补偿内重试恢复
       messageQueueService.listPending.mockRejectedValueOnce(new Error('db down')).mockResolvedValue([]);
@@ -2217,7 +2696,7 @@ describe('StreamingWsHandler', () => {
       await executor.runAll();
 
       expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 77);
-      expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, 'insert-me', null, 9, 'SCHEDULED', null, null, null, null);
+      expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, 'insert-me', null, 9, 'SCHEDULED', null, null, null, null, null, null);
       expect(handler.hasExecutionClaim(11)).toBe(false);
     });
 
@@ -2424,6 +2903,7 @@ describe('StreamingWsHandler tool_approval.alwaysAllow（V135）', () => {
   const sessionService = {
     getSession: vi.fn(), saveMessage: vi.fn(), updatePhase: vi.fn(), updateField: vi.fn(),
     updateModelId: vi.fn(), getMessages: vi.fn(), editMessageAndTruncate: vi.fn(), save: vi.fn(),
+    updateLocalSkillsDir: vi.fn(),
     findOwnedMessage: vi.fn(async () => null), listSubagentSessions: vi.fn(async () => []),
     cleanupIncompleteTail: vi.fn(async () => 0), updateContextTokens: vi.fn(),
     getLastUserMessage: vi.fn(async () => null), deleteMessageById: vi.fn(async () => undefined),
@@ -2431,7 +2911,7 @@ describe('StreamingWsHandler tool_approval.alwaysAllow（V135）', () => {
   };
   const taskTerminalService = { finishExecution: vi.fn() };
   const messageQueueService = {
-    listPending: vi.fn(async () => []), enqueue: vi.fn(), dequeue: vi.fn(), getById: vi.fn(),
+    listPending: vi.fn(async () => []), enqueue: vi.fn(), dequeue: vi.fn(), getById: vi.fn(), takeById: vi.fn(async () => null),
     delete: vi.fn(), moveToIndex: vi.fn(), enqueueHead: vi.fn(async () => undefined),
   };
   const localToolSessionRegistry = {

@@ -112,6 +112,11 @@ describe('channel bind flow', () => {
     expect(release).not.toHaveBeenCalled();
     expect(failClaimed).toHaveBeenCalledWith('state-mark-error');
   });
+  it('钉钉身份优先取 senderUnionId，缺省回退 senderUserid', () => {
+    expect(dingtalkUnionIdOf({ event: { senderUnionId: 'union-1', senderUserid: 'staff-1' } })).toBe('union-1');
+    expect(dingtalkUnionIdOf({ event: { senderUserid: 'staff-1' } })).toBe('staff-1');
+    expect(dingtalkUnionIdOf({ event: {} })).toBeNull();
+  });
   it('builds the SPA link from the configured site root', () => {
     expect(channelBindLink('https://mao.example.com///', 'dingtalk/bind-pwd', 'a/b')).toBe('https://mao.example.com/dingtalk/bind-pwd/a%2Fb');
   });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { ref, nextTick } from 'vue'
+import { runIndicatorStatus, shouldShowRunIndicator } from '../components/chat/runIndicator'
 
 const authState = vi.hoisted(() => ({ token: 'test-token' as string | null }))
 const refreshMock = vi.hoisted(() => ({
@@ -1319,5 +1320,65 @@ describe('useStreamWS 子会话不污染主会话实体', () => {
 
     expect(store.getSessionEntity('903')).toBeUndefined()
     expect(store.getSessionPhase('903')).toBe('COMPLETED')
+  })
+})
+
+describe('useStreamWS 调度快照与入队回执', () => {
+  it('重连补订后只接受本会话更新版本，迟到详情及旧订阅不覆盖', async () => {
+    const ws = useStreamWS()
+    const store = useSessionStore()
+    const connecting = ws.connect()
+    sockets[0].open()
+    await connecting
+    await ws.subscribe('9')
+    const dispatch = {
+      sessionId: 9, revision: 2, mainState: 'IDLE', activeChildren: 2, unhandledResults: 0,
+      queuePausedReason: 'CHILDREN_ACTIVE', queuedCount: 1, canSendNow: true, canStopTask: true,
+    } as const
+    store.updateSessionFromSnapshot('9', { phase: 'COMPLETED', dispatch })
+    expect(store.getSessionDispatch('9')).toEqual(dispatch)
+    sockets[0].message({ type: 'session_dispatch_updated', sessionId: 9, data: { ...dispatch, revision: 3, mainState: 'WAITING_SUBAGENTS', canSendNow: false } })
+    sockets[0].message({ type: 'session_dispatch_updated', sessionId: 9, data: dispatch })
+    const input = { running: false, dispatch: store.getSessionDispatch('9') }
+    expect(shouldShowRunIndicator(input)).toBe(true)
+    expect(runIndicatorStatus(input).text).toBe('正在等待 2 个子代理完成')
+    expect(input.dispatch?.canSendNow).toBe(false)
+    const current = { ...dispatch, revision: 4, activeChildren: 0, unhandledResults: 1, queuePausedReason: 'RESULTS_PENDING' }
+    sockets[0].message({ type: 'session_dispatch_updated', sessionId: 9, data: current })
+    sockets[0].message({ type: 'session_dispatch_updated', sessionId: 9, data: dispatch })
+    sockets[0].message({ type: 'session_dispatch_updated', sessionId: 8, data: current })
+    store.updateSessionFromSnapshot('9', { dispatch: { ...dispatch, revision: 3 } })
+    expect(store.getSessionDispatch('9')).toEqual(current)
+    expect(store.getSessionDispatch('8')).toBeUndefined()
+    expect(store.getSessionEntity('9')?.phase).toBe('COMPLETED')
+    await ws.cancel('9', true)
+    await ws.cancel('8')
+    expect(sockets[0].sent.filter(m => m.type === 'cancel')).toEqual([
+      { type: 'cancel', sessionId: 9, stopTask: true }, { type: 'cancel', sessionId: 8 },
+    ])
+    store.reset()
+    expect(store.getSessionDispatch('9')).toBeUndefined()
+  })
+
+  it('直发改为入队：只确认匹配的临时消息，不留下重复气泡或拒绝其他运行', async () => {
+    const ws = useStreamWS()
+    const store = useSessionStore()
+    const connecting = ws.connect()
+    sockets[0].open()
+    await connecting
+    const saved = vi.fn()
+    ws.onMessageSaved(saved)
+    store.addUserMessage('9', { id: 'msg_local_user', role: 'user', content: 'C', createdAt: '' })
+    store.ensureStreamingAssistantMessage('9')
+    ws.setActiveExecution('9', 'local')
+    const ack = (tempEventId: string) => sockets[0].message({
+      type: 'session_already_running', sessionId: 9, data: { queued: true, tempEventId },
+    })
+    ack('other')
+    expect(saved).not.toHaveBeenCalled()
+    ack('local')
+    ack('local')
+    expect(saved).toHaveBeenCalledTimes(1)
+    expect(store.getMessages('9')).toEqual([])
   })
 })

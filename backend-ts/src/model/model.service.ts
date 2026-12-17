@@ -14,11 +14,29 @@ import type {
   SessionModelRepository,
 } from './types.js';
 import { LLM_CALL_SCENES, LlmCallContext } from '../usage/llm-call-context.js';
+import { harnessLog } from '../harness/log.js';
+import { askDecision } from '../harness/tool/jev-decisions.client.js';
 
 const TTS_TEST_TEXT = '你好，欢迎使用 Mao 语音合成测试。';
 const TTS_TEST_AUDIO = { format: 'wav' };
 
 const CLIENT_IMPERSONATION_VALUES = ['none', 'codex', 'claude_code'] as const;
+/** 模型类型白名单：decision = Jev Decisions 协议（前置决策，不参与会话/默认兜底）。 */
+const MODEL_TYPE_VALUES = ['text', 'audio', 'image', 'decision'] as const;
+
+/** 校验并归一 model_type：null/undefined/空串表示未提供；非法值显式拒绝。 */
+function normalizeModelTypeInput(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  if (!(MODEL_TYPE_VALUES as readonly string[]).includes(trimmed)) {
+    throw new BusinessException(
+      ErrorCode.PARAM_INVALID.code,
+      `modelType 只能是 ${MODEL_TYPE_VALUES.join(' / ')} 之一`,
+    );
+  }
+  return trimmed;
+}
 
 function normalizeClientImpersonation(
   value: string | null | undefined,
@@ -116,7 +134,35 @@ export class ModelService {
     private readonly sessionRepo: SessionModelRepository,
     private readonly llmClient: LlmChatClient,
     private readonly llmClients?: Map<string, LlmChatClient>,
+    /**
+     * 前置决策引用查询（approval.decisionModelId）：delete/停用/改类型前的保护。
+     * 可选注入：精简单测不传时跳过引用保护。
+     */
+    private readonly decisionModelRef?: () => Promise<string | null>,
   ) {}
+
+  /**
+   * 前置决策引用保护（D-3）：被 approval.decisionModelId 选中的模型拒绝删除/停用/改类型。
+   * 读取失败按「未引用」处理并记 warn：不阻断运维，运行期 resolver 会返回 null 并降级。
+   */
+  private async assertNotReferencedByDecisionSetting(id: number): Promise<void> {
+    if (this.decisionModelRef == null) return;
+    let raw: string | null = null;
+    try {
+      raw = await this.decisionModelRef();
+    } catch (e) {
+      harnessLog('warn', `[decision-model] read approval.decisionModelId failed (id=${id}): ${(e as Error).message}`);
+      return;
+    }
+    const trimmed = (raw ?? '').trim();
+    if (trimmed === '') return;
+    const referenced = Number(trimmed);
+    if (!Number.isInteger(referenced) || referenced !== id) return;
+    throw new BusinessException(
+      ErrorCode.PARAM_INVALID.code,
+      '该模型正被系统设置选为前置决策模型，请先在系统设置中改选或清空后再操作',
+    );
+  }
 
   /** 按 apiProtocol 协议 code 选择连通性测试客户端，未注册的回落默认 OpenAI 兼容客户端。 */
   private chatClientFor(config: LlmModelConfig): LlmChatClient {
@@ -150,6 +196,12 @@ export class ModelService {
 
   listActiveModels(): Promise<LlmModel[]> {
     return this.modelRepo.listActiveText();
+  }
+
+  /** 启用中的 decision 模型（系统设置「前置决策模型」下拉用）。 */
+  listActiveDecisionModels(): Promise<LlmModel[]> {
+    return this.modelRepo.listActiveByType('decision');
+
   }
 
   findFirstActiveAudioModel(): Promise<LlmModel | null> {
@@ -191,27 +243,45 @@ export class ModelService {
     priceOutput: number | null | undefined,
     maxRequestBodyBytes?: number | null,
   ): Promise<LlmModel> {
-    if (isDefault != null && isDefault === 1) {
+    const modelTypeValue = normalizeModelTypeInput(modelType) ?? 'text';
+    const decisionModel = modelTypeValue === 'decision';
+    const isDefaultValue = decisionModel ? 0 : (isDefault ?? 0);
+    if (decisionModel && !/^https?:\/\//i.test((baseUrl ?? '').trim())) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID.code, '决策端点需以 http:// 或 https:// 开头');
+    }
+    if (decisionModel && !hasText(modelId)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID.code, '决策模型名不能为空');
+    }
+    if (decisionModel && !hasText(apiKey)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID.code, '请输入 API Key');
+    }
+    // 文生图只走 Images API，决策只走 Decisions API：两者都不保存聊天协议与推理力度。
+    const nonChatModel = modelTypeValue === 'image' || decisionModel;
+    const apiProtocolValue = nonChatModel ? '' : (normalizeApiProtocol(apiProtocol) ?? '');
+    const effortValue = nonChatModel ? '' : (normalizeEffort(effort) ?? '');
+    if (isDefaultValue === 1) {
       await this.modelRepo.clearDefaultFlag();
+
     }
     const model: LlmModel = {
       name,
       provider,
-      apiProtocol: normalizeApiProtocol(apiProtocol) ?? '',
-      effort: normalizeEffort(effort) ?? '',
+      apiProtocol: apiProtocolValue,
+      effort: effortValue,
       baseUrl,
       apiKey,
       modelId,
-      modelType: hasText(modelType) ? modelType!.trim() : 'text',
-      clientImpersonation: normalizeClientImpersonation(clientImpersonation) ?? 'none',
-      supportsVision: supportsVision != null ? supportsVision : 0,
-      isDefault: isDefault != null ? isDefault : 0,
-      contextWindowTokens,
-      maxRequestBodyBytes: normalizeMaxRequestBodyBytes(maxRequestBodyBytes) ?? null,
-      priceInput: normalizePrice(priceInput, 'priceInput'),
-      priceCacheRead: normalizePrice(priceCacheRead, 'priceCacheRead'),
-      priceCacheWrite: normalizePrice(priceCacheWrite, 'priceCacheWrite'),
-      priceOutput: normalizePrice(priceOutput, 'priceOutput'),
+      modelType: modelTypeValue,
+      clientImpersonation: decisionModel ? 'none' : (normalizeClientImpersonation(clientImpersonation) ?? 'none'),
+      supportsVision: decisionModel ? 0 : (supportsVision != null ? supportsVision : 0),
+      isDefault: isDefaultValue,
+      contextWindowTokens: decisionModel ? null : contextWindowTokens,
+      maxRequestBodyBytes: decisionModel ? null : (normalizeMaxRequestBodyBytes(maxRequestBodyBytes) ?? null),
+      priceInput: decisionModel ? null : normalizePrice(priceInput, 'priceInput'),
+      priceCacheRead: decisionModel ? null : normalizePrice(priceCacheRead, 'priceCacheRead'),
+      priceCacheWrite: decisionModel ? null : normalizePrice(priceCacheWrite, 'priceCacheWrite'),
+      priceOutput: decisionModel ? null : normalizePrice(priceOutput, 'priceOutput'),
+
       status: 1,
     };
     await this.modelRepo.insert(model);
@@ -239,34 +309,84 @@ export class ModelService {
     maxRequestBodyBytes?: number | null,
   ): Promise<LlmModel> {
     const model = await this.getModel(id);
+    const prevModelType = (model.modelType ?? 'text').trim() || 'text';
+    const nextModelType = normalizeModelTypeInput(modelType) ?? prevModelType;
+    const decisionModel = nextModelType === 'decision';
+    const typeChanged = nextModelType !== prevModelType;
+    // image/decision 无聊天协议（强制清空）；其它类型按提交值归一，未提交则保留原值。
+    const nextApiProtocol = nextModelType === 'image' || decisionModel
+      ? ''
+      : (normalizeApiProtocol(apiProtocol) ?? (model.apiProtocol ?? ''));
+    let nextIsDefault = isDefault ?? (model.isDefault ?? 0);
+    if (decisionModel) nextIsDefault = 0;
+    if (typeChanged) {
+      await this.assertNotReferencedByDecisionSetting(id);
+      // 类型变更不继承默认标记：请求没有显式 isDefault 时强制归零。
+      if (isDefault == null) nextIsDefault = 0;
+    }
+    if (decisionModel) {
+      // 按「提交值 ?? 现有值」校验最终状态：文本模型改类型为 decision 时若未补全字段，
+      // 只校验本次提交值会放过空 endpoint/modelId，落成不可用决策模型。
+      const finalBaseUrl = (baseUrl != null ? baseUrl : (model.baseUrl ?? '')).trim();
+      const finalModelId = (modelId != null ? modelId : (model.modelId ?? '')).trim();
+      const finalApiKey = (apiKey != null ? apiKey : (model.apiKey ?? '')).trim();
+      if (!/^https?:\/\//i.test(finalBaseUrl)) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID.code, '决策端点需以 http:// 或 https:// 开头');
+      }
+      if (!hasText(finalModelId)) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID.code, '决策模型名不能为空');
+      }
+      if (!hasText(finalApiKey)) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID.code, '请输入 API Key');
+      }
+    }
     if (name != null) model.name = name;
     if (provider != null) model.provider = provider;
-    const apiProtocolValue = normalizeApiProtocol(apiProtocol);
-    if (apiProtocolValue != null) model.apiProtocol = apiProtocolValue;
-    const effortValue = normalizeEffort(effort);
-    if (effortValue != null) model.effort = effortValue;
-    if (baseUrl != null) model.baseUrl = baseUrl;
+    if (baseUrl != null) model.baseUrl = baseUrl.trim();
     if (apiKey != null) model.apiKey = apiKey;
     if (modelId != null) model.modelId = modelId;
-    if (hasText(modelType)) model.modelType = modelType!.trim();
-    const impersonation = normalizeClientImpersonation(clientImpersonation);
-    if (impersonation != null) model.clientImpersonation = impersonation;
-    if (supportsVision != null) model.supportsVision = supportsVision;
-    if (contextWindowTokens != null) model.contextWindowTokens = contextWindowTokens;
-    const maxRequestBody = normalizeMaxRequestBodyBytes(maxRequestBodyBytes);
-    if (maxRequestBody !== undefined) model.maxRequestBodyBytes = maxRequestBody;
-    // 价格字段显式区分「未提供」（undefined=保留）与「提供为 null」（清空=不计成本）：
-    // 前端编辑表单总是回传全部价格字段，清空输入框即显式置 null。
-    if (priceInput !== undefined) model.priceInput = normalizePrice(priceInput, 'priceInput');
-    if (priceCacheRead !== undefined) model.priceCacheRead = normalizePrice(priceCacheRead, 'priceCacheRead');
-    if (priceCacheWrite !== undefined) model.priceCacheWrite = normalizePrice(priceCacheWrite, 'priceCacheWrite');
-    if (priceOutput !== undefined) model.priceOutput = normalizePrice(priceOutput, 'priceOutput');
-    if (isDefault != null) {
-      if (isDefault === 1) {
-        await this.modelRepo.clearDefaultFlag();
-      }
-      model.isDefault = isDefault;
+    if (typeChanged) model.modelType = nextModelType;
+    if (nextModelType === 'image' || decisionModel) {
+      // 文生图/决策没有聊天协议：无论本次是否提交，都清掉已存的协议与推理力度。
+      model.apiProtocol = '';
+      model.effort = '';
+    } else {
+      // 协议值已在上方按最终类型归一过（nextApiProtocol），这里只在显式提交时回写。
+      if (apiProtocol != null) model.apiProtocol = nextApiProtocol;
+      const effortValue = normalizeEffort(effort);
+      if (effortValue != null) model.effort = effortValue;
     }
+    const impersonation = normalizeClientImpersonation(clientImpersonation);
+    if (decisionModel) {
+      model.clientImpersonation = 'none';
+    } else if (impersonation != null) {
+      model.clientImpersonation = impersonation;
+    }
+    if (decisionModel) {
+      model.supportsVision = 0;
+      model.contextWindowTokens = null;
+      model.maxRequestBodyBytes = null;
+      model.priceInput = null;
+      model.priceCacheRead = null;
+      model.priceCacheWrite = null;
+      model.priceOutput = null;
+    } else {
+      if (supportsVision != null) model.supportsVision = supportsVision;
+      if (contextWindowTokens != null) model.contextWindowTokens = contextWindowTokens;
+      const maxRequestBody = normalizeMaxRequestBodyBytes(maxRequestBodyBytes);
+      if (maxRequestBody !== undefined) model.maxRequestBodyBytes = maxRequestBody;
+      // 价格字段显式区分「未提供」（undefined=保留）与「提供为 null」（清空=不计成本）：
+      // 前端编辑表单总是回传全部价格字段，清空输入框即显式置 null。
+      if (priceInput !== undefined) model.priceInput = normalizePrice(priceInput, 'priceInput');
+      if (priceCacheRead !== undefined) model.priceCacheRead = normalizePrice(priceCacheRead, 'priceCacheRead');
+      if (priceCacheWrite !== undefined) model.priceCacheWrite = normalizePrice(priceCacheWrite, 'priceCacheWrite');
+      if (priceOutput !== undefined) model.priceOutput = normalizePrice(priceOutput, 'priceOutput');
+    }
+    // 显式设默认时清旧默认；decision 不参与默认兜底，不触碰默认标记。
+    if (isDefault === 1 && !decisionModel) {
+      await this.modelRepo.clearDefaultFlag();
+    }
+    model.isDefault = nextIsDefault;
     await this.modelRepo.updateById(model);
     return model;
   }
@@ -276,6 +396,8 @@ export class ModelService {
     if (model.isDefault != null && model.isDefault === 1) {
       throw new BusinessException(ErrorCode.MODEL_IS_DEFAULT);
     }
+    await this.assertNotReferencedByDecisionSetting(id);
+
     const defaultModel = await this.getDefaultModel();
     const defaultModelId = defaultModel != null ? defaultModel.id! : null;
     await this.sessionRepo.reassignModelId(id, defaultModelId);
@@ -287,7 +409,11 @@ export class ModelService {
       throw new BusinessException(ErrorCode.PARAM_INVALID.code, '状态值只能是 0 或 1');
     }
     const model = await this.getModel(id);
+    if (status === 0) {
+      await this.assertNotReferencedByDecisionSetting(id);
+    }
     if (status === 0 && model.isDefault != null && model.isDefault === 1) {
+
       // 只数「同样能当默认」的启用中 text 模型——findDefault() 带 model_type = 'text'，
       // 拿 audio/image 计数会让守卫在"还有别的默认可用"时误判为唯一而拒绝停用。
       const activeCount = await this.modelRepo.countActiveTextExcept(model.id!);
@@ -318,6 +444,9 @@ export class ModelService {
     const startTime = Date.now();
     if (model.modelType === 'audio') {
       return this.testAudioSynthesis(config, startTime);
+    }
+    if ((model.modelType ?? '').trim() === 'decision') {
+      return this.testDecision(model, startTime);
     }
 
     try {
@@ -397,6 +526,41 @@ export class ModelService {
       };
     } catch (e) {
       return this.buildAudioTestFailure(`语音合成测试失败: ${errorMessage(e)}`, startTime);
+    }
+  }
+
+  private async testDecision(model: LlmModel, startTime: number): Promise<ModelTestResult> {
+    const fail = (error: string): ModelTestResult => ({
+      connectivity: false,
+      decisionTest: true,
+      error,
+      durationMs: Date.now() - startTime,
+    });
+    const endpoint = (model.baseUrl ?? '').trim();
+    const apiKey = (model.apiKey ?? '').trim();
+    const decisionModel = (model.modelId ?? '').trim();
+    if (endpoint === '') return fail('决策端点未配置');
+    if (decisionModel === '') return fail('决策模型名未配置');
+    if (apiKey === '') return fail('决策 API Key 未配置');
+    try {
+      const result = await askDecision(
+        { endpoint, model: decisionModel, apiKey },
+        {
+          key: 'probe',
+          instructions: 'Is this tool call read-only?',
+          criteria: { true: 'Read-only inspection', false: 'Any write, delete, or external side effect' },
+        },
+        { tool: 'read_file', arguments: { path: 'README.md' } },
+      );
+      return {
+        connectivity: true,
+        decisionTest: true,
+        decisionProbability: result.probability,
+        decisionModel: result.model,
+        durationMs: Date.now() - startTime,
+      };
+    } catch (e) {
+      return fail(`决策测试失败: ${errorMessage(e)}`);
     }
   }
 

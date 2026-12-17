@@ -3,6 +3,8 @@ import type { ClientImpersonation } from '@mao/contracts';
 import { requirePermission, requireUserId, sendOk } from '../common/http-error.js';
 import { bodyOf, pathId, queryInt, queryOptInt, queryOptStr } from '../common/request.js';
 import { parsePriceColumn } from '../usage/cost-micros.js';
+import { BusinessException } from '../common/business-exception.js';
+import { ErrorCode } from '../common/error-code.js';
 import type { ModelService } from './model.service.js';
 import type { LlmModel, ModelVO } from './types.js';
 
@@ -71,9 +73,16 @@ export function registerModelRoutes(app: FastifyInstance, deps: ModelRouteDeps):
   });
 
   app.get('/v1/models/active', async (request, reply) => {
+    // modelType=decision：系统设置「前置决策模型」下拉用；缺省 text 保持所有既有调用方行为。
+    const modelType = queryOptStr(request, 'modelType');
+    if (modelType != null && modelType !== 'text' && modelType !== 'decision') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID.code, 'modelType 仅支持 text / decision');
+    }
     const reveal = await revealApiKey(request);
-    const list = (await modelService.listActiveModels()).map((m) => toVO(m, reveal));
-    return sendOk(reply, list);
+    const models = modelType === 'decision'
+      ? await modelService.listActiveDecisionModels()
+      : await modelService.listActiveModels();
+    return sendOk(reply, models.map((m) => toVO(m, reveal)));
   });
 
   app.get('/v1/models/providers', async (request, reply) => {

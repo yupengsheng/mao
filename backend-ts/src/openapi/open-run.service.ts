@@ -1,3 +1,4 @@
+import { sessionDispatch, type DispatchOutcome, type SessionDispatchCoordinator } from '../session/session-dispatch-coordinator.js';
 import { randomUUID } from 'node:crypto';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
@@ -15,15 +16,43 @@ import type { MessageQueueSource } from '../session/types.js';
 import type { OpenRunAdmission, OpenRunAdmissionBinding } from './admission.js';
 import type { ExternalEventRef, ExternalEventTrace } from '../task/types.js';
 import type { LeaseHandle } from '../task/execution-lease.service.js';
+import type { SignalEnqueueMode, SignalEnqueueOutcome } from '../session/message-queue.service.js';
+import { OPEN_RUN_MESSAGE_MAX_LENGTH } from '../common/limits.js';
 
-/** 开放触发支持的消息长度上限（技术方案 §5.3）。 */
-export const OPEN_RUN_MESSAGE_MAX_LENGTH = 32000;
+/**
+ * 开放触发支持的消息长度上限（技术方案 §5.3）。
+ * 常量已下沉到无依赖公共模块：队列合并需要同一上限，又不能反向依赖 openapi 域。
+ */
+export { OPEN_RUN_MESSAGE_MAX_LENGTH };
+
+/** 内部哨兵触发身份（技术方案 2026-12-15 §3.1）：只由 WatcherService 生成，外部请求体不能指定。 */
+export interface OpenRunSignal {
+  /** 稳定的哨兵主键：同名、同模板、同 Agent 都不能代替 */
+  watcherId: number;
+  /** 本次触发时间（上海时间、秒精度），仅在合并时写入正文时间头 */
+  triggeredAt: string;
+}
+
+/** 入队成功的统一结果：不启动新一轮，由原调度器继续消费。 */
+function queuedResult(sessionId: number): OpenRunResult {
+  return { sessionId, messageId: null, queued: true, terminalPhase: 'COMPLETED' };
+}
+
+/** 只有 source=SIGNAL 且身份完整的内部触发参与合并；其余一律按原逻辑入队。 */
+function normalizeSignal(signal: OpenRunSignal | null | undefined): OpenRunSignal | null {
+  if (signal == null) return null;
+  if (!Number.isInteger(signal.watcherId) || signal.watcherId <= 0) return null;
+  if (typeof signal.triggeredAt !== 'string' || signal.triggeredAt.trim() === '') return null;
+  return { watcherId: signal.watcherId, triggeredAt: signal.triggeredAt };
+}
 
 /** 与 ScheduledTaskService.executeTask 同构的精简执行依赖（决策 2：不重构 schedule 域）。 */
 export interface OpenRunDeps {
   sessionService: {
     getSession(id: number): Promise<Session | null>;
     updatePhase(sessionId: number, phase: string): Promise<void>;
+    /** 偏好注入需要写回会话模型；可选以兼容精简测试桩。 */
+    updateModelId?(sessionId: number, modelId: number): Promise<void>;
     deleteMessageById?(sessionId: number, messageId: number): Promise<void>;
     deleteSession?(sessionId: number): Promise<void>;
     saveMessage(sessionId: number, role: string, content: unknown, a: null, b: null, c: null, d: number, e: null): Promise<Message>;
@@ -54,6 +83,11 @@ export interface OpenRunDeps {
   };
   messageQueueService: {
     enqueue(sessionId: number, userId: number, content: string, images: string | null, scheduledTaskId?: number | null, source?: MessageQueueSource | null, openTriggerId?: number | null, openCallLogId?: number | null, externalEventId?: string | null, externalEventScope?: string | null): Promise<unknown>;
+    /** 哨兵专用入队（技术方案 2026-12-15 §4.1）：同事务内决定追加队尾还是另插一条。 */
+    enqueueSignal(
+      input: { sessionId: number; userId: number; content: string; watcherId: number; triggeredAt: string },
+      mode: SignalEnqueueMode,
+    ): Promise<SignalEnqueueOutcome>;
   };
   harnessService: {
     executeFromEvent(sessionId: number, executionId: string, listener: unknown, cancelFlag?: unknown, lease?: LeaseHandle | null): Promise<void>;
@@ -74,6 +108,10 @@ export interface OpenRunDeps {
   agentLookup: {
     findById(id: number): Promise<{ id?: number; name?: string | null; enabled?: number | null } | null>;
   };
+  /** 用户级 Agent 模型偏好（2026-12-15）：新会话/复用会话都按发起用户解析。 */
+  userAgentModelService?: {
+    resolveForUser(userId: number | null | undefined, agentId: number | null | undefined): Promise<number | null>;
+  } | null;
   /** WS handler 在途执行判定（hasExecutionClaim），与 schedule 域同源注入。 */
   isSessionBusy: (sessionId: number) => boolean;
   /**
@@ -81,6 +119,11 @@ export interface OpenRunDeps {
    * 命中抛 BusinessException(BUDGET_EXCEEDED) → Result 信封 code≠0。
    */
   budgetCheck?: (target: { userId: number; agentId: number }) => Promise<{ message: string } | null>;
+  /**
+   * 队列快照刷新回调（技术方案 2026-12-15 §5）：哨兵新增或合并提交后调用一次，
+   * 由装配层接 StreamingWsHandler 的队列推送入口。失败只记录，不回滚已提交的触发。
+   */
+  onQueueChanged?: ((sessionId: number, userId: number) => Promise<void>) | null;
   /** 注入的 live WS 执行路径（createScheduledLiveExecution）；null 时走 no-op listener 兜底。 */
   liveExecution: ((session: Session, userId: number, executionId: string, savedMessage: Message, startedAt?: number, scheduledTaskId?: number | null, source?: 'SCHEDULED' | 'WEBHOOK' | 'API' | 'SIGNAL' | null, externalEvent?: ExternalEventRef | null, lease?: LeaseHandle | null) => Promise<void>) | null;
   /** 任务域外部事件查询：入口预检查，命中直接返回 deduplicated。 */
@@ -107,6 +150,11 @@ export interface OpenRunInput {
   admissionBinding?: OpenRunAdmissionBinding | null;
   /** 外部事件身份（API Idempotency-Key / Webhook X-Mao-Event-Id）。 */
   externalEvent?: ExternalEventRef | null;
+  /**
+   * 内部哨兵身份（技术方案 2026-12-15 §3.1）：仅有 WatcherService 传值，外部请求体不能指定。
+   * 满足 source=SIGNAL 且身份完整时才参与相邻排队消息追加合并。
+   */
+  signal?: OpenRunSignal | null;
 }
 
 export interface OpenRunResult {
@@ -220,6 +268,9 @@ export class OpenRunService {
       throw new BusinessException(ErrorCode.INTERNAL_ERROR, '会话创建失败');
     }
 
+    // 内部哨兵身份：只有 source=SIGNAL 且 WatcherService 传了完整身份才参与合并。
+    const signal = input.source === 'SIGNAL' ? normalizeSignal(input.signal) : null;
+
     return withSessionLock(sessionId, async () => {
       // 锁内重读：排队期间会话可能被并发改相位/删除
       const latest = await this.deps.sessionService.getSession(sessionId);
@@ -230,69 +281,34 @@ export class OpenRunService {
         throw new BusinessException(ErrorCode.PARAM_INVALID, '只能触发该会话所属的 Agent');
       }
       const busy = this.deps.isSessionBusy(sessionId) || isActivePhase(latest.phase);
+      const dispatch = sessionDispatch();
       if (busy) {
-        // 忙则排队：落 source_type + open_trigger_id 两列（类比 scheduledTaskId 回写绑定）
-        await this.deps.messageQueueService.enqueue(
-          sessionId, input.userId, message, null, null, input.source, input.triggerId ?? null, input.callLogId ?? null,
-          input.externalEvent?.id ?? null, input.externalEvent?.scope ?? null,
-        );
-        return { sessionId, messageId: null, queued: true, terminalPhase: 'COMPLETED' as const };
+        // 忙则排队：哨兵命中同源队尾就追加，否则落 source_type + open_trigger_id 按原样入队。
+        return this.enqueueBusy(input, sessionId, message, signal);
+      }
+      // 已有会话且看似空闲：先看当时的队尾是否有同源触发在等（上轮刚结束、队列尚未取走的场景）。
+      // 只处理已在排队的同源消息，不改变其它来源的调度优先级；新建会话不可能命中，跳过探测。
+      // 队列接下来不会被自动消费时（失败暂停 / 调度暂停 / 子任务结果在等）也不追加：
+      // 否则这次触发会被记为成功却一直留在队列里，保持原「直接执行」口径更安全。
+      if (signal != null && input.sessionId != null && await this.queueWillDrain(dispatch, sessionId)) {
+        const probe = await this.enqueueSignal(input, sessionId, message, signal, 'onlyIfMatching');
+        if (probe !== 'miss') return queuedResult(sessionId);
+      }
+      // source 由 WatcherService / 开放路由分别写死；不接受请求体指定准入级别。
+      const runId = await dispatch?.tryStart(sessionId, input.source === 'SIGNAL' ? 'FRESH_SIGNAL' : 'OTHER');
+      if (runId === null) {
+        // 预约被拒：必须在锁内重新读取队尾（不复用上面探测的结果），一次事务完成合并或插入。
+        return this.enqueueBusy(input, sessionId, message, signal);
       }
 
-      const executionId = randomUUID();
-      const startedAt = Date.now();
-      const previousPhase = latest.phase ?? 'IDLE';
-      const begun = await this.beginExecution(sessionId, executionId, input);
-      if (begun.duplicate) {
-        await this.deps.sessionService.updatePhase(sessionId, previousPhase).catch(() => undefined);
-        await this.rollbackDuplicateAttempt(input, sessionId, null);
-        const duplicate = await this.externalEventTrace(input);
-        return {
-          sessionId: duplicate?.sessionId ?? sessionId,
-          messageId: null,
-          queued: false,
-          terminalPhase: duplicate == null ? 'CANCELLED' as const : terminalPhaseOf(duplicate.status),
-          deduplicated: true,
-        };
-      }
-      await this.deps.sessionService.updatePhase(sessionId, 'RUNNING');
-      let savedMessage: Message;
+      let outcome: DispatchOutcome = 'RELEASED';
       try {
-        savedMessage = await this.deps.sessionService.saveMessage(sessionId, 'USER', message, null, null, null, 0, null);
-      } catch (e) {
-        await this.deps.sessionService.updatePhase(sessionId, previousPhase).catch(() => undefined);
-        await this.deps.taskTerminalService.releaseExecutionLease?.(begun.lease).catch(() => undefined);
-        throw e;
+        const result = await this.execute(input, sessionId, session, latest, () => { outcome = 'FAILED'; });
+        outcome = result.terminalPhase;
+        return result;
+      } finally {
+        if (runId != null) await dispatch!.finish(sessionId, runId, outcome);
       }
-
-      let terminalPhase: 'COMPLETED' | 'FAILED' | 'CANCELLED';
-      if (this.deps.liveExecution != null) {
-        // liveExecution（runExecution）内部吞掉失败/取消并落终态后正常返回，
-        // 必须回读会话真实终态（照抄 executeTask 的回读逻辑）
-        await this.deps.liveExecution(
-          session, input.userId, executionId, savedMessage, startedAt, null,
-          input.source, input.externalEvent ?? null, begun.lease,
-        );
-        const after = await this.deps.sessionService.getSession(sessionId);
-        const actual = after?.phase;
-        terminalPhase = actual === 'FAILED' || actual === 'CANCELLED' ? actual : 'COMPLETED';
-        const racedDuplicate = await this.externalEventTrace(input);
-        if (racedDuplicate != null && racedDuplicate.executionId !== executionId) {
-          await this.rollbackDuplicateAttempt(input, sessionId, savedMessage.id ?? null);
-          return {
-            sessionId: racedDuplicate.sessionId, messageId: null, queued: false,
-            terminalPhase: terminalPhaseOf(racedDuplicate.status), deduplicated: true,
-          };
-        }
-      } else {
-        // 兜底路径（测试/装配缺失）：显式落 COMPLETED 终态并带来源
-        await this.deps.harnessService.executeFromEvent(sessionId, executionId, noopListener(), null, begun.lease);
-        await this.deps.taskTerminalService.finishExecution(
-          sessionId, input.userId, 'COMPLETED', executionId, undefined, input.source, begun.lease,
-        );
-        terminalPhase = 'COMPLETED';
-      }
-      return { sessionId, messageId: savedMessage.id ?? null, queued: false, terminalPhase };
     });
   }
 
@@ -358,5 +374,134 @@ export class OpenRunService {
       }
       throw new BusinessException(ErrorCode.ADMISSION_UNAVAILABLE);
     }
+  }
+
+  /**
+   * 队列接下来是否会被自动消费（技术方案 2026-12-15 §4.1 实施取舍）：与调度器 sweep 的
+   * AUTO_DRAIN 判定同源——失败暂停 / 调度暂停 / 有未处理子任务结果时不合并没有意义。
+   * 未装配调度器（精简测试桩）按「会消费」处理，保持既有行为。
+   */
+  private async queueWillDrain(
+    dispatch: SessionDispatchCoordinator | null | undefined, sessionId: number,
+  ): Promise<boolean> {
+    if (dispatch == null) return true;
+    try {
+      return await dispatch.canAutoDrain(sessionId);
+    } catch (e) {
+      // 判定失败按「不会消费」保守处理：宁可直跑一轮，也不让触发滞留在队列里。
+      console.warn(`队列自动消费判定失败, sessionId=${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
+
+  /**
+   * 入队出口：忙或预约被拒时使用。哨兵带内部身份时一次事务完成合并或插入，
+   * 否则沿用原有 enqueue（source/trigger/callLog 三列照旧落库）。
+   */
+  private async enqueueBusy(
+    input: OpenRunInput, sessionId: number, message: string, signal: OpenRunSignal | null,
+  ): Promise<OpenRunResult> {
+    if (signal == null) {
+      // 落 source_type + open_trigger_id 两列（类比 scheduledTaskId 回写绑定）
+      await this.deps.messageQueueService.enqueue(
+        sessionId, input.userId, message, null, null, input.source, input.triggerId ?? null, input.callLogId ?? null,
+        input.externalEvent?.id ?? null, input.externalEvent?.scope ?? null,
+      );
+      return queuedResult(sessionId);
+    }
+    await this.enqueueSignal(input, sessionId, message, signal, 'always');
+    return queuedResult(sessionId);
+  }
+
+  /** 哨兵入队：merged/inserted 已提交（提交后刷新队列快照），miss 表示未写任何数据。 */
+  private async enqueueSignal(
+    input: OpenRunInput, sessionId: number, message: string, signal: OpenRunSignal, mode: SignalEnqueueMode,
+  ): Promise<SignalEnqueueOutcome> {
+    const outcome = await this.deps.messageQueueService.enqueueSignal({
+      sessionId,
+      userId: input.userId,
+      content: message,
+      watcherId: signal.watcherId,
+      triggeredAt: signal.triggeredAt,
+    }, mode);
+    if (outcome !== 'miss') await this.notifyQueueChanged(sessionId, input.userId);
+    return outcome;
+  }
+
+  /** 队列刷新推送：失败只记录会话与错误（不打印正文），不回滚已经提交的触发。 */
+  private async notifyQueueChanged(sessionId: number, userId: number): Promise<void> {
+    if (this.deps.onQueueChanged == null) return;
+    try {
+      await this.deps.onQueueChanged(sessionId, userId);
+    } catch (e) {
+      console.warn(`队列刷新推送失败, sessionId=${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+
+  private async execute(input: OpenRunInput, sessionId: number, session: Session, latest: Session,
+    onStarted: () => void): Promise<OpenRunResult> {
+    // 未显式携带模型的开放触发：偏好优先于会话旧模型（复用会话时 session.model_id 往往非空）。
+    const preferenceModelId = await this.deps.userAgentModelService?.resolveForUser(input.userId, latest.agentId) ?? null;
+    if (preferenceModelId != null) {
+      await this.deps.sessionService.updateModelId?.(sessionId, preferenceModelId);
+      session.modelId = preferenceModelId;
+    }
+
+    const executionId = randomUUID();
+    const startedAt = Date.now();
+    const previousPhase = latest.phase ?? 'IDLE';
+    const begun = await this.beginExecution(sessionId, executionId, input);
+    if (begun.duplicate) {
+      await this.deps.sessionService.updatePhase(sessionId, previousPhase).catch(() => undefined);
+      await this.rollbackDuplicateAttempt(input, sessionId, null);
+      const duplicate = await this.externalEventTrace(input);
+      return {
+        sessionId: duplicate?.sessionId ?? sessionId,
+        messageId: null,
+        queued: false,
+        terminalPhase: duplicate == null ? 'CANCELLED' as const : terminalPhaseOf(duplicate.status),
+        deduplicated: true,
+      };
+    }
+    await this.deps.sessionService.updatePhase(sessionId, 'RUNNING');
+    let savedMessage: Message;
+    try {
+      savedMessage = await this.deps.sessionService.saveMessage(sessionId, 'USER', input.message, null, null, null, 0, null);
+    } catch (e) {
+      await this.deps.sessionService.updatePhase(sessionId, previousPhase).catch(() => undefined);
+      await this.deps.taskTerminalService.releaseExecutionLease?.(begun.lease).catch(() => undefined);
+      throw e;
+    }
+
+    onStarted();
+    let terminalPhase: 'COMPLETED' | 'FAILED' | 'CANCELLED';
+    if (this.deps.liveExecution != null) {
+      // liveExecution（runExecution）内部吞掉失败/取消并落终态后正常返回，
+      // 必须回读会话真实终态（照抄 executeTask 的回读逻辑）
+      await this.deps.liveExecution(
+        session, input.userId, executionId, savedMessage, startedAt, null,
+        input.source, input.externalEvent ?? null, begun.lease,
+      );
+      const after = await this.deps.sessionService.getSession(sessionId);
+      const actual = after?.phase;
+      terminalPhase = actual === 'FAILED' || actual === 'CANCELLED' ? actual : 'COMPLETED';
+      const racedDuplicate = await this.externalEventTrace(input);
+      if (racedDuplicate != null && racedDuplicate.executionId !== executionId) {
+        await this.rollbackDuplicateAttempt(input, sessionId, savedMessage.id ?? null);
+        return {
+          sessionId: racedDuplicate.sessionId, messageId: null, queued: false,
+          terminalPhase: terminalPhaseOf(racedDuplicate.status), deduplicated: true,
+        };
+      }
+    } else {
+      // 兜底路径（测试/装配缺失）：显式落 COMPLETED 终态并带来源
+      await this.deps.harnessService.executeFromEvent(sessionId, executionId, noopListener(), null, begun.lease);
+      await this.deps.taskTerminalService.finishExecution(
+        sessionId, input.userId, 'COMPLETED', executionId, undefined, input.source, begun.lease,
+      );
+      terminalPhase = 'COMPLETED';
+    }
+    return { sessionId, messageId: savedMessage.id ?? null, queued: false, terminalPhase };
   }
 }

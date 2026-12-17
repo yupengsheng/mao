@@ -1,4 +1,4 @@
-import type { TaskWaitVO, WsTaskPhase } from '@mao/contracts'
+import type { SessionDispatchSnapshot, TaskWaitVO, WsTaskPhase } from '@mao/contracts'
 
 export type SessionStatus = 'ACTIVE' | 'ARCHIVED'
 
@@ -31,6 +31,7 @@ export interface CloudProject {
 }
 
 export interface Session {
+  dispatch?: SessionDispatchSnapshot
   id: string
   agentId: string
   agentName: string

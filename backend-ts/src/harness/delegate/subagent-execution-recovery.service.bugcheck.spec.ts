@@ -17,6 +17,7 @@ import { SubagentExecutionRecoveryService } from './subagent-execution-recovery.
 
 function harness(messages: Array<Record<string, unknown>>) {
   const executionMapper = {
+    keepAlive: () => ({ close: vi.fn(), bind: vi.fn(), check: async () => true }),
     claimRecovering: vi.fn(async () => true),
     updateTerminal: vi.fn(async () => true),
   };
@@ -49,7 +50,7 @@ function harness(messages: Array<Record<string, unknown>>) {
     { loadValidated: vi.fn(async () => null), boundaryOf: vi.fn(() => 0) } as never,
     { getDefinition: vi.fn(() => ({ name: 'coder' })) } as never,
     vi.fn(async () => ({ currentRound: 0 })) as never,
-    { registerCancelFlag: vi.fn(() => ({ get: () => false })), removeCancelFlag: vi.fn() } as never,
+    { getCancelFlag: vi.fn(), registerCancelFlag: vi.fn(() => ({ get: () => false })), removeCancelFlag: vi.fn() } as never,
     visibilityService as never,
     { isConnected: vi.fn(async () => true), setTargetForSession: vi.fn(), removeSession: vi.fn() } as never,
   );

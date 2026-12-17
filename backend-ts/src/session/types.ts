@@ -2,6 +2,10 @@ import type { MessageSearchGroup, MessageSearchHit, MessageSearchResult } from '
 export type { MessageSearchGroup, MessageSearchHit, MessageSearchResult };
 
 export interface Session {
+  taskEpoch?: number;
+  stoppedRunId?: string | null;
+  dispatchRevision?: number;
+  subagentHoldReason?: string | null;
   id?: number;
   userId: number;
   agentId?: number | null;
@@ -18,6 +22,11 @@ export interface Session {
   platform?: string | null;
   shellPath?: string | null;
   osVersion?: string | null;
+  /**
+   * LOCAL 会话执行端技能目录（客户端 skill_sync_done 自报的 `~` 展示路径）。
+   * 执行端布局不同（桌面带 hostKey / mao-agent 走 agent-cli），提示词只能按它拼 SKILL.md。
+   */
+  localSkillsDir?: string | null;
   phase?: string | null;
   summary?: string | null;
   startedAt?: string | null;
@@ -107,6 +116,10 @@ export interface MessageQueue {
   externalEventId?: string | null;
   /** 忙时入队透传的外部事件作用域（token:<id> / trigger:<id>） */
   externalEventScope?: string | null;
+  /** 信号哨兵主键（技术方案 2026-12-15 §3.1）：相邻排队消息追加合并的身份依据，NULL=非哨兵入队 */
+  signalWatcherId?: number | null;
+  /** 尚未合并的单条哨兵消息的触发时间（首次合并写入正文头部后清空，仅供后端使用） */
+  signalSingleTriggeredAt?: string | null;
   deleted?: number;
   createdAt?: string | null;
   updatedAt?: string | null;
@@ -171,6 +184,14 @@ export interface SessionTodo {
 }
 
 export interface SubagentExecution {
+  parentEpoch?: number;
+  attemptNo?: number;
+  runtimeUserId?: number | null;
+  recoveryToken?: string | null;
+  executionOwner?: string | null;
+  executionLeaseUntil?: string | null;
+  leaseLive?: number;
+  cancelRequested?: number;
   id?: number;
   parentSessionId?: number | null;
   childSessionId?: number | null;
@@ -199,6 +220,7 @@ export interface SubagentExecution {
 /** 运行中子代理的轻量查询行：仅卡片展示所需字段，不读取结果正文。 */
 export interface RunningSubagentExecutionRow {
   id: number;
+  recoveryToken?: string | null;
   childSessionId: number | null;
   agentType: string | null;
   taskDescription: string | null;

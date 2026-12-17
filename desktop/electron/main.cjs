@@ -1178,8 +1178,11 @@ ipcMain.handle('skill-sync', async (event, { sessionId, syncUrl, token, apiBase 
     fs.mkdirSync(skillsDir, { recursive: true })
     const zip = new AdmZip(zipBuffer)
     zip.extractAllTo(skillsDir, true)
-    sendToRenderer('skill-sync-complete', { sessionId, success: true })
-    return { success: true }
+    // 上报给服务端的是同一目录的 `~` 展示路径：提示词据此拼 SKILL.md，不猜 hostKey。
+    const localSkillsDir = formatLocalRuntimePath(sessionId, 'skills')
+    const result = { sessionId, success: true, localSkillsDir }
+    sendToRenderer('skill-sync-complete', result)
+    return result
   } catch (e) {
     console.error('Skill sync failed:', e)
     sendToRenderer('skill-sync-complete', { sessionId, success: false, error: e.message })

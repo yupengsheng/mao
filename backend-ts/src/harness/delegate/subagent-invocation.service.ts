@@ -5,6 +5,16 @@ import type { Session } from '../deps.js';
 import { SessionTodoMapper } from '../todo/session-todo.mapper.js';
 import { SubagentExecutionMapper } from './subagent-execution.mapper.js';
 
+import { bump, current, lockParent, sameAttempt, supersede, type Parent } from './subagent-result-ledger.js';
+
+async function registrationParent(tx: Db, expected: Parent): Promise<Parent | null> {
+  const parent = await lockParent(tx, expected.id!);
+  if (!current(parent, { parentSessionId: expected.id, parentEpoch: expected.taskEpoch })
+    || !parent.activeRunId || parent.activeRunId !== expected.activeRunId
+    || parent.activeRunId === parent.stoppedRunId || parent.phase === 'CANCELLING') return null;
+  return parent;
+}
+
 export class SubagentInvocationService {
   constructor(private readonly db: Db) {}
 
@@ -23,6 +33,9 @@ export class SubagentInvocationService {
     invocationType: SubagentExecution['invocationType'],
   ): Promise<{ child: Session; execution: SubagentExecution }> {
     return this.db.transaction(async (tx) => {
+      const locked = await registrationParent(tx, parent);
+      if (!locked) throw new Error('父任务已停止或执行权已变更');
+      parent = locked;
       const child: Session = {
         userId: parent.userId,
         agentId: parent.agentId,
@@ -50,10 +63,16 @@ export class SubagentInvocationService {
         // 子代理继承父会话执行端绑定，LOCAL 子会话保持定向投递。
         targetDeviceId: parent.targetDeviceId,
         targetDeviceName: parent.targetDeviceName,
+        // 子代理不单独做技能同步：沿用父会话的执行端技能目录（同机、同 Agent 技能集），
+        // 否则 LOCAL 提示词无法给出可读的 SKILL.md 路径。
+        localSkillsDir: parent.localSkillsDir,
       };
       child.id = await tx.insert('session', child);
       const execution: SubagentExecution = {
         parentSessionId: parent.id,
+        parentEpoch: locked.taskEpoch ?? 0,
+        runtimeUserId: locked.lastRuntimeUserId ?? locked.userId,
+        attemptNo: 1,
         childSessionId: child.id,
         agentType,
         invocationType,
@@ -68,6 +87,7 @@ export class SubagentInvocationService {
       await new SubagentExecutionMapper(tx).updateById(execution.id!, {
         executionStartMessageId: execution.executionStartMessageId,
       });
+      await bump(tx, parent.id!);
       return { child, execution };
     });
   }
@@ -85,8 +105,19 @@ export class SubagentInvocationService {
     task: string,
     parentToolCallId: string,
     beforeUserMessage?: string | null,
+    interrupted?: SubagentExecution,
   ): Promise<{ child: Session; execution: SubagentExecution } | null> {
     return this.db.transaction(async (tx) => {
+      const locked = await registrationParent(tx, parent);
+      if (!locked) return null;
+      parent = locked;
+      const latest = await tx.queryOne<SubagentExecution>(
+        'SELECT * FROM subagent_execution WHERE child_session_id = ? ORDER BY id DESC LIMIT 1 FOR UPDATE', [childSessionId],
+      );
+      if (!latest || !current(locked, latest) || latest.runtimeUserId == null
+        || latest.runtimeUserId !== (locked.lastRuntimeUserId ?? locked.userId)
+        || ['RUNNING', 'RECOVERING'].includes(latest.status ?? '')) return null;
+      if (interrupted && !sameAttempt(interrupted, latest)) return null;
       const child = await tx.queryOne<Session>(
         'SELECT * FROM session WHERE id = ? AND deleted = 0 FOR UPDATE', [childSessionId],
       );
@@ -106,11 +137,18 @@ export class SubagentInvocationService {
       child.phase = 'RUNNING';
       child.modelId = parent.modelId;
       child.lastRuntimeUserId = parentRuntimeUser;
+      if (interrupted && latest.status === 'CANCELLED') {
+        await supersede(tx, latest);
+        if (latest.deliveryStatus === 'PENDING') await tx.updateById('subagent_execution', latest.id!, { deliveryStatus: 'SUPPRESSED' });
+      }
       if (beforeUserMessage && beforeUserMessage.trim() !== '') {
         await tx.insert('message', assistantMessage(childSessionId, beforeUserMessage));
       }
       const execution: SubagentExecution = {
         parentSessionId: parent.id,
+        parentEpoch: locked.taskEpoch ?? 0,
+        runtimeUserId: locked.lastRuntimeUserId ?? locked.userId,
+        attemptNo: 1,
         childSessionId,
         agentType,
         invocationType: 'FOLLOWUP',
@@ -125,6 +163,7 @@ export class SubagentInvocationService {
       await new SubagentExecutionMapper(tx).updateById(execution.id!, {
         executionStartMessageId: execution.executionStartMessageId,
       });
+      await bump(tx, parent.id!);
       return { child, execution };
     });
   }

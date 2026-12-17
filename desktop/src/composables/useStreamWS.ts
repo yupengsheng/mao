@@ -211,6 +211,8 @@ const pendingSkillSyncDones = new Map<number, {
   success: boolean
   error?: string
   syncId?: string
+  /** 执行端实际技能目录（主进程给的 `~` 展示路径）：服务端据此拼提示词 SKILL.md 路径。 */
+  localSkillsDir?: string
 }>()
 
 /**
@@ -219,7 +221,7 @@ const pendingSkillSyncDones = new Map<number, {
  */
 const activeSkillSyncIds = new Map<number, string>()
 
-function sendOrQueueSkillSyncDone(data: { sessionId: number; success: boolean; error?: string }) {
+function sendOrQueueSkillSyncDone(data: { sessionId: number; success: boolean; error?: string; localSkillsDir?: string }) {
   const payload = { ...data, syncId: activeSkillSyncIds.get(data.sessionId) }
   if (ws?.readyState === WebSocket.OPEN && connected.value) {
     ws.send(JSON.stringify({
@@ -227,7 +229,8 @@ function sendOrQueueSkillSyncDone(data: { sessionId: number; success: boolean; e
       sessionId: payload.sessionId,
       success: payload.success,
       error: payload.error,
-      syncId: payload.syncId ?? null
+      syncId: payload.syncId ?? null,
+      localSkillsDir: payload.localSkillsDir ?? null
     }))
     pendingSkillSyncDones.delete(payload.sessionId)
     activeSkillSyncIds.delete(payload.sessionId)
@@ -250,7 +253,8 @@ function flushPendingSkillSyncDones() {
       sessionId: data.sessionId,
       success: data.success,
       error: data.error,
-      syncId: data.syncId ?? null
+      syncId: data.syncId ?? null,
+      localSkillsDir: data.localSkillsDir ?? null
     }))
     activeSkillSyncIds.delete(data.sessionId)
   }
@@ -785,8 +789,8 @@ export function useStreamWS() {
     return sendReliable(payload)
   }
 
-  async function cancel(sessionId: string): Promise<boolean> {
-    return sendReliable({ type: 'cancel', sessionId: Number(sessionId) })
+  async function cancel(sessionId: string, stopTask = false): Promise<boolean> {
+    return sendReliable({ type: 'cancel', sessionId: Number(sessionId), ...(stopTask ? { stopTask } : {}) })
   }
 
   async function retryExecution(sessionId: string): Promise<boolean> {
@@ -1273,6 +1277,22 @@ export function useStreamWS() {
 
       case 'session_already_running':
         if (sessionId) {
+          if (data?.queued === true) {
+            // 广播回执：仅处理本端这次发送。不能清掉抢先取得执行权的另一轮回调或输出。
+            const id = data.tempEventId
+            if (!id) break
+            const list = sessionStore.getMessages(sessionId)
+            const index = list.findIndex(m => m.role === 'user' && (m.id === `msg_${id}_user` || m.id === `side_user_${id}`))
+            if (index < 0) break
+            const ownExecution = activeExecutionIds.get(sessionId) === id
+            if (ownExecution) activeExecutionIds.delete(sessionId)
+            if ((ownExecution || !activeExecutionIds.has(sessionId)) && index === list.length - 2) {
+              sessionStore.removeTrailingEmptyAssistant(sessionId)
+            }
+            list.splice(index, 1)
+            messageSavedCallbacks.forEach(callback => callback(sessionId, null, true))
+            break
+          }
           // 同为落库前拒绝：不发 user_message_saved，等待保存确认的发送方要立即失败，
           // 否则输入框卡「正在保存…」直到 60s 超时（与 error 帧同一口径）。
           failMessageSaved(sessionId)
@@ -1345,8 +1365,8 @@ export function useStreamWS() {
         if (sessionId && data?.messageId != null) {
           const noticeId = String(data.messageId)
           const metadata = parseNoticeMetadata(data.metadata)
-          // 仅处理带后台子代理标记的通知；其他来源的助手消息不在这里插入
-          if (metadata?.backgroundSubagentCompletion != null
+          // 子代理完成卡与主代理异步汇报都是服务端直接落库的消息。
+          if ((metadata?.backgroundSubagentCompletion != null || metadata?.backgroundReviewRunId != null)
             && !sessionStore.getMessages(sessionId).some(m => String(m.id) === noticeId)) {
             // 插在流式气泡之前：通知到达时主线往往还在流式输出，append 到尾部会让
             // 下一个 delta 新建空气泡，把同一轮回复劈成两段。
@@ -1362,7 +1382,13 @@ export function useStreamWS() {
         break
       }
 
+      case 'session_dispatch_updated':
+        // 重连重发 subscribe 时服务端也用此帧下发初始态，不受单轮 executionId 过滤。
+        if (sessionId) sessionStore.applySessionDispatch(sessionId, data)
+        break
+
       case 'session_snapshot':
+        if (sessionId && data?.dispatch) sessionStore.applySessionDispatch(sessionId, data.dispatch)
         // Subscribe also reconciles a terminal state missed while the socket was disconnected.
         if (sessionId && data?.phase) {
           if (data.executionId) rebindActiveExecution(sessionId, data.executionId)

@@ -46,7 +46,7 @@ function installDomShims() {
   }
 }
 
-function mountInput(pinia: Pinia, draftKey: string) {
+function mountInput(pinia: Pinia, draftKey: string, props: Partial<InstanceType<typeof ChatInput>['$props']> = {}) {
   installDomShims()
   const el = document.createElement('div')
   document.body.appendChild(el)
@@ -55,6 +55,7 @@ function mountInput(pinia: Pinia, draftKey: string) {
   const app = createApp({
     setup() {
       return () => h(ChatInput, {
+        ...props,
         draftKey: key.value,
         ref: (value: unknown) => {
           exposed.api = value as ChatInputApi | null
@@ -120,6 +121,52 @@ describe('ChatInput 草稿换行与生命周期', () => {
     await second.settle()
     expect(second.api()?.getPlainText()).toBe('1\n2\n3')
     second.destroy()
+  })
+
+  it('后台期间输入可用，独立按钮发出整任务停止', async () => {
+    const onStopTask = vi.fn()
+    const input = mountInput(pinia, 's:9', {
+      onStopTask,
+      dispatch: {
+        sessionId: 9, revision: 1, mainState: 'IDLE', activeChildren: 2, unhandledResults: 0,
+        queuePausedReason: 'CHILDREN_ACTIVE', queuedCount: 1, canSendNow: true, canStopTask: true,
+      },
+    })
+    await input.settle()
+    expect(document.body.textContent).toContain('2 个子代理正在后台执行')
+    const button = document.querySelector<HTMLButtonElement>('.dispatch-hint button')!
+    expect(button.textContent).toBe('停止')
+    button.click()
+    expect(onStopTask).toHaveBeenCalledTimes(1)
+    input.api()?.restoreContent('不要发布生产', [])
+    expect(input.api()?.getPlainText()).toBe('不要发布生产')
+    input.destroy()
+  })
+
+  it('后台任务中断时同时给出「继续任务」与「忽略」两个出口', async () => {
+    const onResumeTask = vi.fn()
+    const onStopTask = vi.fn()
+    const input = mountInput(pinia, 's:9', {
+      onResumeTask,
+      onStopTask,
+      dispatch: {
+        sessionId: 9, revision: 1, mainState: 'IDLE', activeChildren: 0, unhandledResults: 1,
+        queuePausedReason: 'RECOVERY_REQUIRED', queuedCount: 1, canSendNow: true, canStopTask: true,
+      },
+    })
+    await nextTick()
+    expect(document.body.textContent).toContain('后台任务中断，需要你选择继续或停止')
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('.dispatch-hint button')]
+    expect(buttons.map(button => button.textContent)).toEqual(['继续任务', '忽略'])
+    // 「继续」不能被渲染成危险操作，且是正向出口
+    expect(buttons[0].classList.contains('resume')).toBe(true)
+    buttons[0].click()
+    expect(onResumeTask).toHaveBeenCalledTimes(1)
+    expect(onStopTask).not.toHaveBeenCalled()
+    // 连点只发起一次
+    buttons[0].click()
+    expect(onResumeTask).toHaveBeenCalledTimes(1)
+    input.destroy()
   })
 
   it('已经存成纯文本的历史草稿恢复时修复换行和空行', async () => {

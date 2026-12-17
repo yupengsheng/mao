@@ -24,6 +24,7 @@ import { createFeishuRecoveryProgressHelper } from './feishu-cards.js';
 import { createFeishuUserIdHelper } from './feishu-session.js';
 import { FeishuInboundQueueRepository } from './feishu/inbound-queue.repository.js';
 import { FeishuTaskQueueService } from './feishu/inbound-queue.service.js';
+import type { UserAgentModelService } from './model/user-agent-model.service.js';
 import { createPlatformQueueRelay, createQueuePositionHelper } from './app-utils.js';
 import { createPersistCancelledHelper } from './app-utils.js';
 import { AgentFeishuInboundHandler } from './feishu/agent-inbound-handler.js';
@@ -67,6 +68,7 @@ export interface FeishuHandlerDeps {
   getFeishuClient: FeishuClientHelper['getFeishuClient'];
   getFeishuChatTitle: FeishuClientHelper['getFeishuChatTitle'];
   sendFeishuText: FeishuClientHelper['sendFeishuText'];
+  userAgentModelService?: UserAgentModelService | null;
   /** harness/agentLoop 已于本模块之前装配完成（钉钉运行时需要真实实例）。 */
   harness: HarnessService;
   agentLoop: AgentLoop;
@@ -98,8 +100,10 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
     feishuMessageRepository, feishuMessageService, getFeishuClient, getFeishuChatTitle, sendFeishuText,
   } = d;
   const feishuSenderNames = new Map<string, Promise<string | null>>();
-  const { applyFeishuBotConfig, ensureFeishuSessionTitle } = createFeishuSessionHelper({
+  const { applyFeishuBotConfig, applyFeishuUserModelPreference, ensureFeishuSessionTitle } = createFeishuSessionHelper({
     feishuBots: d.feishuBots, sessionService: d.sessionService, sessionRepo: d.sessionRepo, agentService: d.agentService, modelService: d.modelService, getFeishuChatTitle,
+    userAgentModelService: d.userAgentModelService ?? null,
+    runtimeIdentityMode: cfg.app.harness.runtimeIdentityMode,
   });
   ctx.notifyFeishuPendingMismatch = async (pending: any) => {
     await sendFeishuText(pending.appId, pending.event, FEISHU_ECP_IDENTITY_MISMATCH_TEXT);
@@ -127,6 +131,11 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
   const feishuInboundHandler = new AgentFeishuInboundHandler({
     registry: d.wsRegistry,
     cardToolTickMs: cfg.feishu.bot.cardToolTickMs,
+    // 每轮执行前重放机器人/用户偏好配置（技术方案 2026-12-15）。
+    applyBotConfig: (sessionId: number, botId: number, executionUserId: number | null) =>
+      applyFeishuBotConfig(sessionId, botId, executionUserId),
+    applyUserModelPreference: (sessionId: number, executionUserId: number | null) =>
+      applyFeishuUserModelPreference(sessionId, executionUserId),
     resolveStreamUserId: async (sessionId: number) => {
       const session = await d.sessionService.getSession(sessionId).catch(() => null);
       return session?.userId ?? null;
@@ -137,7 +146,7 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         const conversation = context.chatType === 'group'
           ? await feishuMessageService.getOrCreateGroup(accountId, context)
           : await feishuMessageService.getOrCreateP2p(accountId, context, triggerUserId);
-        await applyFeishuBotConfig(conversation.sessionId, Number(accountId));
+        await applyFeishuBotConfig(conversation.sessionId, Number(accountId), triggerUserId);
         void ensureFeishuSessionTitle(conversation.sessionId, Number(accountId), context);
         return { id: conversation.sessionId, workspace: conversation.workspace ?? null, executionUserId: triggerUserId ?? null };
       },
@@ -170,7 +179,7 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         const triggerUserId = await resolveFeishuUserId(accountId, context);
         if (triggerUserId == null) throw new Error(`飞书用户未绑定: ${context.senderId ?? ''}`);
         const conversation = await feishuMessageService.createP2pSession(accountId, context, triggerUserId);
-        await applyFeishuBotConfig(conversation.sessionId, Number(accountId));
+        await applyFeishuBotConfig(conversation.sessionId, Number(accountId), triggerUserId);
         return { id: conversation.sessionId };
       },
       switchSession: async (accountId: any, context: any, targetSessionId: number) => {
@@ -184,7 +193,7 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         }
         const conversation = await feishuMessageService.switchP2pSession(accountId, context, targetSessionId, triggerUserId);
         if (conversation == null) return null;
-        await applyFeishuBotConfig(conversation.sessionId, Number(accountId));
+        await applyFeishuBotConfig(conversation.sessionId, Number(accountId), triggerUserId);
         return { id: conversation.sessionId };
       },
       findSessionByMessageId: (accountId: any, messageId: any) => feishuMessageService.findP2pMessageSession(accountId, messageId),
@@ -216,7 +225,7 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         const result = await feishuMessageService.getOrCreateThreadSession(accountId, context);
         if (result == null) return null;
         const triggerUserId = await resolveFeishuUserId(accountId, context);
-        await applyFeishuBotConfig(result.sessionId, Number(accountId));
+        await applyFeishuBotConfig(result.sessionId, Number(accountId), triggerUserId);
         return { sessionId: result.sessionId, rootMessageId: result.rootMessageId, workspace: result.workspace ?? null, executionUserId: triggerUserId ?? null };
       },
     },
@@ -541,6 +550,8 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
   });
   const dingtalk = createDingtalkRuntime({
     db,
+    userAgentModelService: d.userAgentModelService ?? null,
+    runtimeIdentityMode: cfg.app.harness.runtimeIdentityMode,
     config: {
       enabled: cfg.dingtalk.enabled,
       appSecretKey: cfg.dingtalk.appSecretKey,

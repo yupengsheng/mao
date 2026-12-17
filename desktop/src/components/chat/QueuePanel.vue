@@ -1,10 +1,14 @@
 <template>
-  <div v-if="queueMessages.length > 0" class="queue-panel">
+  <div v-if="queueMessages.length > 0 || (pauseReason && dispatch?.queuedCount)" class="queue-panel">
     <div class="queue-header">
-      <span class="queue-title" role="status" aria-live="polite">待发送消息 ({{ queueMessages.length }})</span>
+      <span class="queue-title" role="status" aria-live="polite">待发送消息 ({{ queueMessages.length || dispatch?.queuedCount }})</span>
       <button v-if="queueMessages.length > 5" class="toggle-btn" @click="expanded = !expanded">
         {{ expanded ? '收起' : '展开' }}
       </button>
+    </div>
+
+    <div v-if="pauseBanner" class="queue-blocked" role="status">
+      {{ pauseBanner }}<span v-if="oldest"> · 最早排队：{{ oldest }}</span>
     </div>
 
     <VueDraggable
@@ -96,6 +100,8 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { VueDraggable } from 'vue-draggable-plus'
 import type { SortableEvent } from 'vue-draggable-plus'
+import { formatDateTime } from '../../utils/datetime'
+import { queuePauseBanner } from '../../utils/sessionDispatch'
 import { useSessionStore } from '../../stores/session'
 import type { QueueMessage } from '../../types/chat'
 import { splitUserMessageForDisplay, summarizeQuote, type DisplaySegment } from '../../utils/selection-quote'
@@ -120,6 +126,17 @@ const queueMessages = computed(() => {
     return sessionStore.getQueueMessages(props.sessionId)
   }
   return sessionStore.activeQueueMessages
+})
+
+const dispatch = computed(() => {
+  const sid = props.sessionId ?? sessionStore.activeSessionId
+  return sid ? sessionStore.getSessionDispatch(sid) : undefined
+})
+const pauseReason = computed(() => dispatch.value?.queuePausedReason)
+const pauseBanner = computed(() => queuePauseBanner(dispatch.value))
+const oldest = computed(() => {
+  const times = queueMessages.value.map(item => formatDateTime(item.createdAt)).filter(Boolean)
+  return times.sort()[0]
 })
 
 const expanded = ref(false)

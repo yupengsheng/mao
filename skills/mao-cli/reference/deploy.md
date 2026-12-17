@@ -43,6 +43,8 @@
 └── runtime/
 ```
 
+**本机 GUI 自动化（open-computer-use 技能）**：内置技能 `open-computer-use` 是 **LOCAL 桌面技能**，服务器侧零依赖——`ocu` 与 Node 装在用户自己的电脑上，**不进 `mao-runtime` 镜像**。用户侧要求：`npm install -g open-computer-use`（macOS 14+ 另需给「Open Computer Use」授予辅助功能与屏幕录制权限）。注意三点：① CLOUD 容器无 GUI 不可用，而技能授权是 Agent 级、执行模式是会话级，同一 Agent 的 CLOUD 会话也会注入，靠技能内覆盖层 `mao-runtime.md` 的环境短路兜底；② 审批只到 shell 工具这一层，**GUI 动作本身没有语义级审批**——`--calls` / REPL 内后续动作不再逐条确认，安全边界由技能内安全规则与用户确认承担；③ 模型看不到截图，技能按 AX 文本操作（详见技能目录 `mao-runtime.md`）。可选的 MCP 通道：把 `ocu mcp` 注册为 MCP server，stdio 的 `command` 必须填绝对路径（桌面 MCP 进程的 PATH 不是 shell 登录壳的 PATH），且图片同样不可见。
+
 首次创建数据目录：
 
 ```bash
@@ -65,6 +67,7 @@ docker compose up -d --build
 - **HTTP 端口**经 `MAO_HTTP_PORT` 覆盖（默认 80）。外层另有反代时，把其出口 IP 追加到 `TRUSTED_PROXY_ADDRESSES`（逗号分隔；内置 Nginx 固定 IP `172.28.0.10` 已默认包含）。
 - **数据全部在 named 卷**：`mysql-data`、`mao-workspace`、`mao-skills`、`mao-userskills`、`mao-skill-views`、`mao-uploads`、`mao-send-files`、`mao-runtime`、`mao-users`、`mao-share`、`mao-secrets`（备份即备份这些卷）。`skills/`（内置技能）以只读 bind mount 跟随仓库检出。
 - **升级**：`git pull && docker compose up -d --build`——前端 dist 由一次性构建容器重新同步进卷，MySQL 数据不受影响。
+- **前置决策模型迁移（V241 起）**：新版本接管流量后，先在 `backend-ts` 目录执行 `npm run migrate:approval-decision-model -- --dry-run` 核对端点 / 模型 / 旧配置摘要，再执行 `npm run migrate:approval-decision-model`：脚本会把旧 `approval.jev.endpoint` / `model` / `apiKey` 三行迁成一条 `decision` 类型模型，并把 `approval.decisionModelId` 指向它，随后清理旧三行。**迁移前前置决策保持关闭（仍走 LLM 审批，不会少审）**，审批功能本身不受影响；回滚用同命令加 `--rollback`（建议先加 `--dry-run`）。Docker 部署在 backend 容器内执行同命令。
 - **运行时模式**：CLOUD 默认 host 模式（Agent 在后端容器内执行）；要启用每用户容器隔离，先构建 `mao-runtime` 镜像（见下文容器隔离章节），再按该章节挂载 Docker socket 并配置 `MAO_CONTAINER_*`。
 - 服务组成：`mysql`（不发布端口）+ `backend`（后端与 Agent Harness）+ `desktop-dist` / `admin-dist`（一次性构建容器，dist 拷进卷后退出）+ `nginx`（单域名入口与静态资源）。镜像构建见 `docker/`（`backend.Dockerfile` / `desktop.Dockerfile` / `admin.Dockerfile` / `nginx.conf` / `entrypoint.sh`）；与 `Dockerfile.runtime`（容器隔离运行时镜像）相互独立。
 

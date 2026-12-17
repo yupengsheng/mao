@@ -19,6 +19,8 @@ export interface Session {
   platform?: string | null;
   shellPath?: string | null;
   osVersion?: string | null;
+  /** LOCAL 会话执行端技能目录（客户端上报的 `~` 展示路径，提示词据此拼 SKILL.md）。 */
+  localSkillsDir?: string | null;
   /** LOCAL 会话绑定的执行端设备 id（空=未绑定）。 */
   targetDeviceId?: string | null;
   /** 执行端设备名快照（hostname）。 */
@@ -59,6 +61,10 @@ export interface MessageQueueItem {
   externalEventId?: string | null;
   /** 忙时入队透传的外部事件作用域 */
   externalEventScope?: string | null;
+  /** 信号哨兵主键（技术方案 2026-12-15 §3.1）：相邻排队消息追加合并的身份依据 */
+  signalWatcherId?: number | null;
+  /** 尚未合并的单条哨兵消息的触发时间（首次合并写入正文头部后清空） */
+  signalSingleTriggeredAt?: string | null;
   createdAt?: string | Date | null;
 }
 

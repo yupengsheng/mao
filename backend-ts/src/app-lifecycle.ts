@@ -323,7 +323,14 @@ export function assembleLifecycle(deps: LifecycleDeps): LifecycleResult {
         console.error(`飞书队列启动恢复消费失败, sessionId=${sessionId}`, error);
       });
     }
-  }).catch((error: unknown) => console.error('飞书入站队列启动恢复失败', error));
+  }).catch((error: unknown) => console.error('飞书入站队列启动恢复失败', error))
+    .finally(() => {
+      // shutdown 可能早于恢复链完成；关闭后禁止重新拉起 timer。
+      if (ctx.closing == null) {
+        d.browserReplayLifecycleService?.start?.();
+        d.dispatch?.start();
+      }
+    });
 
   crash.startPeriodicSweep();
 

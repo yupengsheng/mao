@@ -127,6 +127,19 @@ export class TaskTerminalService {
     private readonly ownerInstance: string = '',
   ) {}
 
+  /**
+   * 会话需主动关闭浏览器时的出口（会话删除）。终态不再停浏览器——浏览器租约挂在 Mao
+   * 会话上，任务 COMPLETED/FAILED/CANCELLED 后浏览器与登录态留给下一轮
+   * （docs/plan/2026-12/2026-12-14-browser-session-lease-technical-design.md §3.2）。
+   * setter 晚绑定（StreamingWsHandler 构造晚于本服务）。钩子保留在终态服务上，供
+   * deleteSession 清理链（先停浏览器、再删运行时目录）复用。
+   */
+  private browserLiveStopHandler: ((sessionId: number) => void) | null = null;
+
+  setBrowserLiveStopHandler(handler: ((sessionId: number) => void) | null): void {
+    this.browserLiveStopHandler = handler;
+  }
+
   async beginExecution(
     sessionId: number,
     executionId?: string,
@@ -382,6 +395,20 @@ export class TaskTerminalService {
 
     this.dispatchMemoryExtraction(session, phase);
     return { settled };
+  }
+
+  /**
+   * 主动停止该会话的浏览器直播（会话删除路径；终态不走这里，见 §3.2）。异常全吞——
+   * 停直播失败只影响画面收尾，绝不能阻断删除清理链。
+   */
+  stopBrowserLive(sessionId: number): void {
+    const handler = this.browserLiveStopHandler;
+    if (handler == null) return;
+    try {
+      handler(sessionId);
+    } catch (e) {
+      console.warn(`[browser-live] stop on session delete failed: sessionId=${sessionId}, error=${(e as Error).message}`);
+    }
   }
 
   private async settleTask(

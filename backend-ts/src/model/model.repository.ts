@@ -66,6 +66,13 @@ export class MysqlLlmModelRepository implements LlmModelRepository {
     );
   }
 
+  listActiveByType(modelType: string): Promise<LlmModel[]> {
+    return this.db.query<LlmModel>(
+      `SELECT * FROM llm_model WHERE status = 1 AND model_type = ? AND ${notDeleted()} ORDER BY name ASC`,
+      [modelType],
+    );
+  }
+
   findFirstActiveByType(modelType: string): Promise<LlmModel | null> {
     return this.db.queryOne<LlmModel>(
       `SELECT * FROM llm_model WHERE status = 1 AND model_type = ? AND ${notDeleted()} ORDER BY id ASC LIMIT 1`,

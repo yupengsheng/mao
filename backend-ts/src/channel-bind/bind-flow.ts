@@ -128,8 +128,12 @@ export function feishuUnionIdOf(pending: { event: Pick<FeishuNormalizedMessage, 
   return pending.event.senderUnionId ?? pending.event.senderId ?? null;
 }
 
-export function dingtalkUnionIdOf(pending: { event: { senderUnionId?: string | null } }): string | null {
-  return pending.event.senderUnionId ?? null;
+/**
+ * 钉钉发送者 unionId：事件经常不带 senderUnionId（开放平台文档列为可选），回退到企业内 userid。
+ * 入站匹配本来就以 senderUserid 为主键，密码档绑定的是事件发送者本人，因此回退不改变身份语义。
+ */
+export function dingtalkUnionIdOf(pending: { event: { senderUnionId?: string | null; senderUserid?: string | null } }): string | null {
+  return pending.event.senderUnionId ?? pending.event.senderUserid ?? null;
 }
 
 export function channelBindLink(siteBaseUrl: string, path: string, state: string): string {

@@ -11,6 +11,7 @@ import type { MysqlFeishuMessageRepository } from './feishu/message.repository.j
 import type { EcpAuthService } from './auth/ecp-auth.service.js';
 import type { MysqlEcpSessionRepository } from './auth/ecp-session.repository.js';
 import type { SystemSettingService } from './settings/settings.service.js';
+import type { UserAgentModelService } from './model/user-agent-model.service.js';
 import { createSessionDetailUrlResolver } from './feishu/progress-card.js';
 import { senderName } from './feishu/message.service.js';
 import { hasUsableEcpSession } from './auth/ecp-session.repository.js';
@@ -19,6 +20,7 @@ import { buildQuotedInjection } from './feishu/quoted-injection.js';
 import { resolveFeishuQuotedText } from './feishu/merge-forward.js';
 import { fetchFeishuMessageDetail } from './feishu/message-detail.js';
 import { formatGroupTime } from './feishu/message.service.js';
+import { resolveRuntimeUserId } from './harness/core/runtime-identity.js';
 
 // ========== 会话配置 ==========
 
@@ -29,25 +31,38 @@ export interface FeishuSessionDeps {
   agentService: AgentService;
   modelService: ModelService;
   getFeishuChatTitle: (botId: number, chatId: string) => Promise<string>;
+  /** 用户级 Agent 模型偏好（技术方案 2026-12-15）：未注入时等同无偏好。 */
+  userAgentModelService?: UserAgentModelService | null;
+  /** 运行身份模式：execution=本轮发言者（默认），owner=会话归属（MAO_RUNTIME_IDENTITY）。 */
+  runtimeIdentityMode?: 'execution' | 'owner';
 }
 
 export interface FeishuSessionHelper {
-  applyFeishuBotConfig(sessionId: number, botId: number): Promise<void>;
+  applyFeishuBotConfig(sessionId: number, botId: number, executionUserId?: number | null): Promise<void>;
+  /** 只应用用户模型偏好（重试等无机器人上下文场景）。 */
+  applyFeishuUserModelPreference(sessionId: number, executionUserId?: number | null): Promise<void>;
   ensureFeishuSessionTitle(sessionId: number, accountId: number, context: FeishuInboundContext): Promise<void>;
 }
 
 export function createFeishuSessionHelper(deps: FeishuSessionDeps): FeishuSessionHelper {
   const { feishuBots, sessionService, sessionRepo, agentService, modelService, getFeishuChatTitle } = deps;
 
-  const applyFeishuBotConfig = async (sessionId: number, botId: number): Promise<void> => {
+  const applyFeishuBotConfig = async (sessionId: number, botId: number, executionUserId?: number | null): Promise<void> => {
     const bot = await feishuBots.findById(botId);
     if (bot == null) return;
     const session = await sessionService.getSession(sessionId);
     if (session == null || session.id == null) return;
     const agent = bot.agentId != null ? await agentService.getAgent(bot.agentId) : await agentService.requireDefaultAgent();
-    const model = bot.modelId != null ? await modelService.getModel(bot.modelId) : await modelService.getDefaultModel();
     const agentId = agent?.id ?? null;
-    const modelId = model?.id ?? null;
+    const runtimeUserId = resolveRuntimeUserId(session, executionUserId, deps.runtimeIdentityMode ?? 'execution');
+    const preferenceModelId = agentId != null && deps.userAgentModelService != null
+      ? await deps.userAgentModelService.resolveForUser(runtimeUserId, agentId)
+      : null;
+    // 偏好命中时不再解析机器人模型：机器人绑定的模型被删/停用时不应阻断用户偏好。
+    const model = preferenceModelId != null
+      ? null
+      : bot.modelId != null ? await modelService.getModel(bot.modelId) : await modelService.getDefaultModel();
+    const modelId = preferenceModelId ?? model?.id ?? null;
     const fields: Record<string, unknown> = {};
     if (agentId != null && session.agentId !== agentId) fields.agentId = agentId;
     if (session.modelId !== modelId) fields.modelId = modelId;
@@ -71,7 +86,18 @@ export function createFeishuSessionHelper(deps: FeishuSessionDeps): FeishuSessio
     }
   };
 
-  return { applyFeishuBotConfig, ensureFeishuSessionTitle };
+  /** 只应用用户模型偏好：供失败卡重试等没有机器人上下文的执行路径重放。 */
+  const applyFeishuUserModelPreference = async (sessionId: number, executionUserId?: number | null): Promise<void> => {
+    if (deps.userAgentModelService == null) return;
+    const session = await sessionService.getSession(sessionId);
+    if (session == null || session.id == null || session.agentId == null) return;
+    const runtimeUserId = resolveRuntimeUserId(session, executionUserId, deps.runtimeIdentityMode ?? 'execution');
+    const modelId = await deps.userAgentModelService.resolveForUser(runtimeUserId, session.agentId);
+    if (modelId == null || session.modelId === modelId) return;
+    await sessionRepo.updateFields(sessionId, { modelId });
+  };
+
+  return { applyFeishuBotConfig, applyFeishuUserModelPreference, ensureFeishuSessionTitle };
 }
 
 // ========== 会话详情 URL ==========

@@ -6,6 +6,7 @@ import type { Session } from '../session/types.js';
 import type { SessionRepository } from '../session/session.repository.js';
 import type { SessionService } from '../session/session.service.js';
 import { WEIXIN_AGENT_ID_KEY, WEIXIN_MODEL_ID_KEY } from '../settings/settings.service.js';
+import type { UserAgentModelService } from '../model/user-agent-model.service.js';
 
 export interface WeixinAgentLookup {
   getAgent(id: number): Promise<Agent>;
@@ -32,12 +33,13 @@ export class WeixinSessionService {
     private readonly agentService: WeixinAgentLookup,
     private readonly modelService: WeixinModelLookup,
     private readonly systemSettingService: WeixinSettingLookup,
+    private readonly userAgentModelService?: UserAgentModelService | null,
   ) {}
 
   async getOrCreateWeixinSession(userId: number): Promise<Session> {
     return this.withUserLock(userId, async () => {
       const agent = await this.resolveWeixinAgent();
-      const modelId = await this.resolveWeixinModelId();
+      const modelId = await this.resolveWeixinModelId(userId, agent.id!);
       const existingSession = await this.findExistingWeixinSession(userId);
       if (existingSession != null) {
         let changed = false;
@@ -118,7 +120,9 @@ export class WeixinSessionService {
     return this.agentService.requireDefaultAgent();
   }
 
-  async resolveWeixinModelId(): Promise<number | null> {
+  async resolveWeixinModelId(userId: number, agentId: number): Promise<number | null> {
+    const preferenceModelId = await this.userAgentModelService?.resolveForUser(userId, agentId) ?? null;
+    if (preferenceModelId != null) return preferenceModelId;
     const configured = await this.systemSettingService.getValue(WEIXIN_MODEL_ID_KEY);
     if (hasText(configured)) {
       try {

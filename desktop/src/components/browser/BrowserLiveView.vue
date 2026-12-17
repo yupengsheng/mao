@@ -4,8 +4,6 @@
       <span v-if="variant === 'pip'" class="drag-spacer" aria-hidden="true"></span>
       <span class="live-title" :title="state?.pageUrl || ''">{{ title }}</span>
       <span v-if="viewMode === 'live' && state?.cliSession && state.cliSession !== 'default'" class="cli-chip">{{ state.cliSession }}</span>
-      <!-- 「Agent 执行中」徽标（决策记录：做，非阻断纯提示）：Agent 的命令可能与用户输入交织 -->
-      <span v-if="viewMode === 'live' && agentRunning" class="agent-badge" title="Agent 的命令可能与你的输入交织">Agent 执行中</span>
       <span class="header-actions" :class="{ 'no-drag': variant === 'pip' }">
         <!-- 显示设置：画质/帧率两旋钮手动档。旧采集端仅支持前三档，超清回退高清；
              帧率旋钮仅在 sidecar manualQuality
@@ -251,7 +249,6 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { ElIcon } from 'element-plus'
 import { Back, Close, CopyDocument, Setting, VideoPause } from '@element-plus/icons-vue'
 import { useBrowserLiveStore } from '../../stores/browserLive'
-import { useSessionStore } from '../../stores/session'
 import { isElectronClient } from '../../utils/platform'
 import { BrowserInputSender, TouchSlotAllocator, buildModifiers, detectMacPlatform, insertTextEvents, softBeforeInputEvents, translateKeyEvent, trapKeyAction } from '../../utils/browserLiveInput'
 import { FPS_OPTIONS, QUALITY_OPTIONS, effectiveQualityOf, loadDisplayPrefs, qualityControlOf, saveDisplayPrefs } from '../../utils/browserLiveDisplayPrefs'
@@ -266,7 +263,6 @@ const props = withDefaults(defineProps<{
 }>(), { sessionId: null })
 
 const store = useBrowserLiveStore()
-const sessionStore = useSessionStore()
 const isElectron = isElectronClient()
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const liveBodyRef = ref<HTMLDivElement | null>(null)
@@ -302,7 +298,9 @@ const title = computed(() => {
 const STOP_REASON_TEXT: Record<string, string> = {
   browser_exit: '浏览器已关闭',
   session_end: '任务已结束',
+  session_deleted: '会话已删除，浏览器已关闭',
   user_stop: '已手动停止浏览器',
+  idle: '浏览器空闲超时已关闭',
   timeout: '直播超时',
   runner_exit: '直播进程退出',
   live_sync: '直播已结束',
@@ -437,9 +435,6 @@ let rippleTimer: ReturnType<typeof setTimeout> | null = null
 const ghostTarget = { x: 0, y: 0 }
 let ghostRaf: number | null = null
 
-const agentRunning = computed(() =>
-  numericSessionId.value != null && sessionStore.getSessionPhase(String(numericSessionId.value)) === 'RUNNING'
-)
 const inputUnsupportedSession = computed(() =>
   numericSessionId.value != null && store.inputUnsupported[String(numericSessionId.value)] === true
 )
@@ -1104,14 +1099,6 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: #2c2c36;
   color: #a8a8b8;
-  flex: none;
-}
-.agent-badge {
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 8px;
-  background: #2c2c36;
-  color: #d9a441;
   flex: none;
 }
 .header-actions {

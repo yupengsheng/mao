@@ -543,6 +543,24 @@ test.describe('Desktop Notification Settings', () => {
 // ─────────────────────────────────────────────────────────
 // Desktop - Session Search
 // ─────────────────────────────────────────────────────────
+async function selectSearchDateRange(page: Page, from = '2026-08-01', to = '2026-08-07') {
+  const dialog = page.locator('.session-search-dialog')
+  // 等弹窗 opened 后的自动聚焦完成，避免日期输入过程中焦点被搜索框抢走。
+  await expect(dialog.locator('.search-input input')).toBeFocused()
+  const start = dialog.getByRole('combobox', { name: '开始日期' })
+  const end = dialog.getByRole('combobox', { name: '结束日期' })
+  await start.fill(from)
+  await start.press('Enter')
+  await expect(start).toHaveValue(from)
+  await end.fill(to)
+  await end.press('Enter')
+  await expect(end).toHaveValue(to)
+  // 日历可能向上展开并盖住标题；用 Tab 离开日期控件，提交区间并收起面板。
+  await end.press('Tab')
+  await expect(page.locator('.el-picker-panel:visible')).toHaveCount(0)
+  await dialog.locator('.search-input input').click()
+}
+
 test.describe('Session Search', () => {
   test('should search by user message and jump to main session', async ({ page }) => {
     let searchKeyword = ''

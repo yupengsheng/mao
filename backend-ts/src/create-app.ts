@@ -1,3 +1,6 @@
+import { SessionDispatchCoordinator } from './session/session-dispatch-coordinator.js';
+import { createReviewIm } from './session/background-review-im.js';
+import { BackgroundReviewRunner } from './session/background-review-runner.js';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import swagger from '@fastify/swagger';
@@ -56,13 +59,15 @@ import { registerAgentBundleRoutes } from './agent/agent-bundle.routes.js';
 import { registerSharedAgentRoutes } from './agent/shared-agent.routes.js';
 import { McpServerValidatorImpl, MysqlMcpServerLookup } from './agent/mcp-validator.js';
 import { MysqlLlmModelRepository, MysqlSessionModelRepository } from './model/model.repository.js';
+import { MysqlUserAgentModelRepository } from './model/user-agent-model.repository.js';
+import { UserAgentModelService } from './model/user-agent-model.service.js';
 import { OpenAiChatClient } from './model/llm-chat.client.js';
 import { AnthropicChatClient } from './model/anthropic-chat.client.js';
 import { ResponsesChatClient } from './model/responses-chat.client.js';
 import type { LlmChatClient, LlmModelConfig } from './model/types.js';
 import { ModelService } from './model/model.service.js';
 import { MysqlSystemSettingRepository } from './settings/settings.repository.js';
-import { SystemSettingService } from './settings/settings.service.js';
+import { SystemSettingService, APPROVAL_DECISION_MODEL_ID_KEY } from './settings/settings.service.js';
 import { runSettingsBootstrap } from './settings/settings-bootstrap.js';
 import { MysqlUserCommandRepository } from './command/command.repository.js';
 import { UserCommandService } from './command/command.service.js';
@@ -135,6 +140,7 @@ import { HttpApiExecutor } from './harness/tool/impl/http-api-executor.js';
 import { DangerAssessor } from './harness/tool/danger-assessor.js';
 import { ProxyApprover } from './harness/tool/proxy-approver.js';
 import { JevRiskAssessor } from './harness/tool/jev-risk-assessor.js';
+import { DecisionModelResolver } from './harness/tool/decision-model-resolver.js';
 import { ApprovalModelResolver } from './harness/tool/approval-model-resolver.js';
 import { BudgetRepository, BudgetSpendStore } from './budget/budget.repository.js';
 import { BudgetService } from './budget/budget.service.js';
@@ -148,7 +154,7 @@ import { ExperienceIndexService, EXPERIENCE_ROOT_SUBDIR } from './harness/experi
 import { ExperienceMountService } from './harness/experience/experience-mount.service.js';
 import { CompactionSignalBus } from './harness/core/compaction-signal-bus.js';
 import { BackgroundTaskManager } from './harness/core/background-task-manager.js';
-import { readActiveBackendPort, readDeployLock } from './harness/core/deploy-lock.js';
+import { isRuntimeMaintenanceActiveBackend, readActiveBackendPort, readDeployLock } from './harness/core/deploy-lock.js';
 import { createAgentExecutor } from './harness/core/agent-executor.js';
 import { LocalAgentsMdRegistry } from './harness/core/local-agents-md-registry.js';
 import { RuntimeDataResolver } from './harness/runtime/runtime-data-resolver.js';
@@ -278,6 +284,8 @@ export interface AppContext {
   containerRuntimeActive: boolean;
   /** 浏览器回放归档后台任务：删除路径 fence 与停机生命周期均延迟解引用。 */
   browserReplayLifecycleServiceRef: BrowserReplayLifecycleService | null;
+  /** 会话删除时停浏览器直播的出口：wsHandler 晚于 SessionService 构造，延迟解引用。 */
+  streamingWsHandlerRef: { stopBrowserLiveForSession(sessionId: number): void } | null;
   /** 幂等关闭 Promise：drain 监听器与 SIGTERM 可能同时触发。 */
   closing: Promise<void> | null;
 }
@@ -297,6 +305,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     clearWebhookTriggerSessionBindings: null,
     mcpSyncRef: null,
     browserReplayLifecycleServiceRef: null,
+    streamingWsHandlerRef: null,
     containerRuntimeActive: false,
     closing: null,
   };
@@ -527,6 +536,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     new MysqlSessionModelRepository(db),
     modelChatClient,
     llmChatClients,
+    // 前置决策引用保护：被 approval.decisionModelId 选中的模型拒绝删除/停用/改类型。
+    async () => (await settingRepo.findByKey(APPROVAL_DECISION_MODEL_ID_KEY))?.value ?? null,
   );
 
   const settingService = new SystemSettingService(
@@ -538,6 +549,12 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       skillsDir: cfg.app.harness.skillsDir,
     },
     settingsSecret,
+  );
+  const userAgentModelService = new UserAgentModelService(
+    new MysqlUserAgentModelRepository(db),
+    settingService,
+    agentRepo,
+    modelRepo,
   );
   const commandRepo = new MysqlUserCommandRepository(db);
   const commandService = new UserCommandService(commandRepo);
@@ -651,10 +668,22 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     },
     pathSandbox, envInfo, commandService, gitOps, sessionCompactionService, sessionCompactionEventService, todoRepo,
     runtimeSessionCleanup(runtimeRoot),
+    // 浏览器租约（§3.2/D7）：删除会话先停浏览器、再清运行时目录。wsHandler 晚于本
+    // service 构造，经 ctx 延迟解引用；stopBrowserLiveForSession 自带幂等与无 runner 分支。
+    (sessionId) => {
+      try {
+        ctx.streamingWsHandlerRef?.stopBrowserLiveForSession(sessionId);
+      } catch (e) {
+        console.error(`会话删除停浏览器直播失败 sessionId=${sessionId}`, e);
+      }
+    },
     (sessionId) => { ctx.terminalManagerRef?.closeBySession(sessionId); },
     // 会话删除后清理绑定资源：定时任务 + CLOUD MCP 快照（技术方案 §4.5 第 3 点，
     // 快照存活期是会话级，只在会话删除路径回收）。mcpSync 晚于本 service 构造，故延迟解引用。
     async (sessionId) => {
+      await backgroundSubagentManager.cancelAllForParent(sessionId).catch((error: unknown) => {
+        console.error('Failed to cancel children after session deletion', sessionId, error);
+      });
       await ctx.browserReplayLifecycleServiceRef?.deleteBySession(sessionId);
       await ctx.deleteScheduledTasksForSession?.(sessionId);
       await ctx.clearSessionMessageQueue?.(sessionId);
@@ -946,10 +975,13 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   );
   const dangerAssessor = new DangerAssessor(llmAdapter);
   const proxyApprover = new ProxyApprover(llmAdapter);
-  const jevRiskAssessor = new JevRiskAssessor({
-    getValue: (key) => settingService.getValue(key),
-    getSecretValue: (key) => settingService.getSecretValue(key),
-  }, createJevCallRecorder(llmCallService));
+  const jevRiskAssessor = new JevRiskAssessor(
+    new DecisionModelResolver(
+      (key) => settingService.getValue(key),
+      (id) => modelRepo.findById(id),
+    ),
+    createJevCallRecorder(llmCallService),
+  );
   const approvalModelResolver = new ApprovalModelResolver(
     (key) => settingService.getValue(key),
     (id) => modelRepo.findById(id),
@@ -1002,7 +1034,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const weixinInboundMessagesRef: { current: any } = { current: null };
   const sessionServices = assembleSessionServices({
     db, sessionService, sessionSvc, sessionMap, messageRepo, messageQueueService,
-    activityService, activityHeartbeat, todoMapper, modelRepo, llmCallRepo,
+    activityService, activityHeartbeat, todoMapper, modelRepo, llmCallRepo, userAgentModelService,
     fileChangeRepo, wsRegistry, treeSignalPublisher, inboxService, budgetService,
     deliveryService, memoryExtraction, messageCitationService, outboundSubscriptionService,
     taskService, executionWaitRepository,
@@ -1064,6 +1096,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     treeSignalPublisher, deliveryService, feishuAskMount,
     inboxService, skillLoader, skillSync, localSkills, localAgentsMd, agentRepo,
     experienceService, modelRepo, fileChangeRepo, envInfo, db, mcpSync, mcpLoadModeResolver,
+    userAgentModelService,
     activityHeartbeat, activityService, memoryService, wsRegistry,
     executionLeaseService,
     executionLeaseEnabled: cfg.app.task.executionLeaseEnabled,
@@ -1093,7 +1126,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   );
 
   const weixinServices = assembleWeixinServices({
-    db, sessionService, sessionRepo, agentService, modelService, settingService,
+    db, sessionService, sessionRepo, agentService, modelService, settingService, userAgentModelService,
     weixinConfig, weixinAccounts, weixinTokens, weixinSend, weixinUpload, weixinMedia,
     weixinPref, harness, agentLoop, shellManager, wsRegistry, taskTerminal,
     activityService, activityHeartbeat, todoMapper, weixinWebhookFallback, llmAdapter, agentExecutor,
@@ -1112,8 +1145,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
 
   const openTriggerSettle: { current: ((triggerId: number, status: 'COMPLETED' | 'FAILED' | 'CANCELLED') => Promise<void>) | null } = { current: null };
   const openCallSettle: { current: ((callLogId: number, phase: 'COMPLETED' | 'FAILED' | 'CANCELLED', queueWaitMs: number | null, messageId: number | null) => Promise<void>) | null } = { current: null };
+  const dispatch = new SessionDispatchCoordinator(db, backgroundSubagentManager);
   const wsHandler = assembleWsHandler({
+    dispatch,
     cfg, jwt, wsRegistry, sessionTitleService, harnessService: harness, agentLoop, compactionSignalBus, sessionService, taskTerminal,
+    userAgentModelService,
     messageQueueService, embedPageToolRegistry, localToolSessions, localFileFetchService, remoteFileProxy, askUserQuestionsRegistry,
     treeSignalPublisher, approvalRegistry, approvalRuleService, activityService,
     approvalEscalationSuppressor: {
@@ -1125,6 +1161,12 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     agentRepo, modelRepo, userRepo, agentExecutor, budgetService, scheduledService,
     openTriggerSettle, openCallSettle,
   });
+  // 会话需主动关浏览器（删除会话）时的出口：taskTerminal 构造早于 wsHandler，晚绑定。
+  // 终态不再停浏览器（租约方案 2026-12-14 §3.2）——任务 COMPLETED/FAILED/CANCELLED 后
+  // 浏览器与登录态留给下一轮，绿点跟着真实直播（browser_live_stopped 才灭）；
+  // 钩子仅供 deleteSession 清理链（先停浏览器、再删运行时目录）使用。
+  taskTerminal.setBrowserLiveStopHandler((sessionId) => wsHandler.stopBrowserLiveForSession(sessionId));
+  ctx.streamingWsHandlerRef = wsHandler;
 
   const containerScriptProbe = new ContainerScriptProbe({
     enabledFor: (userId) => dockerRouter.enabledFor(userId),
@@ -1135,7 +1177,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   });
   const openApiServices = assembleOpenApiServices({
     db, cfg, sessionService, messageQueueService, taskTerminal, taskService, agentRepo, wsHandler,
-    budgetService, apiTokenService, inboxService, settingService, openApiRateLimiter,
+    userAgentModelService, budgetService, apiTokenService, inboxService, settingService, openApiRateLimiter,
     notifCipher, outboundSubscriptionService, holder, agentExecutor,
     openCallLogHolder, openTriggerSettle, openCallSettle,
     // 哨兵凭据占位符签发依赖（均构造于本调用点之前，时序无碍）
@@ -1151,7 +1193,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
 
   const feishuHandler = assembleFeishuHandler({
     db, cfg, ctx,
-    feishuBots, feishuBinding, userRepo, agentService, modelService, settingService,
+    feishuBots, feishuBinding, userRepo, agentService, modelService, settingService, userAgentModelService,
     sessionService, sessionRepo, wsRegistry, harness, agentLoop, shellManager,
     feishuMessageRepository, feishuMessageService, getFeishuClient, getFeishuChatTitle, sendFeishuText,
     taskTerminal, scheduledService, feedbackService, feedbackMessageLookup,
@@ -1230,7 +1272,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     agentService, experienceService, experienceIndexService, suggestedQuestionService,
     agentBundleService, sharedAgentService,
     mcpValidator, httpToolValidator,
-    modelService,
+    modelService, userAgentModelService,
     settingService, activateContainerRuntime, runtimeModeResolver, containerHostsResolver, containerAutoUpgradeResolver, containerOps: containerRegistry,
     commandService, commandRepo, skillLoader, skillSync, roleSkillGrantService,
     weixinPref, taskPanelPref, onboardingPrefRepo,
@@ -1285,7 +1327,28 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     getProcessor: () => ctx.pendingBindingProcessor ?? null,
   });
 
+  const reviewIm = createReviewIm({ db, cfg, getFeishuClient, feishuMessageService, ecpAuth, ecpSessionRepo, weixinSend });
+  const backgroundReview = new BackgroundReviewRunner({
+    db, harness, agentLoop, runtimeIdentityMode: cfg.app.harness.runtimeIdentityMode,
+    budgetService, localToolSessions, routingMcpClient,
+    onSaved: (owner, sessionId, messageId, content, runId) => wsRegistry.send(owner, {
+      type: 'assistant_message_saved', sessionId, data: { messageId, content, metadata: { backgroundReviewRunId: runId } },
+    }),
+    ...reviewIm,
+  });
+  backgroundSubagentManager.setWakeHandler((sid: number) => dispatch.signal(sid));
+  dispatch.attach({
+    isLeader: () => ctx.closing == null && isRuntimeMaintenanceActiveBackend(cfg.app.harness.runtimeDir, cfg.server.port),
+    isPromotionPending: sid => wsHandler.isPromotionPending(sid),
+    retryDeliveries: () => reviewIm.retryDeliveries(),
+    cancel: sid => agentLoop.requestCancel(sid),
+    notify: sid => wsHandler.broadcastDispatch(sid),
+    drain: (sid, uid) => wsHandler.autoConsumeQueue(sid, uid),
+    wake: (sid, runId) => backgroundReview.run(sid, runId),
+  });
+  app.addHook('onClose', async () => dispatch.close());
   const { closeApp } = assembleLifecycle({
+    dispatch,
     app, db, cfg, ctx,
     scheduledStore, scheduledService, settingService, notifCipher, senderRegistry,
     sessionService, outboundDeliveryRepo, outboundSubscriptionRepo, genericWebhookSender, auditService,

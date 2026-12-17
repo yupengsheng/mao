@@ -6,6 +6,7 @@ import type { MessageQueueService } from './session/message-queue.service.js';
 import type { TaskTerminalService } from './session/task-terminal.service.js';
 import type { TaskService } from './task/task.service.js';
 import type { MysqlAgentRepository } from './agent/agent.repository.js';
+import type { UserAgentModelService } from './model/user-agent-model.service.js';
 import type { StreamingWsHandler } from './session/ws/streaming-ws-handler.js';
 import type { BudgetService } from './budget/budget.service.js';
 import type { ApiTokenService } from './openapi/api-token.service.js';
@@ -58,6 +59,7 @@ export interface OpenApiServicesDeps {
   apiTokenService: ApiTokenService;
   inboxService: InboxService;
   settingService: SystemSettingService;
+  userAgentModelService?: UserAgentModelService | null;
   openApiRateLimiter: FixedWindowRateLimiter;
   notifCipher: WebhookSecretCipher;
   outboundSubscriptionService: OutboundSubscriptionService;
@@ -93,7 +95,7 @@ export interface OpenApiServicesResult {
 }
 
 export function assembleOpenApiServices(deps: OpenApiServicesDeps): OpenApiServicesResult {
-  const { db, cfg, sessionService, messageQueueService, taskTerminal, taskService, agentRepo, wsHandler, budgetService, apiTokenService, inboxService, settingService, openApiRateLimiter, notifCipher, outboundSubscriptionService, holder, agentExecutor, openCallLogHolder, openTriggerSettle, openCallSettle, jwt, userRepo, ecpSessionRepo, gitTokenResolver, envVariableService, larkUatInjector, runtimeDataResolver, containerScriptProbe } = deps;
+  const { db, cfg, sessionService, messageQueueService, taskTerminal, taskService, agentRepo, wsHandler, budgetService, apiTokenService, inboxService, settingService, userAgentModelService, openApiRateLimiter, notifCipher, outboundSubscriptionService, holder, agentExecutor, openCallLogHolder, openTriggerSettle, openCallSettle, jwt, userRepo, ecpSessionRepo, gitTokenResolver, envVariableService, larkUatInjector, runtimeDataResolver, containerScriptProbe } = deps;
 
   // 准入与管理接口共用同一仓储实例：绑定校验读到的行与用户可见配置同源。
   const webhookTriggerRepo = new MysqlWebhookTriggerRepository(db);
@@ -110,7 +112,10 @@ export function assembleOpenApiServices(deps: OpenApiServicesDeps): OpenApiServi
     harnessService: { executeFromEvent: (sessionId, executionId, listener) => holder.harness!.executeFromEvent(sessionId, executionId, listener as never) },
     taskTerminalService: taskTerminal,
     agentLookup: { findById: (id: number) => agentRepo.findById(id) },
+    userAgentModelService: userAgentModelService ?? null,
     isSessionBusy: (sessionId) => wsHandler.hasCrossChannelBusy(sessionId),
+    // 哨兵排队消息新增/合并提交后的队列刷新（技术方案 2026-12-15 §5）：复用 WS 的完整快照推送
+    onQueueChanged: (sessionId, userId) => wsHandler.refreshQueue(sessionId, userId),
     budgetCheck: async (target) => {
       const block = await budgetService.checkAdmission(target);
       return block == null ? null : { message: budgetBlockMessage(block) };

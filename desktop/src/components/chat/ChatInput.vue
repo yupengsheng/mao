@@ -8,6 +8,41 @@
       'layout-docked': layout === 'docked',
     }"
   >
+    <div
+      v-if="dispatchHint || canStopTask"
+      class="dispatch-hint"
+      :class="{ 'is-recovery': canResumeTask }"
+      role="status"
+    >
+      <div v-if="dispatchHint" class="dispatch-hint-main">
+        <span v-if="canResumeTask" class="dispatch-hint-badge" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M8 4.2v4.3" />
+            <circle cx="8" cy="11.6" r="0.8" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <span v-else class="dispatch-hint-dot mao-breath" aria-hidden="true"></span>
+        <span class="dispatch-hint-text">{{ dispatchHint }}</span>
+      </div>
+      <div v-if="canResumeTask || canStopTask" class="dispatch-hint-actions">
+        <button
+          v-if="canResumeTask"
+          type="button"
+          class="resume"
+          :class="{ 'is-pending': resumePending }"
+          :disabled="resumePending"
+          @click="requestResume"
+        ><span v-if="resumePending" class="btn-spinner" aria-hidden="true"></span><svg v-else class="btn-icon" viewBox="0 0 12 12" width="10" height="10" fill="currentColor" aria-hidden="true"><path d="M3 2.2c0-.6.65-.97 1.17-.66l5.6 3.3c.5.3.5 1.02 0 1.32l-5.6 3.3C3.65 9.77 3 9.4 3 8.8V2.2Z" /></svg>继续任务</button>
+        <button
+          v-if="canStopTask"
+          type="button"
+          class="stop"
+          :class="{ 'is-ignore': canResumeTask }"
+          title="放弃本批后台结果并停止相关子代理"
+          @click="emit('stopTask')"
+        ><svg v-if="canResumeTask" class="btn-icon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3L3 9" /></svg><svg v-else class="btn-icon" viewBox="0 0 12 12" width="9" height="9" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.8" /></svg>{{ canResumeTask ? '忽略' : '停止' }}</button>
+      </div>
+    </div>
     <!-- New task config bar (docked bottom layout only; centered uses chips in toolbar) -->
     <ChatNewTaskConfigBar
       :is-new-task="isNewTask"
@@ -111,7 +146,8 @@
       :permission-level="permissionLevel"
       :model-id="modelId"
       :waiting-for-save="waitingForSave"
-      :loading="loading"
+      :loading="loading || queueOnly"
+      :queue-only="queueOnly"
       :can-send="canSend"
       :initializing-workspace="initializingWorkspace"
       :can-continue="canContinue"
@@ -165,6 +201,8 @@ import { shouldDeferFocusToSearchJump } from '../../composables/searchJumpFocus'
 import { useEditor, EditorContent } from '@tiptap/vue-3'
 import { markedTextToEditorHtml } from '../../utils/editor-tags'
 import StarterKit from '@tiptap/starter-kit'
+import type { SessionDispatchSnapshot } from '@mao/contracts'
+import { backgroundStatus } from '../../utils/sessionDispatch'
 import Placeholder from '@tiptap/extension-placeholder'
 import { TextSelection } from '@tiptap/pm/state'
 import { Fragment, Slice } from '@tiptap/pm/model'
@@ -202,6 +240,7 @@ import { coerceDraftHtml, resolveDraftHtml } from './draft-html'
 const props = withDefaults(defineProps<{
   disabled?: boolean
   loading?: boolean
+  dispatch?: SessionDispatchSnapshot
   initializingWorkspace?: boolean
   initializingWorkspaceLabel?: string
   workspace?: string
@@ -267,6 +306,8 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   send: [text: string, files: File[], pendingUploads?: LocalPendingFile[]]
   stop: []
+  stopTask: []
+  resumeTask: []
   continue: []
   'update:permissionLevel': [level: string]
   'update:executionMode': [mode: string]
@@ -368,10 +409,33 @@ function onGitCloneUrlChange(value: string) {
   emit('update:gitCloneUrl', value || '')
 }
 
+const dispatchHint = computed(() => backgroundStatus(props.dispatch))
+const canStopTask = computed(() => props.dispatch?.mainState === 'IDLE' && props.dispatch.canStopTask)
+/** 后台唤醒被打断：系统已保守暂停，用户可用「继续任务」接着处理未完成的后台结果。 */
+const canResumeTask = computed(() => props.dispatch?.mainState === 'IDLE'
+  && props.dispatch.queuePausedReason === 'RECOVERY_REQUIRED')
+/** 点击后先锁住，避免连点重复发起；快照离开该暂停态或超时后解锁。 */
+const resumePending = ref(false)
+let resumeTimer: ReturnType<typeof setTimeout> | null = null
+function requestResume() {
+  if (resumePending.value) return
+  resumePending.value = true
+  emit('resumeTask')
+  resumeTimer = setTimeout(() => { resumePending.value = false; resumeTimer = null }, 8000)
+}
+watch(() => props.dispatch?.queuePausedReason, reason => {
+  if (reason === 'RECOVERY_REQUIRED') return
+  resumePending.value = false
+  if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null }
+})
+onBeforeUnmount(() => { if (resumeTimer) clearTimeout(resumeTimer) })
+
+const queueOnly = computed(() => props.dispatch?.mainState === 'IDLE' && !props.dispatch.canSendNow)
 const dynamicPlaceholder = computed(() => {
   if (props.initializingWorkspace) {
     return props.initializingWorkspaceLabel || '正在初始化工作区...'
   }
+  if (queueOnly.value) return '消息将进入队列...'
   if (props.loading) return '正在运行，消息将进入队列...'
   if (props.isNewTask) {
     // 居中态：工作区配置在 chip 内完成，placeholder 不再重复项目名/路径引导

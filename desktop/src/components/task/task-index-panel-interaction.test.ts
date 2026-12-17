@@ -85,6 +85,7 @@ const store = reactive({
   loadMoreInGroup: vi.fn(async () => true),
   getGroupMeta: vi.fn(() => undefined),
   isGroupLoadingMore: vi.fn(() => false),
+  getSessionDispatch: vi.fn(),
   getSessionEntity: vi.fn((_id: string): any => undefined),
   updateSessionTreeSignals: vi.fn(),
   isArchiving: vi.fn(() => false),
@@ -191,6 +192,7 @@ beforeEach(() => {
   store.getSessionEntity.mockImplementation((id: string) => store.sessions.find(s => String(s.id) === id))
   store.getSideTasks.mockReset()
   store.getSideTasks.mockReturnValue([])
+  store.getSessionDispatch.mockReset()
   store.fetchSessions.mockClear()
   store.fetchFocusSessions.mockClear()
   store.deleteSession.mockClear()
@@ -241,6 +243,24 @@ describe('TaskIndexPanel 标准分组整树活跃排序', () => {
     try {
       await tick()
       expect(renderedIds(host)).toEqual(['1', '9'])
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('主轮次已完成但仍有子代理时提升并标注后台执行中', async () => {
+    store.sessions = [
+      { ...row('1', 'COMPLETED') },
+      { ...row('2', 'COMPLETED'), updatedAt: '2026-11-17T00:00:00' },
+    ]
+    store.getSessionDispatch.mockImplementation((id: string) => id === '1' ? {
+      sessionId: 1, mainState: 'IDLE', activeChildren: 2, queuePausedReason: 'CHILDREN_ACTIVE',
+    } : undefined)
+    const { host, app } = mountPanel()
+    try {
+      await tick()
+      expect(renderedIds(host)).toEqual(['1', '2'])
+      expect(host.textContent).toContain('后台执行中')
     } finally {
       app.unmount()
     }

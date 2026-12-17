@@ -6,6 +6,7 @@ import { WEIXIN_PROJECT_KEY } from '../../domain/types.js';
 import { AgentExecutionContext } from './agent-execution-context.js';
 import { CompactionConfig } from './compaction-config.js';
 import { HarnessService } from './harness-service.js';
+import * as harnessLogModule from '../log.js';
 import { AtomicBoolean } from '../atomic-boolean.js';
 import { LeaseRequiredError, type LeaseHandle } from '../../task/execution-lease.service.js';
 import { LostExecutionLeaseError } from '../../task/task.service.js';
@@ -278,6 +279,13 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     sessionMapper, agentMapper, experienceService, llmModelMapper, fileChangeMapper,
     sessionService, sessionCompactionService, sessionHistoryLoader, orchestrator,
     promptEngine, activeContext, compactionConfig, envInfo, mcpClientManager, db,
+    featuredToolModels: null,
+    // report_issue 全局开关（2026-11-27）：缺省 null = 未注入（视为开启）
+    agentReportSwitch: null,
+    // 执行进展播报配置（2026-11-30）：缺省 null = 未注入（机制整体关闭）
+    progressNoteSettings: null,
+    // 用户级 Agent 模型偏好（2026-12-15）：缺省 null = 未注入（无偏好）
+    userAgentModelPreference: null,
     ...overrides,
   };
 
@@ -314,6 +322,7 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     (deps.runtimeIdentityMode as 'execution' | 'owner' | undefined) ?? 'execution',
     deps.progressNoteSettings ?? null,
     deps.agentReportSwitch ?? null,
+    deps.userAgentModelPreference ?? null,
   );
   return { service, ...deps };
 }
@@ -446,6 +455,39 @@ describe('HarnessService.buildContext and execute', () => {
     });
   });
 
+  it('modelResolutionPrefersUserPreferenceBeforeAgentDefaultWhenSessionHasNoExplicitModel', async () => {
+    const userAgentModelPreference = { resolveForUser: vi.fn(async () => 21) };
+    const { service } = makeHarness({ userAgentModelPreference });
+    service['llmModelMapper'].selectById.mockImplementation(async (id: number) =>
+      (id === 21 || id === 9 ? { ...model(), id, name: `model-${id}` } : null),
+    );
+    (service['agentMapper'].selectById as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: 2, name: 'Coder', systemPrompt: 'You are a coder', defaultModelId: 9,
+    });
+    (service['sessionMapper'].selectById as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: 10, userId: 7, agentId: 2, executionMode: 'CLOUD',
+      projectKey: 'proj', workspace: '/ws', permissionLevel: 'READ_WRITE', modelId: null,
+    });
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(userAgentModelPreference.resolveForUser).toHaveBeenCalledWith(67, 2);
+    expect(ctx.modelConfig?.id).toBe(21);
+  });
+
+  it('modelResolutionKeepsExplicitSessionModelAndSkipsPreference', async () => {
+    const userAgentModelPreference = { resolveForUser: vi.fn(async () => 21) };
+    const { service } = makeHarness({ userAgentModelPreference });
+    service['llmModelMapper'].selectById.mockImplementation(async (id: number) =>
+      ({ ...model(), id, name: `model-${id}` }),
+    );
+    (service['sessionMapper'].selectById as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: 10, userId: 7, agentId: 2, executionMode: 'CLOUD',
+      projectKey: 'proj', workspace: '/ws', permissionLevel: 'READ_WRITE', modelId: 55,
+    });
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(userAgentModelPreference.resolveForUser).not.toHaveBeenCalled();
+    expect(ctx.modelConfig?.id).toBe(55);
+  });
+
   it('buildContextLoadsCloudSessionAndFiltersWeixinTools', async () => {
     const { service, skillSync, promptEngine, toolRegistry, sessionService } = makeHarness();
     const ctx = await service.buildContext(10);
@@ -510,6 +552,161 @@ describe('HarnessService.buildContext and execute', () => {
       const ctx = await service.buildContext(10);
       expect(ctx.tools.map((t) => t.getName())).toContain('report_issue');
     });
+  });
+
+  it('角色技能接在 Agent 名单后，个人技能文档后写覆盖同名系统技能', async () => {
+    const { service, skillSync, skillLoader } = makeHarness();
+    skillSync.resolveSystemSkillNames.mockResolvedValue(['git', 'code-review', 'bigdata']);
+    skillSync.getUserSkillNames.mockReturnValue(['mine', 'code-review']);
+    skillSync.getUserSkillDocuments.mockReturnValue([
+      { name: 'mine', description: 'mine' },
+      { name: 'code-review', description: '个人覆盖' },
+    ]);
+    skillLoader.getAllDocuments.mockReturnValue([
+      { name: 'git', description: '系统 git' },
+      { name: 'code-review', description: '系统审查' },
+      { name: 'bigdata', description: '系统数仓' },
+    ]);
+    const ctx = await service.buildContext(10);
+    expect(ctx.availableSkillNames).toEqual(['git', 'code-review', 'bigdata', 'mine']);
+    expect(ctx.availableSkillDocs.get('code-review')?.description).toBe('个人覆盖');
+  });
+
+  it('buildContext 以运行身份同步技能并持久化（默认 execution）', async () => {
+    const { service, skillSync, sessionService } = makeHarness();
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(ctx.userId).toBe(7);          // 会话归属不变
+    expect(ctx.runtimeUserId).toBe(67);  // 运行身份 = 本次发言者
+    expect(skillSync.syncToSession).toHaveBeenCalledWith(expect.objectContaining({ id: 2 }), 67, 10);
+    expect(sessionService.touchRuntimeUser).toHaveBeenCalledWith(10, 67);
+    // 用户技能清单/文档同样按运行身份取：否则「清单按发言者、路径按归属」再次漂移。
+    expect(skillSync.getUserSkillNames).toHaveBeenCalledWith(67);
+    expect(skillSync.getUserSkillDocuments).toHaveBeenCalledWith(67);
+  });
+
+  it('只为主执行读取平台排队数量，不取排队消息正文', async () => {
+    const queryOne = vi.fn(async () => ({ n: 3 }));
+    const { service, sessionMapper } = makeHarness({ db: { queryOne } });
+    expect((await service.buildContext(10)).backgroundQueuedCount).toBe(3);
+    expect(queryOne).toHaveBeenCalledWith(expect.stringContaining('COUNT(*) AS n FROM message_queue'), [10]);
+    queryOne.mockClear();
+    sessionMapper.selectById.mockResolvedValue({ id: 10, sessionType: 'SUBAGENT', userId: 7, agentId: 2 });
+    expect((await service.buildContext(10)).backgroundQueuedCount).toBeUndefined();
+    expect(queryOne).not.toHaveBeenCalled();
+  });
+
+  it('身份不一致时注入执行身份显示名，身份一致时不查显示名', async () => {
+    const queryOne = vi.fn(async () => ({ displayName: '杨佳毅' }));
+    const { service } = makeHarness({ db: { queryOne } });
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(ctx.runtimeUserDisplayName).toBe('杨佳毅');
+    expect(queryOne).toHaveBeenCalledWith(expect.stringContaining('display_name'), [67]);
+    // 私聊/定时任务等无发言者场景：跑在归属身份上，不渲染身份段，也就不该多查一次库。
+    queryOne.mockClear();
+    const same = await service.buildContext(10);
+    expect(same.runtimeUserDisplayName).toBeNull();
+    expect(queryOne).not.toHaveBeenCalledWith(expect.stringContaining('display_name'), expect.anything());
+    // 查库失败只降级显示名，不影响身份本身（best-effort）。
+    const failing = makeHarness({
+      db: { queryOne: vi.fn(async () => { throw new Error('db down'); }) },
+    });
+    const degraded = await failing.service.buildContext(10, null, null, false, 67);
+    expect(degraded.runtimeUserId).toBe(67);
+    expect(degraded.runtimeUserDisplayName).toBeNull();
+  });
+
+  it('execute 把本次发言者透传给 buildContext（第 5 参）', async () => {
+    const { service } = makeHarness();
+    const buildSpy = vi.spyOn(service, 'buildContext');
+    const listener = { onContentDelta: vi.fn() } as never;
+    await service.execute(10, null, listener, null, 67);
+    expect(buildSpy).toHaveBeenCalledWith(10, listener, expect.any(AtomicBoolean), false, 67);
+  });
+
+  it('顶层技能同步失败时本轮不列任何技能（清单与路径保持一致）', async () => {
+    const { service } = makeHarness({
+      skillSync: {
+        syncToSession: vi.fn(async () => { throw new Error('mkdir EACCES'); }),
+        getUserSkillNames: vi.fn(() => ['mine']),
+        getUserSkillDocuments: vi.fn(() => [{ name: 'mine', description: 'user skill' }]),
+        resolveSystemSkillNames: vi.fn(async () => [] as string[]),
+        loadAgentServers: vi.fn(async () => []),
+        getLocalSessionTools: vi.fn(() => []),
+        connectForCloud: vi.fn(async () => ({ tools: [], warnings: [] })),
+        clearSession: vi.fn(),
+        clearLocalSession: vi.fn(),
+        clearCloudSnapshot: vi.fn(),
+      },
+    });
+    const ctx = await service.buildContext(10);
+    // 链接未建立：任何技能路径都不可读，清单置空避免引导模型撞墙。
+    expect(ctx.availableSkillNames).toEqual([]);
+  });
+
+  it('MCP 保持 owner 且身份不一致时打可观测日志（§7 已知差异）', async () => {
+    const logSpy = vi.spyOn(harnessLogModule, 'harnessLog').mockImplementation(() => undefined);
+    try {
+      const { service } = makeHarness({
+        skillSync: {
+          syncToSession: vi.fn(async () => ({ failed: [] })),
+          getUserSkillNames: vi.fn(() => []),
+          getUserSkillDocuments: vi.fn(() => []),
+          resolveSystemSkillNames: vi.fn(async () => [] as string[]),
+          loadAgentServers: vi.fn(async () => [{ name: 'srv' }]),
+          getLocalSessionTools: vi.fn(() => []),
+          connectForCloud: vi.fn(async () => ({ tools: [], warnings: [] })),
+          clearSession: vi.fn(),
+          clearLocalSession: vi.fn(),
+          clearCloudSnapshot: vi.fn(),
+        },
+      });
+      await service.buildContext(10, null, null, false, 67);
+      expect(logSpy).toHaveBeenCalledWith('warn', expect.stringContaining('[mcp-identity]'));
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('buildContext 无发言者时运行身份回落会话归属', async () => {
+    const { service, skillSync, sessionService } = makeHarness();
+    const ctx = await service.buildContext(10);
+    expect(ctx.runtimeUserId).toBe(7);
+    expect(skillSync.syncToSession).toHaveBeenCalledWith(expect.anything(), 7, 10);
+    expect(sessionService.touchRuntimeUser).toHaveBeenCalledWith(10, 7);
+  });
+
+  it('MAO_RUNTIME_IDENTITY=owner 时忽略执行用户（应急回退）', async () => {
+    const { service, skillSync, sessionService } = makeHarness({ runtimeIdentityMode: 'owner' });
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(ctx.runtimeUserId).toBe(7);
+    expect(skillSync.syncToSession).toHaveBeenCalledWith(expect.anything(), 7, 10);
+    expect(sessionService.touchRuntimeUser).toHaveBeenCalledWith(10, 7);
+  });
+
+  it('touchRuntimeUser 失败只告警，不阻断 buildContext', async () => {
+    const { service, sessionService } = makeHarness();
+    sessionService.touchRuntimeUser.mockRejectedValue(new Error('db down'));
+    const ctx = await service.buildContext(10, null, null, false, 67);
+    expect(ctx.runtimeUserId).toBe(67);
+  });
+
+  it('同步失败的技能本轮从可用清单剔除（清单与路径保持一致）', async () => {
+    const { service } = makeHarness({
+      skillSync: {
+        syncToSession: vi.fn(async () => ({ failed: ['java'] })),
+        getUserSkillNames: vi.fn(() => ['mine']),
+        getUserSkillDocuments: vi.fn(() => [{ name: 'mine', description: 'user skill' }]),
+        resolveSystemSkillNames: vi.fn(async () => ['java']),
+        loadAgentServers: vi.fn(async () => []),
+        getLocalSessionTools: vi.fn(() => []),
+        connectForCloud: vi.fn(async () => ({ tools: [], warnings: [] })),
+        clearSession: vi.fn(),
+        clearLocalSession: vi.fn(),
+        clearCloudSnapshot: vi.fn(),
+      },
+    });
+    const ctx = await service.buildContext(10);
+    expect(ctx.availableSkillNames).toEqual(['mine']);
   });
 
   it('buildContext 保留开启页面能力的 embed 会话的 page_* 工具', async () => {
@@ -1026,7 +1223,7 @@ describe('HarnessService 运行身份（技术方案 2026-11-04）', () => {
     db.queryOne.mockClear();
     const sameIdentity = await service.buildContext(10);
     expect(sameIdentity.runtimeUserDisplayName).toBeNull();
-    expect(db.queryOne).not.toHaveBeenCalled();
+    expect(db.queryOne).not.toHaveBeenCalledWith(expect.stringContaining('display_name'), expect.anything());
   });
 
   it('execute 将本次发言者透传给 buildContext', async () => {

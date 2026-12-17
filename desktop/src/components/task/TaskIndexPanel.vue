@@ -130,6 +130,7 @@
             :on-edit-blur="onEditBlur"
             :has-active-side-task="hasActiveSideTask"
             :has-unread-side-task="hasUnreadSideTask"
+            :dispatch-label="sessionDispatchLabel"
             :format-elapsed="formatElapsed"
             :confirm-delete="confirmDelete"
             :cancel-delete="cancelDelete"
@@ -259,6 +260,7 @@ import { cloudGroupKey, cloudProjectKeyForNewTask, isEmbedGroupKey, isGroupRenam
 import { planFocusReveal, planGroupReveal } from '../../utils/taskSidebarReveal'
 import { sortSessionsInGroup } from '../../utils/taskGroupSort'
 import { sessionToFocusCandidate, sortByFocusPriority, isHistoryEligible } from '../../utils/focusSort'
+import { dispatchLabel } from '../../utils/sessionDispatch'
 import TaskSessionGroupList from './TaskSessionGroupList.vue'
 import TaskFocusList from './TaskFocusList.vue'
 import TaskArchivedSection from './TaskArchivedSection.vue'
@@ -729,7 +731,10 @@ function focusStatusLabel(session: Session): string {
   const failedSide = sides.find(t => t.phase === 'FAILED')
   if (approval > 0) return `待审批${approval > 1 ? ` ×${approval}` : ''}`
   if (question > 0) return '待回答'
-  if (session.phase === 'FAILED' || failedSide || session.treeFailed) return '已失败'
+  if (dispatchStatus(session) === 'failed' || session.phase === 'FAILED' || failedSide || session.treeFailed) return '已失败'
+  const dispatchText = sessionDispatchLabel(session)
+  if (dispatchText && session.phase !== 'RUNNING' && session.phase !== 'RESUMING'
+    && session.phase !== 'WAITING_APPROVAL' && session.phase !== 'CANCELLING') return dispatchText
   if (session.phase === 'RUNNING') return `运行中 ${formatRelativeTime(session.startedAt || session.updatedAt || session.createdAt)}`
   if (session.phase === 'RESUMING') return '恢复中'
   if (session.phase === 'WAITING_APPROVAL') return '待审批'
@@ -757,8 +762,8 @@ function focusStatusClass(session: Session): string {
     ? false
     : sides.some(t => SIDE_ACTIVE_PHASES.has(t.phase))
   if (approval > 0 || question > 0) return 'status-waiting'
-  if (session.phase === 'FAILED' || session.treeFailed || sides.some(t => t.phase === 'FAILED')) return 'status-failed'
-  if (session.phase === 'RUNNING' || session.phase === 'RESUMING' || session.phase === 'WAITING_APPROVAL' || session.treeRunning || hasRunningSide) return 'status-running'
+  if (dispatchStatus(session) === 'failed' || session.phase === 'FAILED' || session.treeFailed || sides.some(t => t.phase === 'FAILED')) return 'status-failed'
+  if (dispatchStatus(session) === 'running' || session.phase === 'RUNNING' || session.phase === 'RESUMING' || session.phase === 'WAITING_APPROVAL' || session.treeRunning || hasRunningSide) return 'status-running'
   if (session.phase === 'COMPLETED') return 'status-completed'
   return ''
 }
@@ -1029,6 +1034,7 @@ function openTerminal(group: { key: string }) {
 
 /** 与行内圆点 / 转圈同源：自身、服务端整树聚合、实时 Map 与边路缓存取并集。 */
 function isTreeActive(session: Session): boolean {
+  if (dispatchStatus(session)) return true
   if (session.running || session.treeRunning === true) return true
   // 服务端明确整树空闲时，不信缓存中残留的边路活跃相位。
   if (session.treeRunning !== false && hasActiveSideTask(session.id)) return true
@@ -1096,7 +1102,21 @@ function phaseClass(phase: TaskPhase) {
   }
 }
 
+function dispatchStatus(session: Session): 'running' | 'failed' | undefined {
+  const snapshot = sessionStore.getSessionDispatch(session.id)
+  if (!snapshot) return
+  if (snapshot.queuePausedReason === 'RECOVERY_REQUIRED') return 'failed'
+  if (snapshot.mainState !== 'IDLE' || snapshot.activeChildren || snapshot.unhandledResults || snapshot.queuePausedReason === 'WAKE_RESERVED') return 'running'
+  return
+}
+
+function sessionDispatchLabel(session: Session): string {
+  return dispatchLabel(sessionStore.getSessionDispatch(session.id))
+}
+
 function effectivePhaseClass(session: Session): string {
+  const dispatch = dispatchStatus(session)
+  if (dispatch === 'failed') return 'failed'
   if (session.running) return phaseClass(session.phase)
   const sides = sessionStore.getSideTasks(String(session.id))
   if (sides.some(t => t.phase === 'WAITING_APPROVAL')) return 'waiting'
@@ -1104,7 +1124,7 @@ function effectivePhaseClass(session: Session): string {
   const hasRunningSide = session.treeRunning === false
     ? false
     : sides.some(t => SIDE_ACTIVE_PHASES.has(t.phase))
-  if (session.treeRunning || hasRunningSide) return 'running'
+  if (dispatch === 'running' || session.treeRunning || hasRunningSide) return 'running'
   return phaseClass(session.phase)
 }
 

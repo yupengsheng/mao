@@ -268,8 +268,8 @@ const emit = defineEmits<{
   share: []
 }>()
 
-// 完成态的后台子代理通知整条不展示：完成信息在派发/收集它的工具行里已有，留着只会
-// 变成空气泡占位；失败/取消仍保留（原因摘要才有诊断价值）。
+// 完成/取消的后台子代理通知整条不展示：完成信息在派发/收集它的工具行里已有，
+// 取消只是回显用户操作；留着只会变成空气泡占位；只有失败仍展示原因摘要。
 const messagesRef = computed(() => props.messages.filter(m => !isHiddenBackgroundNotice(m)))
 const sendingRef = toRef(props, 'sending')
 /** 播报锚点处的工具消息不参与相邻合并，保证播报留在对应工具调用边界。 */

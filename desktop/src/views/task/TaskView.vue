@@ -132,6 +132,7 @@ import { ref, computed, provide, onMounted, onUnmounted, watch, nextTick, h } fr
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAgentStore } from '../../stores/agent'
+import { useAuthStore } from '../../stores/auth'
 import { useSessionStore, type TaskPhase, type SubagentItem } from '../../stores/session'
 import { persistedContextWindow } from '../../stores/session/context-window'
 import { useDraftStore } from '../../stores/draft'
@@ -161,10 +162,17 @@ import CenterTabContainer from '../../components/center/CenterTabContainer.vue'
 import OnboardingOverlay from '../../components/onboarding/OnboardingOverlay.vue'
 import ReadinessPending from '../../components/onboarding/ReadinessPending.vue'
 import { useReadinessStore } from '../../stores/readiness'
+import { decideNewTaskModel } from '../../utils/new-task-model'
+import {
+  invalidateAgentModelPreferenceCache,
+  loadAgentModelPreference,
+  preferenceModelIdFor,
+} from '../../utils/agent-model-preference'
 
 const route = useRoute()
 const router = useRouter()
 const agentStore = useAgentStore()
+const authStore = useAuthStore()
 const sessionStore = useSessionStore()
 const draftStore = useDraftStore()
 const { loadPrefs } = useTaskPanelPrefs()
@@ -211,6 +219,10 @@ const newTaskGitCloneUrl = ref('')
 const newTaskGitBranch = ref('')
 const newTaskCloudProjects = ref<Array<{ name: string; path: string; isGit: boolean }>>([])
 const newTaskModelId = ref<number | undefined>()
+/**
+ * 用户是否在新建态手选过模型：未手选时模型跟随个人偏好/选中 Agent 默认模型；手选后切换 Agent 不覆盖。
+ */
+const newTaskModelTouched = ref(false)
 const lastViewedSession = ref<{ agentId: string; executionMode: string; workspace?: string; cloudProjectKey?: string; permissionLevel?: string; modelId?: number } | null>(null)
 // 任务索引加载失败（静默失败可见化）：门住 isNewTaskMode 不再静默掉进「新建任务」态（D6）
 const indexError = ref(false)
@@ -231,6 +243,8 @@ provide('agentId', agentId)
 provide('executionMode', executionMode)
 provide('workspace', workspace)
 provide('newTaskModelId', newTaskModelId)
+provide('newTaskModelTouched', newTaskModelTouched)
+provide('syncNewTaskAgentModel', syncNewTaskAgentModel)
 provide('permissionLevel', permissionLevel)
 provide('isNewTaskMode', isNewTaskMode)
 provide('newTaskAgentId', newTaskAgentId)
@@ -781,6 +795,7 @@ onMounted(() => {
   window.addEventListener('subagent_session_created', handleSubagentSessionCreated)
   // 浏览器直播 Tab：画中画双击放大（App 层转发）→ 打开 Tab
   window.addEventListener('browser-live-expand', handleBrowserLiveExpand)
+  window.addEventListener('focus', handleWindowFocus)
 })
 
 function handleBrowserLiveExpand() {
@@ -1271,6 +1286,10 @@ async function resolveNewTaskDefaults(defaults?: NewTaskDefaults | null): Promis
 
 async function enterNewTaskMode(defaults?: NewTaskDefaults | null) {
   const generation = ++newTaskModeGeneration
+  newTaskModelTouched.value = false
+  visibleModelIds = null
+  // 每次进入新建态都重拉个人偏好：刚在设置页改完模型，返回新建任务应立即生效
+  invalidateAgentModelPreferenceCache()
   // 显式进入新建任务（入口按钮 / 显式路由 / 错误卡出口）：清掉可能残留的索引错误门，
   // 否则过期的门会把用户挡在「任务列表加载失败」卡前（B3，与 D6「显式动作不挡」对齐）
   indexError.value = false
@@ -1324,7 +1343,6 @@ async function enterNewTaskMode(defaults?: NewTaskDefaults | null) {
     }
   })
   permissionLevel.value = resolved.permissionLevel || 'READ_ONLY'
-  newTaskModelId.value = resolved.modelId
 
   initialLoading.value = false
   executionMode.value = mode
@@ -1338,10 +1356,7 @@ async function enterNewTaskMode(defaults?: NewTaskDefaults | null) {
   chatSending.value = false
   chatPendingApprovals.value = []
 
-  if (!newTaskModelId.value) {
-    await loadDefaultModel()
-    if (generation !== newTaskModeGeneration) return
-  }
+  await syncNewTaskModel(resolved.agentId ?? null, defaults?.modelId, generation)
   if (generation !== newTaskModeGeneration) return
   await nextTick()
   chatFocusInput.value?.()
@@ -1570,10 +1585,90 @@ function handleNewSideTask(
 
 provide('openSideTask', handleNewSideTask)
 
-async function loadDefaultModel() {
+/** 客户端可见模型 id 缓存：进入新建态时失效，后台改配置后下次进入即刷新。 */
+let visibleModelIds: Set<number> | null = null
+
+async function fetchVisibleModelIds(): Promise<Set<number>> {
+  if (visibleModelIds != null) return visibleModelIds
+  try {
+    const { data } = await api.get('/models/active', { params: { scope: 'client' } })
+    visibleModelIds = new Set(((data || []) as Array<{ id: number }>).map(m => m.id))
+  } catch {
+    // 拉不到就不拦预填：服务端会兜底校验，前端只需避免制造必然失败的默认值。
+    // 不写缓存：一次网络抖动不该让本次新建态后续每次切 Agent 都判定「显式模型不可用」。
+    return new Set()
+  }
+  return visibleModelIds
+}
+
+/**
+ * 新建态模型预填（技术方案 2026-11-24 §8.2；2026-12-15 §7.2 增加个人偏好）：
+ * 用户手选 > 个人偏好（有效时）> 路由/上次会话显式值（仍可用）> Agent 默认模型 > 全局默认。
+ */
+let modelSyncSeq = 0
+
+async function syncNewTaskModel(agentId: string | null, explicitModelId?: number, generation?: number) {
+  if (newTaskModelTouched.value) return
+  // 竞态保护：连续进入新建态 / 快速切 Agent 时，只让最后一次请求写结果；
+  // 旧请求晚到会把「新 Agent + 旧 Agent 的隐藏默认模型」写进会话，发送时被服务端拒绝。
+  // generation 由调用方传入自己的那一代（不能取调用瞬间的全局值，否则晚到的旧调用会拿到新代号）。
+  const seq = ++modelSyncSeq
+  const enteredAt = generation ?? newTaskModeGeneration
+  // 用户中途手选了模型，本次异步结果一律作废（含 global 分支的 /models/default 回写）
+  const stillCurrent = () => seq === modelSyncSeq
+    && enteredAt === newTaskModeGeneration
+    && !newTaskModelTouched.value
+  let agent: Awaited<ReturnType<typeof agentStore.fetchAgent>> | null = null
+  if (agentId) {
+    agent = agentStore.getAgentById(agentId)
+    // 缓存未命中才拉详情；非 404 失败只影响模型预填（拦截器已提示），不中断整条预填链
+    agent = agent ?? await agentStore.fetchAgent(agentId).catch(() => null)
+  }
+  // 偏好缓存按用户维度复用；进入新建态 / 保存偏好 / 窗口聚焦时由调用方失效。
+  // 拉取失败返回空快照，按无偏好继续走 Agent 默认 → 全局默认（不阻断新建）。
+  const preference = await loadAgentModelPreference(authStore.user?.id)
+  if (!stillCurrent()) return
+  const agentModelId = agent?.defaultModelId ?? null
+  const preferenceModelId = preferenceModelIdFor(preference, agentId)
+  const visible = explicitModelId != null ? await fetchVisibleModelIds() : new Set<number>()
+  if (!stillCurrent()) return
+  const decision = decideNewTaskModel({
+    touched: newTaskModelTouched.value,
+    preferenceModelId,
+    explicitModelId,
+    agentModelId,
+    visibleModelIds: visible,
+  })
+  if (decision.action === 'keep') return
+  if (decision.action === 'set') {
+    newTaskModelId.value = decision.modelId
+    return
+  }
+  newTaskModelId.value = undefined
+  await loadDefaultModel(stillCurrent)
+}
+
+/** 切换 Agent 后重算模型（ChatPanel 调用）：未手选过就跟随新 Agent 的默认模型。 */
+async function syncNewTaskAgentModel(agentId: string | null): Promise<void> {
+  await syncNewTaskModel(agentId, undefined, newTaskModeGeneration)
+}
+
+/**
+ * 窗口重新获得焦点：偏好可能已在其他端/设置页被修改或开关被管理员切换，
+ * 一律失效缓存；新建态下按服务端最新偏好轻量重算一次（`touched` 语义仍最高，
+ * 用户手选不会被覆盖）。
+ */
+function handleWindowFocus() {
+  invalidateAgentModelPreferenceCache()
+  if (isNewTaskMode.value) {
+    void syncNewTaskModel(newTaskAgentId.value, newTaskModelId.value ?? undefined, newTaskModeGeneration)
+  }
+}
+
+async function loadDefaultModel(stillCurrent?: () => boolean) {
   try {
     const { data } = await api.get('/models/default')
-    if (data) {
+    if (data && (stillCurrent == null || stillCurrent())) {
       newTaskModelId.value = data.id
     }
   } catch {
@@ -1642,6 +1737,17 @@ watch(
   }
 )
 
+// 深链直达新建态时用户信息可能晚到：拿到 userId 后补一次偏好预填，避免永久按无偏好回落。
+watch(
+  () => authStore.user?.id,
+  (next, prev) => {
+    if (next != null && next !== prev && isNewTaskMode.value) {
+      invalidateAgentModelPreferenceCache()
+      void syncNewTaskModel(newTaskAgentId.value, newTaskModelId.value ?? undefined, newTaskModeGeneration)
+    }
+  }
+)
+
 // Session switching — single watcher avoids duplicate enterNewTaskMode on route transitions
 watch(getRouteWatchState, async (state, prev) => {
   const prevState = prev ?? { sessionId: '', explicitNewTask: false, newTaskSignature: '' }
@@ -1673,11 +1779,11 @@ watch(getRouteWatchState, async (state, prev) => {
         newTaskGitCloneUrl.value = ''
         newTaskCloudProjectKey.value = previous.cloudProjectKey || ''
         permissionLevel.value = previous.permissionLevel || 'READ_ONLY'
-        if (previous.modelId) {
-          newTaskModelId.value = previous.modelId
-        } else {
-          loadDefaultModel()
-        }
+        newTaskModelTouched.value = false
+        visibleModelIds = null
+        invalidateAgentModelPreferenceCache()
+        newTaskModelId.value = previous.modelId
+        void syncNewTaskModel(previous.agentId ?? null, previous.modelId, newTaskModeGeneration)
       } else {
         await enterNewTaskMode()
       }
@@ -1708,6 +1814,7 @@ onUnmounted(() => {
   window.removeEventListener('side_session_created', handleSideSessionCreated)
   window.removeEventListener('subagent_session_created', handleSubagentSessionCreated)
   window.removeEventListener('browser-live-expand', handleBrowserLiveExpand)
+  window.removeEventListener('focus', handleWindowFocus)
 })
 </script>
 

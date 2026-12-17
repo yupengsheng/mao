@@ -49,12 +49,13 @@ export type { ContainerEntrySummary, ContainerAdminRow, ContainerRecycleStatus, 
 export type { ToolVO } from './tool';
 export type { UserInfoVO, LoginVO } from './user';
 export type { ModelVO, ModelPageResult, ModelListFilter, ClientImpersonation, ApiProtocol } from './model';
+export type { UserAgentModelItemVO, UserAgentModelListVO } from './user-agent-model';
 export type { ExperienceVO, SuggestedQuestionVO, AgentVO, AgentAvatarUploadVO } from './agent';
 export type { WeixinPreferenceVO, TaskPanelPreferenceState } from './preference';
 export type { BrowserReplayStorage, ReplayFrameMeta, ReplayManifest, ReplaySummary, ReplayTimeline, BrowserReplayListItem, BrowserReplayListResult } from './browser-replay';
 export type { BudgetScope, BudgetLimitType, BudgetAction, BudgetStatus, MyBudgetItemVO, MyBudgetsVO } from './budget';
 export type { AuditLog, AuditListFilter } from './audit';
-export type { MessageSearchGroup, MessageSearchHit, MessageSearchResult, SessionSource } from './session';
+export type { MessageSearchGroup, MessageSearchHit, MessageSearchResult, SessionSource, SessionDispatchSnapshot } from './session';
 export type { OnlineDeviceConnection, OnlineDeviceDeviceInfo, OnlineDevicesVo, HostCpuSnapshot, HostMemorySnapshot, HostDiskSnapshot, HostDiskIoSnapshot, HostProcessSnapshot, HostDockerDiskSnapshot, HostContainerSnapshot, HostTrendSample, HostStatusVo } from './statistics';
 export type { TaskStage, TaskSource, TaskWaitKind, TaskWaitStatus, TaskWaitReleaseReason, TaskWaitVO, AgentTaskVO, TaskExecutionVO, TaskTriggerVO, TaskListQuery, TaskPageVO, TaskDetailVO } from './task';
 export type { WorkspaceKind, WorkspaceChannel, WorkspaceChatType } from './workspace';
@@ -95,6 +96,7 @@ export type {
   WsLlmRetryData,
   WsErrorData,
   WsServerEvent,
+  WsSessionDispatchUpdatedEvent,
   EmbedSessionVO,
   EmbedCreateSessionRequest,
   EmbedSessionPage,

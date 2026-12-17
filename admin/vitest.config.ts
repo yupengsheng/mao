@@ -12,6 +12,8 @@ export default defineConfig({
     },
   },
   test: {
+    // 让 RouterView 和被测组件共用 Vue 运行时，确保路由变化触发渲染。
+    server: { deps: { inline: ['vue-router'] } },
     environment: 'happy-dom',
     include: ['src/**/*.spec.ts'],
     // chunk-reload.spec.ts 用 node:test 编写（早于 vitest 基建，无脚本/CI 引用），排除以免 vitest 误抓

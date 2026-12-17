@@ -1,7 +1,9 @@
+import { sessionDispatch, type DispatchOutcome } from '../session/session-dispatch-coordinator.js';
 import { Cron } from 'croner';
 import { randomUUID } from 'node:crypto';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
+import { errorText } from '../common/errors.js';
 import { formatDateTime } from '../common/json.js';
 import { mpPage, type MpPage } from '../common/json.js';
 import type { Message, Session } from '../domain/types.js';
@@ -117,6 +119,8 @@ export interface ScheduledTaskStore {
 export interface ScheduleSessionService {
   getSession(id: number): Promise<Session | null>;
   updatePhase(sessionId: number, phase: string): Promise<void>;
+  /** 定时任务执行前注入偏好模型；可选以兼容精简测试桩。 */
+  updateModelId?(sessionId: number, modelId: number): Promise<void>;
   saveMessage(sessionId: number, role: string, content: unknown, a: null, b: null, c: null, d: number, e: null): Promise<Message>;
   getMessages(sessionId: number): Promise<Message[]>;
 }
@@ -347,6 +351,35 @@ export async function withSessionLock<T>(sessionId: number, fn: () => Promise<T>
   }
 }
 
+/** cron 档期/试跑的运行记录与父会话占位是两件事；仅锁内复核后预约，
+ * 在运行记录和渠道回流收尾之后释放（包括早退、写库异常）。 */
+class ScheduledAdmission {
+  private readonly dispatch = sessionDispatch();
+  private runId?: string | null;
+  outcome: DispatchOutcome = 'RELEASED';
+
+  constructor(private readonly sessionId: number) {}
+
+  async start(retry = false): Promise<boolean> {
+    if (!this.dispatch) return true;
+    // 同一档期失败后的重试不是旧消息出队，不能让本次失败暂停或后台子任务挡住恢复。
+    this.runId = await this.dispatch.tryStart(this.sessionId, retry ? 'SCHEDULE_RETRY' : 'FRESH_SCHEDULE');
+    return this.runId != null;
+  }
+
+  static run(sessionId: number, fn: (admission: ScheduledAdmission) => Promise<void>): Promise<void> {
+    return withSessionLock(sessionId, async () => {
+      const admission = new ScheduledAdmission(sessionId);
+      try { await fn(admission); }
+      finally { await admission.finish(); }
+    });
+  }
+
+  private async finish(): Promise<void> {
+    if (this.runId != null) await this.dispatch!.finish(this.sessionId, this.runId, this.outcome);
+  }
+}
+
 /** Trigger envelope injected around task.prompt so the agent executes the task itself instead of re-creating it. */
 export function buildScheduledPrompt(
   task: Pick<ScheduledTask, 'name'>,
@@ -377,6 +410,8 @@ export class ScheduledTaskService {
   private weixinInboundRepository: ScheduleWeixinInboundRepo | null = null;
   /** 微信回复下行失败时的 webhook 降级推送（可选注入）。 */
   private weixinWebhookFallback: { sendFallback(userId: number | null | undefined, replyText: string): Promise<boolean> } | null = null;
+  /** 用户级 Agent 模型偏好（2026-12-15）：每轮执行前解析，未注入时保持旧行为。 */
+  private userAgentModelPreference: { resolveForUser(userId: number | null | undefined, agentId: number | null | undefined): Promise<number | null> } | null = null;
   constructor(
     private readonly store: ScheduledTaskStore,
     private readonly sessionService: ScheduleSessionService,
@@ -399,6 +434,25 @@ export class ScheduledTaskService {
 
   setBudgetCheck(budgetCheck: ((target: { userId: number | null; agentId: number | null }) => Promise<{ message: string } | null>) | null): void {
     this.budgetCheck = budgetCheck;
+  }
+
+  setUserAgentModelPreference(service: { resolveForUser(userId: number | null | undefined, agentId: number | null | undefined): Promise<number | null> } | null): void {
+    this.userAgentModelPreference = service;
+  }
+
+  /** 定时任务执行前应用用户偏好；写回失败只告警，不阻断原有调度链。 */
+  private async applyUserAgentModelPreference(session: Session, userId: number): Promise<void> {
+    if (this.userAgentModelPreference == null || session.id == null || session.agentId == null) return;
+    try {
+      const modelId = await this.userAgentModelPreference.resolveForUser(userId, session.agentId);
+      if (modelId == null || session.modelId === modelId) return;
+      if (this.sessionService.updateModelId != null) {
+        await this.sessionService.updateModelId(session.id, modelId);
+      }
+      session.modelId = modelId;
+    } catch (error) {
+      console.warn(`定时任务应用用户模型偏好失败, sessionId=${session.id}: ${errorText(error)}`);
+    }
   }
 
   setFeishuResultPusher(pusher: ScheduledFeishuResultPusher | null): void {
@@ -667,7 +721,7 @@ export class ScheduledTaskService {
       try {
         this.agentExecutor(async () => {
         try {
-          await withSessionLock(task.sessionId!, async () => {
+          await ScheduledAdmission.run(task.sessionId!, async (admission) => {
             // 进入执行阶段才算「运行中违纪」：入队失败/会话为空等未真正执行
             // 的路径不得误标正在运行的其它执行（L-2）。
             let executionStarted = false;
@@ -730,7 +784,7 @@ export class ScheduledTaskService {
               }
               const phase = session.phase;
               const busy = this.isSessionBusy?.(task.sessionId!) === true || isActivePhase(phase);
-              if (busy) {
+              if (busy || !await admission.start(isRetry)) {
                 if (isManual) {
                   // 手动执行不排队：队列终态会按 once 任务收口，可能误清下一次 cron 档期。
                   await this.finishRun(runId, 'CANCELLED', { retryable: false, error: '会话正在执行，本次未执行', task, countOutcome: false });
@@ -783,6 +837,7 @@ export class ScheduledTaskService {
                   return;
                 }
               }
+              await this.applyUserAgentModelPreference(session, userId);
               // 执行门禁必须先于阶段写入与消息落库：等待态/租约冲突时 Harness 不启动，
               // 也不得把同会话其他在途执行写成 FAILED。
               const begun = await this.taskTerminalService.beginExecution?.(
@@ -820,6 +875,7 @@ export class ScheduledTaskService {
               messageId = savedMessage?.id ?? null;
               if (runId != null && messageId != null) await this.store.updateRun?.({ id: runId, messageId });
               executionStarted = true;
+              admission.outcome = 'FAILED';
               if (this.liveExecution != null) {
                 await this.liveExecution(
                   session, userId, executionId, savedMessage, executionStartedAt, task.id ?? null,
@@ -831,6 +887,7 @@ export class ScheduledTaskService {
                 const after = await this.sessionService.getSession(task.sessionId!);
                 const actualPhase = after?.phase;
                 if (actualPhase === 'FAILED' || actualPhase === 'CANCELLED') {
+                  admission.outcome = actualPhase;
                   pendingRetry = (await this.finishRun(runId, actualPhase, {
                     retryable: actualPhase === 'FAILED',
                     error: actualPhase === 'CANCELLED' ? '用户取消' : '执行失败',
@@ -856,6 +913,7 @@ export class ScheduledTaskService {
                   task.sessionId!, userId, 'COMPLETED', executionId, undefined, 'SCHEDULED', lease,
                 );
               }
+              admission.outcome = 'COMPLETED';
               pendingRetry = (await this.finishRun(runId, 'COMPLETED', { messageId, startedAt, task })).willRetry;
               await this.markTaskResult(task, 'COMPLETED');
               await this.sendWeixinReplyIfApplicable(task.sessionId!, userId);

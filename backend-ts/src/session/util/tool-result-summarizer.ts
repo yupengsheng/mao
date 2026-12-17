@@ -848,6 +848,7 @@ function summarizeWaitSubagents(result: string | null | undefined): string {
   if (has(node, 'error')) return '等待后台子代理 (错误)';
   const completed = has(node, 'completed') ? Number(node.completed) : (Array.isArray(node.results) ? node.results.length : 0);
   if (node.timed_out === true) return `等待后台子代理 (已超时，${completed} 个结果)`;
+  if (node.all_completed === false) return `等待后台子代理 (已中断，${completed} 个结果)`;
   return `后台子代理已完成 (${completed} 个结果)`;
 }
 

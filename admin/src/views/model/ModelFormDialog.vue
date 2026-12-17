@@ -20,8 +20,9 @@
               <el-radio value="text">文本模型</el-radio>
               <el-radio value="audio">语音模型</el-radio>
               <el-radio value="image">文生图</el-radio>
+              <el-radio value="decision">决策模型</el-radio>
             </el-radio-group>
-            <span v-if="!isEdit" class="form-hint-inline">语音模型用于 TTS 等音频合成，文生图用于图片生成</span>
+            <span v-if="!isEdit" class="form-hint-inline">语音模型用于 TTS 等音频合成，文生图用于图片生成；决策模型用于前置审批的快速风险预判，不参与会话选择</span>
             <span v-else class="form-hint-inline">编辑时不可切换模型类型</span>
           </el-form-item>
           <el-form-item label="名称" prop="name">
@@ -75,7 +76,7 @@
           </el-form-item>
         </el-tab-pane>
         <el-tab-pane label="接入配置" name="access">
-          <el-form-item label="客户端标识">
+          <el-form-item v-if="!isDecisionType" label="客户端标识">
             <el-radio-group v-model="form.clientImpersonation">
               <el-radio value="none">None</el-radio>
               <el-radio value="codex">Codex</el-radio>
@@ -83,7 +84,7 @@
             </el-radio-group>
             <span class="form-hint-inline">调用该模型时模拟的客户端请求头</span>
           </el-form-item>
-          <el-form-item label="API 协议">
+          <el-form-item v-if="!isDecisionType" label="API 协议">
             <el-select v-model="form.apiProtocol" style="width: 100%">
               <el-option label="OpenAI 兼容（ChatCompletions）" value="openai-compatible" />
               <el-option label="Anthropic（Messages）" value="anthropic" />
@@ -102,10 +103,32 @@
             </el-select>
             <span class="form-hint-inline">控制模型 reasoning token 预算，留空使用协议默认值</span>
           </el-form-item>
+          <el-form-item v-if="isDecisionType" label="通道预设">
+            <el-select
+              :model-value="decisionChannelPreset"
+              style="width: 100%"
+              @change="applyDecisionChannelPreset"
+            >
+              <el-option
+                v-for="(preset, key) in DECISION_CHANNEL_PRESETS"
+                :key="key"
+                :label="preset.label"
+                :value="key"
+              />
+              <el-option label="自定义" value="custom" />
+            </el-select>
+            <span class="form-hint-inline">TypeSafe Jev 与 OpenRouter Decisions 使用同一套 Jev Decisions 协议，预设只回填端点与模型名</span>
+          </el-form-item>
           <el-form-item label="API 地址" prop="baseUrl">
-            <el-input v-model="form.baseUrl" placeholder="例如: https://api.openai.com/v1">
+            <el-input
+              v-if="isDecisionType"
+              v-model="form.baseUrl"
+              placeholder="例如: https://api.typesafe.ai/v1/systemone"
+            />
+            <el-input v-else v-model="form.baseUrl" placeholder="例如: https://api.openai.com/v1">
               <template #append><span class="api-suffix">{{ apiProtocolSuffix }}</span></template>
             </el-input>
+            <span v-if="isDecisionType" class="form-hint-inline">完整端点，不追加路径；决策请求会把工具名与参数发往该第三方服务</span>
           </el-form-item>
           <el-form-item label="API Key" prop="apiKey">
             <el-input v-model="form.apiKey" type="password" show-password :placeholder="isEdit ? '已回填当前 Key，可查看或修改；留空则不修改' : '请输入 API Key'" />
@@ -182,6 +205,12 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 import { api } from '../../api'
 import ResponsiveDialog from '../../components/ResponsiveDialog.vue'
+import {
+  DECISION_CHANNEL_PRESETS,
+  detectDecisionChannelPreset,
+  presetEndpointAndModel,
+  type DecisionChannelPreset,
+} from './decisionChannelPresets'
 
 /** 价格上限与后端 price_input / price_output 的 DECIMAL(12,6) 值域对齐：el-input-number 的 max
  *  会把超范围输入钳到该值本身，若取 1000000 恰好钳到唯一一个不可存的值而使保存失败。 */
@@ -191,7 +220,7 @@ const props = withDefaults(defineProps<{
   visible: boolean
   modelData?: any | null
   mode?: 'create' | 'edit' | 'copy'
-  defaultType?: 'text' | 'audio' | 'image'
+  defaultType?: 'text' | 'audio' | 'image' | 'decision'
 }>(), {
   modelData: null,
   mode: 'create',
@@ -213,10 +242,27 @@ const dialogTitle = computed(() => {
 })
 const submitButtonText = computed(() => (isEdit.value ? '保存' : '添加'))
 const isTextType = computed(() => form.modelType === 'text')
+const isDecisionType = computed(() => form.modelType === 'decision')
+/**
+ * 决策模型通道预设：TypeSafe Jev / OpenRouter Decisions 使用同一套 Jev Decisions 协议，
+ * 预设只回填端点与模型名，不改变请求结构；手改端点后自动回落「自定义」。
+ */
+const decisionChannelPreset = ref<DecisionChannelPreset>('custom')
+
+function applyDecisionChannelPreset(value: string | number | boolean): void {
+  const preset: DecisionChannelPreset = value === 'typesafe' || value === 'openrouter' ? value : 'custom'
+  decisionChannelPreset.value = preset
+  const fill = presetEndpointAndModel(preset)
+  if (fill == null) return
+  form.baseUrl = fill.endpoint
+  form.modelId = fill.model
+}
 // 推理力度仅对 OpenAI 兼容 / Responses 协议的文本模型有意义，Anthropic 协议不支持该参数
 const supportsEffort = computed(() => isTextType.value && form.apiProtocol !== 'anthropic')
-// 协议对应的调用路径后缀，与后端各 LLM 适配器实际拼接一致
+// 协议对应的调用路径后缀，与后端各 LLM 适配器实际拼接一致；
+// decision 的 API 地址本身就是完整端点，不追加任何路径。
 const apiProtocolSuffix = computed(() => {
+  if (isDecisionType.value) return ''
   const suffixes: Record<string, string> = {
     'openai-compatible': '/chat/completions',
     anthropic: '/messages',
@@ -301,7 +347,16 @@ function resetForm() {
     supportsVision: false,
     isDefault: false
   })
+  decisionChannelPreset.value = 'custom'
 }
+
+// decision 通道预设跟随端点变化：手填非预设端点时自动回落「自定义」。
+watch(
+  () => [form.modelType, form.baseUrl] as const,
+  ([type, baseUrl]) => {
+    decisionChannelPreset.value = type === 'decision' ? detectDecisionChannelPreset(baseUrl) : 'custom'
+  },
+)
 
 watch(() => form.modelType, (type) => {
   if (type !== 'text' && activeTab.value === 'price') activeTab.value = 'basic'
@@ -339,6 +394,9 @@ watch(() => props.visible, (val) => {
     resetForm()
   }
 
+  decisionChannelPreset.value = form.modelType === 'decision'
+    ? detectDecisionChannelPreset(form.baseUrl)
+    : 'custom'
   formRef.value?.clearValidate()
 }, { immediate: true })
 
@@ -368,7 +426,7 @@ async function handleSubmit() {
       supportsVision: form.supportsVision ? 1 : 0,
       isDefault: form.isDefault ? 1 : 0
     }
-    // 语音/文生图模型不参与默认模型与上下文压缩，强制归零；价格同样不参与成本核算
+    // 语音/文生图/决策模型不参与默认模型与上下文压缩，强制归零；价格同样不参与成本核算
     if (form.modelType !== 'text') {
       payload.supportsVision = 0
       payload.isDefault = 0
@@ -377,6 +435,12 @@ async function handleSubmit() {
       payload.priceCacheRead = null
       payload.priceCacheWrite = null
       payload.priceOutput = null
+    }
+    // 决策模型不使用聊天协议与推理力度，不提交这两项（后端也会强制清空）
+    if (form.modelType === 'decision') {
+      payload.contextWindowTokens = null
+      delete payload.apiProtocol
+      delete payload.effort
     }
     // In edit mode, omit apiKey when left blank so the existing key is preserved.
     if (isEdit.value && !form.apiKey) {

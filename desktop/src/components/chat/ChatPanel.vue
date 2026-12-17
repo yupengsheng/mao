@@ -149,6 +149,7 @@
         </div>
 
       <QueuePanel
+        :session-id="sessionId ?? undefined"
         @edit="handleQueueEdit"
         @insert="insertQueueMessage"
         @delete="deleteQueueMessage"
@@ -206,6 +207,9 @@
       <ChatInput
         ref="chatInputRef"
         layout="docked"
+        :dispatch="dispatch"
+        @stop-task="stopTask"
+        @resume-task="handleRetry"
         :loading="agentRunning"
         :can-continue="canContinue"
         :initializing-workspace="initializingWorkspace"
@@ -291,6 +295,8 @@ import appIcon from '../../assets/app-icon-small.png'
 const agentId = inject<Ref<string>>('agentId')!
 const executionMode = inject<Ref<string>>('executionMode')!
 const newTaskModelId = inject<Ref<number | undefined>>('newTaskModelId')!
+const newTaskModelTouched = inject<Ref<boolean>>('newTaskModelTouched')!
+const syncNewTaskAgentModel = inject<(agentId: string | null) => Promise<void>>('syncNewTaskAgentModel')!
 const permissionLevel = inject<Ref<string>>('permissionLevel')!
 const isNewTaskMode = inject<Ref<boolean>>('isNewTaskMode')!
 const newTaskAgentId = inject<Ref<string | null>>('newTaskAgentId')!
@@ -352,6 +358,8 @@ const {
   isActive,
   editAndResend,
   stopExecution,
+  dispatch,
+  stopTask,
   retryExecution,
   loadOlderMessages,
   loadNewerMessages,
@@ -615,6 +623,7 @@ function openBudgetDrawer() {
 
 const ACTIVE_PHASES: TaskPhase[] = ['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING']
 const agentRunning = computed(() => {
+  if (dispatch.value) return dispatch.value.mainState !== 'IDLE'
   const phase = sessionId.value ? sessionStore.getSessionPhase(sessionId.value) : null
   return sending.value || (phase != null && ACTIVE_PHASES.includes(phase))
 })
@@ -628,6 +637,7 @@ const canContinue = computed(() => {
 
 /** 执行期间常驻的状态行：running 期间恒定显示（固定高度），不再随流式/工具/间隙闪现。 */
 const runStatus = computed(() => runIndicatorStatus({
+  dispatch: dispatch.value,
   running: agentRunning.value,
   streaming: sessionStore.activeStreaming,
   thinking: sessionStore.activeThinking,
@@ -637,6 +647,7 @@ const runStatus = computed(() => runIndicatorStatus({
 }))
 
 const showTypingIndicator = computed(() => shouldShowRunIndicator({
+  dispatch: dispatch.value,
   running: agentRunning.value,
   blockIdleIndicator: historyLoading.value || initializingWorkspace.value,
 }))
@@ -873,18 +884,27 @@ function handleRetry() {
 async function handleModelSwitch(modelId: number) {
   // Keep new-task draft in sync so "新建会话" inherits the model just selected mid-chat
   const prevModelId = newTaskModelId.value
+  const prevTouched = newTaskModelTouched.value
   newTaskModelId.value = modelId
   if (!isNewTaskMode.value && sessionStore.activeSessionId) {
     try {
       await sessionStore.updateSessionModel(sessionStore.activeSessionId, modelId)
+      // 用户手选了模型：新建态不再跟随 Agent 默认模型。
+      // 只在切换成功后置位：失败回滚后不能留下「已手选」的假状态。
+      newTaskModelTouched.value = true
     } catch {
       newTaskModelId.value = prevModelId
+      newTaskModelTouched.value = prevTouched
       ElMessage.error('模型切换失败，请重试')
     }
+    return
   }
+  // 新建态直接选模型：没有服务端调用，立即视为手选
+  newTaskModelTouched.value = true
 }
 
 function handleModelSelect(modelId: number, _modelIdStr: string) {
+  newTaskModelTouched.value = true
   newTaskModelId.value = modelId
 }
 
@@ -947,11 +967,12 @@ function handleNewTaskGitBranchChange(branch: string) {
   newTaskGitBranch.value = branch
 }
 
-function handleNewTaskAgentChange(id: string | null) {
+async function handleNewTaskAgentChange(id: string | null) {
   newTaskAgentId.value = id
-  if (id) {
-    agentStore.fetchAgent(id)
-  }
+  if (!id) return
+  // 详情用于头像/描述；模型按「未手选则跟随个人偏好/Agent 默认」重算
+  void agentStore.fetchAgent(id).catch(() => {})
+  await syncNewTaskAgentModel(id)
 }
 </script>
 

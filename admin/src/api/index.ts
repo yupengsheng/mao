@@ -133,6 +133,16 @@ export async function apiPost<T = any>(url: string, body?: unknown, config?: Axi
   return envelope.data
 }
 
+export async function apiPut<T = any>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> {
+  const envelope = (await api.put(url, body, config)) as unknown as ApiEnvelope<T>
+  return envelope.data
+}
+
+export async function apiDelete<T = any>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const envelope = (await api.delete(url, config)) as unknown as ApiEnvelope<T>
+  return envelope.data
+}
+
 /**
  * 需要响应头的 GET 请求（如 x-total-count 分页总数）：
  * 返回 { result, headers }，避免把 axios headers 塞进 Result 信封造成契约污染。

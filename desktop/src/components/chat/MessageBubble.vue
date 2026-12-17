@@ -10,20 +10,20 @@
         <span class="message-time">{{ formatDateTime(message.createdAt) }}</span>
       </div>
 
-      <!-- 后台子代理完成通知卡片 -->
+      <!-- 后台子代理失败通知卡片：完成/取消的通知整条不展示 -->
       <button
-        v-if="backgroundCompletion"
+        v-if="backgroundNoticeFailed"
         class="bg-subagent-card"
-        :class="`bg-${backgroundCompletion.status}`"
+        :class="`bg-${backgroundCompletion?.status}`"
         @click="openBackgroundSubagent"
       >
         <span class="bg-subagent-dot"></span>
         <span class="bg-subagent-label">{{ backgroundCompletionLabel }}</span>
       </button>
 
-      <!-- 后台子代理失败/取消的原因摘要：短内容完整展示，长内容默认压成一行、展开看全文。
-           已完成态正文默认不在主会话展开，结果详情经上面卡片进入子会话查看 -->
-      <div v-if="isBackgroundNotice && backgroundNoticeFailed && message.content" class="bg-subagent-detail">
+      <!-- 后台子代理失败的原因摘要：短内容完整展示，长内容默认压成一行、展开看全文。
+           完成/取消态正文不在主会话展开，结果详情经上面卡片进入子会话查看 -->
+      <div v-if="backgroundNoticeFailed && message.content" class="bg-subagent-detail">
         <MarkdownContent
           v-if="!backgroundNoticeLong || noticeExpanded"
           :content="message.content"
@@ -346,7 +346,7 @@ import { userVisibleText } from '../../utils/imageUrlAnnotation'
 import MessageEditEditor from './MessageEditEditor.vue'
 import {
   getBackgroundCompletion,
-  isBackgroundNoticeFailed,
+  isBackgroundNoticeVisible,
   isNoticeLong,
   noticeExcerpt,
   type BackgroundCompletionMeta
@@ -454,8 +454,7 @@ const backgroundCompletion = computed<BackgroundCompletionMeta | null>(() =>
 const backgroundCompletionLabel = computed(() => {
   const b = backgroundCompletion.value
   if (!b) return ''
-  const status = b.status === 'COMPLETED' ? '已完成' : b.status === 'FAILED' ? '执行失败' : b.status === 'CANCELLED' ? '已取消' : (b.status || '已完成')
-  return `后台子代理（${b.agentType || '子代理'}）${status} · 点击查看详情`
+  return `后台子代理（${b.agentType || '子代理'}）执行失败 · 点击查看详情`
 })
 
 const openSubagent = inject<(payload: { childSessionId: number; title?: string }) => void>('openSubagent', () => {})
@@ -470,9 +469,9 @@ function openBackgroundSubagent() {
 /** 后台子代理完成通知：正文默认不在主会话展开，避免子代理输出打断主会话阅读流 */
 const isBackgroundNotice = computed(() => backgroundCompletion.value != null)
 
-/** 失败/取消时保留原因摘要；已完成态只留入口卡片，详情点击进子会话 */
+/** 完成/取消不画卡片；只有失败才展示状态与原因摘要 */
 const backgroundNoticeFailed = computed(() =>
-  isBackgroundNoticeFailed(backgroundCompletion.value?.status)
+  isBackgroundNoticeVisible(backgroundCompletion.value)
 )
 
 const backgroundNoticeLong = computed(() => isNoticeLong(props.message.content))
@@ -1035,10 +1034,6 @@ async function copyMessage() {
 
 .bg-subagent-card.bg-FAILED .bg-subagent-dot {
   background: var(--aw-danger);
-}
-
-.bg-subagent-card.bg-CANCELLED .bg-subagent-dot {
-  background: var(--aw-ink-muted-48);
 }
 
 .bg-subagent-detail {

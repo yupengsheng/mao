@@ -4,7 +4,6 @@ import {
   NOTICE_COLLAPSE_CHARS,
   NOTICE_EXCERPT_CHARS,
   getBackgroundCompletion,
-  isBackgroundNoticeFailed,
   isHiddenBackgroundNotice,
   isBackgroundNoticeVisible,
   isNoticeLong,
@@ -62,19 +61,6 @@ describe('BUG-7：noticeExcerpt 码点安全截断', () => {
   })
 })
 
-describe('isBackgroundNoticeFailed', () => {
-  it('失败/取消需要展示原因摘要', () => {
-    expect(isBackgroundNoticeFailed('FAILED')).toBe(true)
-    expect(isBackgroundNoticeFailed('CANCELLED')).toBe(true)
-  })
-
-  it('完成与未知状态不展示摘要', () => {
-    expect(isBackgroundNoticeFailed('COMPLETED')).toBe(false)
-    expect(isBackgroundNoticeFailed(undefined)).toBe(false)
-    expect(isBackgroundNoticeFailed('RUNNING')).toBe(false)
-  })
-})
-
 describe('isNoticeLong', () => {
   it('超过折叠阈值才算长', () => {
     expect(isNoticeLong('x'.repeat(NOTICE_COLLAPSE_CHARS))).toBe(false)
@@ -108,18 +94,21 @@ describe('noticeExcerpt', () => {
   })
 })
 
-describe('完成态通知不再占用主时间线', () => {
-  it('完成/运行中不展示，失败/取消保留', () => {
-    expect(isBackgroundNoticeVisible({ status: 'COMPLETED' })).toBe(false)
-    expect(isBackgroundNoticeVisible({ status: 'RUNNING' })).toBe(false)
+describe('完成/取消通知不再占用主时间线', () => {
+  it('只有失败展示，其余状态不展示', () => {
     expect(isBackgroundNoticeVisible({ status: 'FAILED' })).toBe(true)
-    expect(isBackgroundNoticeVisible({ status: 'CANCELLED' })).toBe(true)
+    expect(isBackgroundNoticeVisible({ status: 'FAILED', agentType: 'worker' })).toBe(true)
+    expect(isBackgroundNoticeVisible({ status: 'COMPLETED' })).toBe(false)
+    expect(isBackgroundNoticeVisible({ status: 'CANCELLED' })).toBe(false)
+    expect(isBackgroundNoticeVisible({ status: 'RUNNING' })).toBe(false)
     expect(isBackgroundNoticeVisible(null)).toBe(false)
+    expect(isBackgroundNoticeVisible(undefined)).toBe(false)
   })
 
-  it('只有失败/取消的消息留在时间线', () => {
+  it('只有失败的消息留在时间线', () => {
     expect(isHiddenBackgroundNotice(noticeMessage('done', 'COMPLETED'))).toBe(true)
-    expect(isHiddenBackgroundNotice(noticeMessage('', 'CANCELLED'))).toBe(false)
+    expect(isHiddenBackgroundNotice(noticeMessage('cancel', 'CANCELLED'))).toBe(true)
+    expect(isHiddenBackgroundNotice(noticeMessage('boom', 'FAILED'))).toBe(false)
     expect(isHiddenBackgroundNotice({ id: '2', role: 'user', content: 'hi', createdAt: '' })).toBe(false)
   })
 })
