@@ -175,6 +175,12 @@ describe('CenterTabBar wiring', () => {
     expect(tabBarSrc).toContain('.tab-item.drop-before::before')
     expect(tabBarSrc).toContain('.tab-item.drop-after::after')
   })
+
+  it('边路任务与子代理页签各自使用专属图标组件（不再共用 ChatDotRound）', () => {
+    expect(tabBarSrc).toContain(`<SideTaskIcon v-else-if="tab.type === 'side_task'"`)
+    expect(tabBarSrc).toContain(`<SubagentIcon v-else-if="tab.type === 'subagent'"`)
+    expect(tabBarSrc).not.toContain(`tab.type === 'chat' || tab.type === 'side_task' || tab.type === 'subagent'`)
+  })
 })
 
 describe('TaskView tab cycling', () => {

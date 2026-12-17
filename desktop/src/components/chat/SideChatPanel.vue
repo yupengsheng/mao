@@ -1,85 +1,103 @@
 <template>
   <div class="side-chat-panel">
     <!-- 消息列表 -->
-    <div class="messages" ref="messagesContainer"
-      @touchstart.passive="handleTouchStart" @touchmove="handleTouchMove"
-      @pointerdown="handlePointerDown">
-      <!-- LOCAL 边路会话执行端提示：当前设备即绑定执行端时组件内部不渲染 -->
-      <LocalTargetBanner
-        v-if="hasRealSession && parentExecutionMode === 'LOCAL'"
-        :execution-mode="parentExecutionMode"
-        :target-device-id="sideTargetDeviceId"
-        :target-device-name="sideTargetDeviceName"
-        :target-device-online="sideTargetDeviceOnline"
-        :executor-client-type="sideExecutorClientType"
-        :current-device-id="currentDeviceId"
-      />
-      <!-- 创建会话中 loading -->
-      <div v-if="!hasRealSession && sending && displayMessages.length === 0" class="side-chat-loading">
-        <el-icon :size="32" class="is-loading"><Loading /></el-icon>
+    <div class="messages-wrap">
+      <div class="messages" ref="messagesContainer" :aria-busy="sideHistoryLoading"
+        @touchstart.passive="handleTouchStart" @touchmove="handleTouchMove"
+        @pointerdown="handlePointerDown">
+        <!-- LOCAL 边路会话执行端提示（技术方案 2026-11-05 §4.1-3）：当前设备即绑定执行端时组件内部不渲染 -->
+        <LocalTargetBanner
+          v-if="hasRealSession && parentExecutionMode === 'LOCAL'"
+          :execution-mode="parentExecutionMode"
+          :target-device-id="sideTargetDeviceId"
+          :target-device-name="sideTargetDeviceName"
+          :target-device-online="sideTargetDeviceOnline"
+          :executor-client-type="sideExecutorClientType"
+          :current-device-id="currentDeviceId"
+        />
+        <!-- 边路会话历史加载中：首次打开且本地无缓存时占位，避免白屏 -->
+        <div
+          v-if="sideHistoryLoading && displayMessages.length === 0"
+          class="side-chat-loading"
+          role="status"
+          aria-live="polite"
+        >
+          <el-icon :size="32" class="is-loading"><Loading /></el-icon>
+          <p>正在加载历史对话…</p>
+        </div>
+
+        <!-- 创建会话中 loading -->
+        <div v-else-if="!hasRealSession && sending && displayMessages.length === 0" class="side-chat-loading">
+          <el-icon :size="32" class="is-loading"><Loading /></el-icon>
+        </div>
+
+        <!-- Fork 预览加载中 -->
+        <div v-else-if="forkPreviewLoading && displayMessages.length === 0" class="side-chat-loading">
+          <el-icon :size="32" class="is-loading"><Loading /></el-icon>
+        </div>
+
+        <!-- 首条消息提示 -->
+        <div v-else-if="!hasRealSession && displayMessages.length === 0 && !sending" class="side-chat-empty">
+          <template v-if="forkPreviewSelected">
+            <el-icon :size="48" class="empty-icon"><Connection /></el-icon>
+            <p>Fork 预览：下面是新任务创建时会被一同写入的历史消息</p>
+            <p class="side-chat-empty-hint">仅为预览，发出首条消息后才会真正保存</p>
+          </template>
+          <template v-else>
+            <el-icon :size="48" class="empty-icon"><Opportunity /></el-icon>
+            <p>边路任务：独立的对话通道，不影响主任务上下文</p>
+          </template>
+        </div>
+
+        <!-- Fork 预览提示条：明确接下来这几条会随新任务落库，避免误以为已经在跑 -->
+        <div v-if="sideHistoryLoadError" class="fork-preview-banner" role="alert">
+          <el-icon :size="14"><Warning /></el-icon>
+          <span>历史加载失败，最新消息仍会实时显示</span>
+        </div>
+        <div v-if="forkPreviewSelected" class="fork-preview-banner" role="status">
+          <el-icon :size="14"><Connection /></el-icon>
+          <span>Fork 预览：以下历史消息将在你发出首条消息时一并写入这条新任务</span>
+        </div>
+
+        <!-- 消息列表（轮次折叠，与主聊天一致）。
+             fork 预览态走本地 ref（不写 sessionStore）：真实会话还没创建，缓存会在会话
+             转正 / Tab 复用 / 卸载清理上与后端 fork 回来的消息抢镜。 -->
+        <ChatRoundList
+          v-if="displayMessages.length > 0"
+          :messages="displayMessages"
+          :sending="sending"
+          :session-id="hasRealSession ? String(realSessionId) : ''"
+          :compaction-events="compactionEvents"
+          :progress-notes="progressNotes"
+          :dislike-enabled="hasRealSession"
+          :fork-enabled="true"
+          :share-enabled="hasRealSession"
+          @add-to-command="(content: string) => commandEditDialogRef?.open({ content })"
+          @fork="openSideTask?.('fork', $event)"
+          @share="openShareDialog"
+        />
+
+        <div v-if="sideCompacting" class="compaction-hint" role="status">
+          <span class="compaction-spinner" aria-hidden="true"></span>
+          <span>正在整理历史对话，腾出上下文空间…</span>
+        </div>
+
+        <!-- 执行期间常驻状态行 -->
+        <RunIndicator
+          :visible="showTypingIndicator"
+          :kind="runStatus.kind"
+          :text="runStatus.text"
+          :retry="typingRetry"
+        />
+
+        <!-- Agent 提问面板（边路任务） -->
+        <QuestionPanel
+          v-if="sidePendingQuestions.length > 0"
+          :items="sidePendingQuestions"
+          @submit="submitQuestionAnswer"
+        />
       </div>
 
-      <!-- Fork 预览加载中 -->
-      <div v-else-if="forkPreviewLoading && displayMessages.length === 0" class="side-chat-loading">
-        <el-icon :size="32" class="is-loading"><Loading /></el-icon>
-      </div>
-
-      <!-- 首条消息提示 -->
-      <div v-else-if="!hasRealSession && displayMessages.length === 0 && !sending" class="side-chat-empty">
-        <template v-if="forkPreviewSelected">
-          <el-icon :size="48" class="empty-icon"><Connection /></el-icon>
-          <p>Fork 预览：下面是新任务创建时会被一同写入的历史消息</p>
-          <p class="side-chat-empty-hint">仅为预览，发出首条消息后才会真正保存</p>
-        </template>
-        <template v-else>
-          <el-icon :size="48" class="empty-icon"><Opportunity /></el-icon>
-          <p>边路任务：独立的对话通道，不影响主任务上下文</p>
-        </template>
-      </div>
-
-      <!-- Fork 预览提示条：明确接下来这几条会随新任务落库，避免误以为已经在跑 -->
-      <div v-if="forkPreviewSelected" class="fork-preview-banner" role="status">
-        <el-icon :size="14"><Connection /></el-icon>
-        <span>Fork 预览：以下历史消息将在你发出首条消息时一并写入这条新任务</span>
-      </div>
-
-      <!-- 消息列表（轮次折叠，与主聊天一致）。
-           fork 预览态走本地 ref（不写 sessionStore）：真实会话还没创建，缓存会在会话
-           转正 / Tab 复用 / 卸载清理上与后端 fork 回来的消息抢镜。 -->
-      <ChatRoundList
-        v-if="displayMessages.length > 0"
-        :messages="displayMessages"
-        :sending="sending"
-        :session-id="hasRealSession ? String(realSessionId) : ''"
-        :compaction-events="compactionEvents"
-        :progress-notes="progressNotes"
-        :dislike-enabled="hasRealSession"
-        :fork-enabled="true"
-        :share-enabled="hasRealSession"
-        @add-to-command="(content: string) => commandEditDialogRef?.open({ content })"
-        @fork="openSideTask?.('fork', $event)"
-        @share="openShareDialog"
-      />
-
-      <div v-if="sideCompacting" class="compaction-hint" role="status">
-        <span class="compaction-spinner" aria-hidden="true"></span>
-        <span>正在整理历史对话，腾出上下文空间…</span>
-      </div>
-
-      <!-- 执行期间常驻的状态行 -->
-      <RunIndicator
-        :visible="showTypingIndicator"
-        :kind="runStatus.kind"
-        :text="runStatus.text"
-        :retry="typingRetry"
-      />
-
-      <!-- Agent 提问面板（边路任务） -->
-      <QuestionPanel
-        v-if="sidePendingQuestions.length > 0"
-        :items="sidePendingQuestions"
-        @submit="submitQuestionAnswer"
-      />
     </div>
 
     <!-- 消息队列面板 -->
@@ -776,11 +794,33 @@ async function loadSideSessionMeta() {
   }
 }
 
+/**
+ * 是否应保留本地正在流式的内容，避免被可能滞后的历史回放整表覆盖。
+ * 刷新/重连后 onMounted 先 subscribe 后拉历史：服务端订阅重放的「执行中」工具
+ * 先于 REST 历史写入缓存，不保留就会被整表吞掉（与 SubagentChatPanel 同口径）。
+ * 终态一律以 REST 为准（部署重启留下的旧执行气泡不得盖在最终回复之后）。
+ */
+function shouldPreserveLiveStream(msgs: ReturnType<typeof sessionStore.getMessages>): boolean {
+  return shouldPreserveLiveStreamOnFetch({
+    phase: sessionStore.getSessionPhase(String(realSessionId.value)),
+    streaming: sessionStore.isSessionStreaming(String(realSessionId.value)),
+    lastMessage: msgs[msgs.length - 1],
+  })
+}
+
+// 真实会话历史加载失败可见化（第九节 9）：错误提示与消息并存，不清 displayMessages
+const sideHistoryLoadError = ref(false)
+/** 真实会话历史加载态：首次打开 / 本地无缓存时显示占位，后台刷新有内容时不闪 */
+const sideHistoryLoading = ref(false)
+let sideHistoryFetchCount = 0
+
 async function fetchMessages() {
   if (!hasRealSession.value) return
   const sid = String(realSessionId.value)
   if (sessionStore.isHistoryAnchored(sid)) return
   const anchorEpoch = sessionStore.historyAnchorEpochOf(sid)
+  sideHistoryFetchCount++
+  sideHistoryLoading.value = true
   sessionStore.clearMessagePageState(sid)
   try {
     const { data } = await api.get(`/sessions/${sid}/messages`, { params: { roundLimit: 5 } })
@@ -809,21 +849,15 @@ async function fetchMessages() {
     // 会话消息加载后回显该会话内的点踩状态
     void loadDislikedIds(sid)
   } catch {
-    // session might not exist yet
+    // 顶部守卫已确保只有真实会话会走到这里；不清消息，错误提示与实时消息并存
+    sideHistoryLoadError.value = true
+  } finally {
+    sideHistoryFetchCount--
+    if (sideHistoryFetchCount <= 0) {
+      sideHistoryFetchCount = 0
+      sideHistoryLoading.value = false
+    }
   }
-}
-
-/**
- * 是否应保留本地正在流式的内容，避免被可能滞后的历史回放整表覆盖。
- * 与 SubagentChatPanel 同口径：订阅重放的「执行中」工具先于 REST 历史写入缓存时必须保留。
- * 终态一律以 REST 为准（部署重启留下的旧执行气泡不得盖在最终回复之后）。
- */
-function shouldPreserveLiveStream(msgs: ReturnType<typeof sessionStore.getMessages>): boolean {
-  return shouldPreserveLiveStreamOnFetch({
-    phase: sessionStore.getSessionPhase(String(realSessionId.value)),
-    streaming: sessionStore.isSessionStreaming(String(realSessionId.value)),
-    lastMessage: msgs[msgs.length - 1],
-  })
 }
 
 const sideMessageHasMore = computed(() => {
@@ -1384,8 +1418,14 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 10px;
   height: 100%;
   color: var(--aw-ink-muted-48, #909399);
+}
+
+.side-chat-loading p {
+  margin: 0;
+  font-size: var(--aw-text-body);
 }
 
 .side-chat-empty {

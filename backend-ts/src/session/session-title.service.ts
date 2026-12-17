@@ -3,7 +3,7 @@ import type { Session, UserCommandLookup } from './types.js';
 import { AtomicBoolean } from '../harness/atomic-boolean.js';
 import { hasText } from '../common/case.js';
 import { llmModelToConfig } from '../harness/deps.js';
-import type { ChatResponse, LlmAdapter } from '../harness/llm/chat-request.js';
+import { MINIMAL_REASONING_EFFORT, type ChatResponse, type LlmAdapter } from '../harness/llm/chat-request.js';
 import { nowSql } from '../common/datetime.js';
 import type { MessageRepository, SessionRepository } from './session.repository.js';
 import { SESSION_TITLE_MODEL_ID_KEY } from '../settings/settings.service.js';
@@ -190,7 +190,7 @@ export class SessionTitleService {
           tools: [],
           stream: false,
           temperature: 0.2,
-          reasoning: { effort: 'none' },
+          reasoning: { effort: MINIMAL_REASONING_EFFORT },
           thinking: { type: 'disabled' },
           enableThinking: false,
         }, llmModelToConfig(model), cancelFlag)),

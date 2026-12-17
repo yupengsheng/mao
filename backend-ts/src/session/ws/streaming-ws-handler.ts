@@ -528,6 +528,7 @@ export class StreamingWsHandler {
     let phaseBlocked = true;
     try {
       const session = await this.deps.sessionService.getSession(sessionId);
+      if (session == null) return false;
       phaseBlocked = this.isSessionActive(session.phase) || session.phase === 'FAILED';
     } catch {
       return false;

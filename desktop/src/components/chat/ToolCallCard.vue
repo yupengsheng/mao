@@ -976,8 +976,7 @@ function toggleExpand() {
 }
 
 .tool-body {
-  border-top: 1px solid var(--aw-divider-soft);
-  padding: 10px 5px;
+  padding: 5px 5px;
 }
 
 .code-block-wrapper {

@@ -1,5 +1,5 @@
 import type { Db } from '../db/db.js';
-import type { ChatResponse, LlmAdapter } from '../harness/llm/chat-request.js';
+import { MINIMAL_REASONING_EFFORT, type ChatResponse, type LlmAdapter } from '../harness/llm/chat-request.js';
 import type { LlmModel } from '../domain/types.js';
 import { llmModelToConfig } from '../harness/deps.js';
 import { AtomicBoolean } from '../harness/atomic-boolean.js';
@@ -408,7 +408,7 @@ export class MemoryExtractionService {
           tools: [],
           stream: false,
           temperature: 0.2,
-          reasoning: { effort: 'none' },
+          reasoning: { effort: MINIMAL_REASONING_EFFORT },
           thinking: { type: 'disabled' },
           enableThinking: false,
         }, llmModelToConfig(model), cancelFlag)),

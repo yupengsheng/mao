@@ -218,113 +218,37 @@ function toggleExpand() {
 
 .status-icon.success { color: var(--el-color-success); }
 .status-icon.error { color: var(--el-color-danger); }
-.status-icon.running {
-  color: var(--el-color-primary);
-  animation: tool-spin 1s linear infinite;
-}
-
-@keyframes tool-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-.expand-icon {
-  color: var(--el-text-color-secondary);
-  transition: transform 0.2s;
-  font-size: 12px;
-  transform: rotate(-90deg);
-}
-
-.expand-icon.expanded {
-  transform: rotate(0deg);
-}
-
-.tool-body {
-  border-top: 1px solid var(--el-border-color-lighter);
-  padding: 10px 5px;
-}
-
-.code-block-wrapper {
-  position: relative;
-  margin-bottom: 8px;
-}
-
-.code-block-wrapper:last-child {
-  margin-bottom: 0;
-}
-
-.copy-btn {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border: none;
-  border-radius: 4px;
-  background: var(--el-fill-color);
-  color: var(--el-text-color-secondary);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s, color 0.15s;
-}
-
-.code-block-wrapper:hover .copy-btn {
-  opacity: 1;
-}
-
-.copy-btn:hover {
-  color: var(--el-text-color-primary);
-}
-
-.result-label {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  margin-bottom: 4px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-.result-content {
-  margin: 0;
-  padding: 8px 12px;
-  background: var(--el-fill-color);
-  border-radius: 4px;
-  overflow-x: auto;
-  max-height: 200px;
-  overflow-y: auto;
-}
-
-.result-content code {
-  font-family: 'SF Mono', Monaco, Consolas, monospace;
-  font-size: 13px;
-  color: var(--el-text-color-regular);
-  background: none;
-  padding: 0;
-  white-space: pre;
-}
-
-.image-preview {
-  display: block;
-  max-width: 120px;
-  max-height: 90px;
-  border-radius: 4px;
-  margin-bottom: 8px;
-  border: 1px solid var(--el-border-color-lighter);
-  cursor: zoom-in;
-}
-
-.image-loading {
-  margin-bottom: 8px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
-.image-preview :deep(img) {
-  max-width: 120px;
-  max-height: 90px;
-  object-fit: contain;
-}
+.status-icon.running, .status-icon.pending { color: var(--el-color-primary); }
+.status-icon.running { animation: tool-spin 1s linear infinite; }
+@keyframes tool-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.approval-badge, .truncated-badge { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 3px; cursor: default; }
+.approval-badge.approved, .approval-badge.jev, .approval-badge.rule { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+.approval-badge.denied { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+.truncated-badge { background: var(--el-color-warning-light-9); color: var(--el-color-warning); }
+.expand-icon { color: var(--el-text-color-secondary); font-size: 12px; transform: rotate(-90deg); transition: transform 0.2s; }
+.expand-icon.expanded { transform: rotate(0deg); }
+.tool-body { padding: 5px 5px; }
+.tool-path-row { display: block; max-width: 100%; margin-bottom: 6px; overflow: hidden; color: var(--el-text-color-secondary); font-family: 'SF Mono', Monaco, Consolas, monospace; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.code-block-wrapper { position: relative; margin-bottom: 8px; }
+.code-block-wrapper:last-child { margin-bottom: 0; }
+.copy-btn { position: absolute; top: 6px; right: 6px; display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: var(--el-fill-color-light); color: var(--el-text-color-secondary); cursor: pointer; opacity: 0; transition: opacity 0.15s, color 0.15s; }
+.code-block-wrapper:hover .copy-btn, .copy-btn:focus-visible { opacity: 1; }
+.copy-btn:hover { color: var(--el-text-color-primary); }
+.result-label { margin-bottom: 4px; color: var(--el-text-color-secondary); font-size: 12px; letter-spacing: 0.5px; text-transform: uppercase; }
+.result-content { max-height: 200px; margin: 0; padding: 8px 12px; overflow: auto; border-radius: 4px; background: var(--el-fill-color); }
+.result-content code { padding: 0; background: none; color: var(--el-text-color-regular); font-family: 'SF Mono', Monaco, Consolas, monospace; font-size: 12px; white-space: pre; }
+.diff-footer-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 2px; }
+.exit-badge { flex-shrink: 0; padding: 3px 6px; border-radius: 3px; font-family: monospace; font-size: 12px; line-height: 1; white-space: nowrap; }
+.exit-badge.ok { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+.exit-badge.fail { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+.edit-summary { color: var(--el-text-color-secondary); font-family: 'SF Mono', Monaco, Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.expand-result-btn { padding: 0; border: 0; background: none; color: var(--el-color-primary); font-size: 12px; cursor: pointer; }
+.expand-result-btn:hover { text-decoration: underline; }
+.result-expand-row { margin-top: 2px; }
+.result-view-switch { display: inline-flex; gap: 4px; margin-bottom: 8px; }
+.view-switch-btn { padding: 2px 10px; border: 1px solid var(--el-border-color); border-radius: 4px; background: var(--el-fill-color-light); color: var(--el-text-color-secondary); font-size: 12px; cursor: pointer; }
+.view-switch-btn.active { border-color: var(--el-color-primary); color: var(--el-color-primary); }
+.image-preview { display: block; max-width: 120px; max-height: 90px; margin-bottom: 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 4px; cursor: zoom-in; }
+.image-preview :deep(img) { max-width: 120px; max-height: 90px; object-fit: contain; }
+.image-loading { margin-bottom: 8px; color: var(--el-text-color-secondary); font-size: 12px; }
 </style>
