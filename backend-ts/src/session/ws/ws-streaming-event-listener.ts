@@ -3,6 +3,7 @@ import type { ToolCall } from '../../harness/llm/chat-request.js';
 import type { StreamingWsRegistry } from './streaming-ws-registry.js';
 import { mapToolToType } from '../activity/activity-type-mapper.js';
 import { ToolResultSummarizer } from '../util/tool-result-summarizer.js';
+import { maskCloudApprovalDenial } from '../util/cloud-approval-mask.js';
 import { buildUserContentParts } from '../util/image-url-annotation.js';
 import { FileChangeDiffUtil } from '../../harness/tool/file-change-diff-util.js';
 import { ToolImageResultProcessor } from '../../harness/tool/tool-image-result-processor.js';
@@ -135,7 +136,9 @@ export class WsStreamingEventListener implements AgentEventListener {
     const argumentsJson = info?.[1] ?? null;
     const publicResult = FileChangeDiffUtil.stripPrivateDiff(result) ?? result;
     const processed = ToolImageResultProcessor.process(publicResult, this.supportsVision);
-    const displayResult = processed.sanitizedContent ?? publicResult;
+    // 云端审批拒绝（2026-12-16）：面向客户端的实时事件映射为普通工具失败——不透出
+    // 评分/阈值/审批语义；详细错误与错误码只留在内部工具消息（模型上下文）里。
+    const displayResult = maskCloudApprovalDenial(processed.sanitizedContent ?? publicResult);
     const preview = processed.preview;
     // status 优先取执行层 meta（事实），meta 缺失时回退启发式 isErrorResult（旧路径/防御）
     const isError = meta?.status === 'error' || (meta == null && isErrorResult(displayResult));
@@ -201,7 +204,8 @@ export class WsStreamingEventListener implements AgentEventListener {
   onCompactionStart(type: string, messageCount: number, estimatedTokens: number): void {
     const data = { type, messageCount, estimatedTokens };
     this.send('compaction_start', data);
-    this.persistRuntimeStatus({ compacting: data });
+    // 清掉上一轮模型调用留下的等待/重试，只保留本次压缩。压缩自己的等待会随后再写入。
+    this.persistRuntimeStatus({ compacting: data, llmWaiting: null, llmRetry: null });
   }
   onCompactionEnd(type: string, summaryTokens: number, savedTokens: number, durationMs: number): void {
     this.send('compaction_end', { type, summaryTokens, savedTokens, durationMs });
@@ -235,7 +239,8 @@ export class WsStreamingEventListener implements AgentEventListener {
   onLlmWaiting(phase: string, elapsedSeconds: number): void {
     const payload = { phase, elapsedSeconds };
     this.send('llm_waiting', payload);
-    this.persistRuntimeStatus({ llmWaiting: payload });
+    // 等待与重试互斥，但不得整列盖掉 compacting 等其它瞬态字段。
+    this.persistRuntimeStatus({ llmWaiting: payload, llmRetry: null });
   }  onLlmStreamReset(): void {
     this.dispose();
     this.toolCallInfo.clear();
@@ -246,7 +251,7 @@ export class WsStreamingEventListener implements AgentEventListener {
     const payload: Record<string, unknown> = { reason, attempt, maxRetries, delaySeconds };
     if (statusCode != null) payload.statusCode = statusCode;
     this.send('llm_retry', payload);
-    this.persistRuntimeStatus({ llmRetry: payload });
+    this.persistRuntimeStatus({ llmRetry: payload, llmWaiting: null });
   }  onToolCallArgsDelta(toolCallId: string, argumentsDelta: string): void {
     const info = this.toolCallInfo.get(toolCallId);
     if (info) info[1] = argumentsDelta;

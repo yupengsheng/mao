@@ -17,6 +17,19 @@ export interface ToolCall {
   }
   status: 'pending' | 'running' | 'success' | 'error'
   isExpanded: boolean
+  argsStreaming?: boolean
+  argumentsText?: string
+  /** 替我审批 / 前置决策 / 规则放行；未经审批放行的调用为空。 */
+  approvalMark?: {
+    mode: 'llm' | 'jev' | 'rule'
+    approved: boolean
+    reason: string
+    ruleId?: number
+  }
+  /** 工具实现内已截断输出（结果 JSON 顶层 truncated===true）。 */
+  resultTruncated?: boolean
+  /** 执行中走表的起点（epoch ms）；历史完成调用没有该字段。 */
+  startedAtMs?: number
 }
 
 export type FileChangeType = 'CREATED' | 'MODIFIED' | 'DELETED' | 'RENAMED' | 'COPIED' | string

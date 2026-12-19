@@ -29,6 +29,8 @@ const summaryDeferreds = new Map<string, Deferred>()
 const summaryCallSids: string[] = []
 const memoryDeferreds: Deferred[] = []
 const memoryCallCount = { value: 0 }
+const scheduledTasksMock = ref<Array<Record<string, unknown>>>([])
+const signalWatchersMock = ref<Array<Record<string, unknown>>>([])
 
 vi.mock('../../api', () => ({
   getSessionCompaction: async (sid: number | string) => {
@@ -44,6 +46,8 @@ vi.mock('../../api', () => ({
     return d.promise
   },
   setSessionMemoryInjectionDisabled: async () => undefined,
+  listScheduledTasks: async () => scheduledTasksMock.value,
+  listSignalWatchers: async () => signalWatchersMock.value,
 }))
 
 vi.mock('../../stores/session', () => {
@@ -210,6 +214,30 @@ vi.mock('./SubagentList.vue', () => ({
     },
   },
 }))
+vi.mock('./SessionScheduledTasks.vue', async () => {
+  const { defineComponent: def, h: hn } = await import('vue')
+  return {
+    default: def({
+      name: 'SessionScheduledTasksStub',
+      props: { tasks: { type: Array, default: () => [] } },
+      render() {
+        return hn('div', { class: 'scheduled-tasks-stub' }, `SCHED-COUNT:${this.tasks.length}`)
+      },
+    }),
+  }
+})
+vi.mock('./SessionSignalWatchers.vue', async () => {
+  const { defineComponent: def, h: hn } = await import('vue')
+  return {
+    default: def({
+      name: 'SessionSignalWatchersStub',
+      props: { watchers: { type: Array, default: () => [] } },
+      render() {
+        return hn('div', { class: 'signal-watchers-stub' }, `WATCHER-COUNT:${this.watchers.length}`)
+      },
+    }),
+  }
+})
 vi.mock('./GitChangeList.vue', () => ({ default: { render: () => null } }))
 vi.mock('../file-browser/FileTree.vue', () => ({ default: { render: () => null } }))
 
@@ -252,7 +280,7 @@ function nodeOps() {
   return {
     createElement,
     createText,
-    createComment: (t: string) => createText(t),
+    createComment: () => createText(''),
     setText: (n: StubNode, t: string) => { if ('text' in n) n.text = String(t) },
     setElementText: (el: StubEl, t: string) => { el.children = [{ text: String(t), parent: el }] },
     insert: (child: StubNode, parent: StubEl, anchor?: StubNode | null) => {
@@ -398,10 +426,13 @@ function mountInspector(
       if (!arr || !arr.length) throw new Error('workspace row is not clickable')
       return arr[arr.length - 1]!()
     },
-    clickContextBadge: () => clickWhere(el => subtreeText(el).includes('上下文'), 'context badge'),
+    clickContextBadge: () => clickWhere(el => String(el.props.class ?? '').split(/\s+/).includes('context-badge'), 'context badge'),
     clickGitTab: () => clickWhere(el => subtreeText(el).trim() === 'Git', 'Git tab'),
     clickWorkspaceTab: () => clickWhere(el => subtreeText(el).trim() === '任务', 'workspace tab'),
     clickGitRetry: () => clickWhere(el => String(el.props.class ?? '').includes('git-retry'), 'Git retry'),
+    contextBadgeButtons: () => findAll(el => el.tag === 'button' && String(el.props.class ?? '').split(/\s+/).includes('context-badge')),
+    contextBadgeEls: () => findAll(el => String(el.props.class ?? '').split(/\s+/).includes('context-badge')),
+    disclosureToggle: (title: string) => findAll(el => el.tag === 'button' && String(el.props.class ?? '').includes('disclosure-toggle') && subtreeText(el).includes(title))[0] ?? null,
     clickEnvVars: () => clickWhere(el => subtreeText(el).trim() === '环境变量', 'env vars entry'),
     clickStatusBadge: (label = '已完成') => clickWhere(el => subtreeText(el).includes(label), 'status badge'),
     clickSummaryToggle: () => clickWhere(el => String(el.props.class ?? '').includes('ctx-summary-toggle'), 'summary toggle'),
@@ -431,6 +462,8 @@ beforeEach(() => {
   sideTaskListMock.lastProps = null
   sideTaskListMock.overflowHintCalls = 0
   sideTaskListMock.taskCount = 0
+  scheduledTasksMock.value = []
+  signalWatchersMock.value = []
 })
 
 describe('TaskInspector Git 仓库识别错误态', () => {
@@ -545,22 +578,23 @@ describe('TaskInspector 子代理上下文徽标：只读占比（0.0.323）', (
     })
     await flush()
 
-    expect(m.pageText()).toContain('上下文 10%')
-    // 只读徽标用 span 渲染：按钮列表里没有上下文，也就没有抽屉入口
-    expect(m.buttonTexts().some(t => t.includes('上下文'))).toBe(false)
+    expect(m.pageText()).toContain('10%')
+    expect(m.contextBadgeEls().length).toBe(1)
+    // 只读徽标用 span 渲染：按钮列表里没有上下文徽标，也就没有抽屉入口
+    expect(m.contextBadgeButtons().length).toBe(0)
     expect(m.pageText()).not.toContain('上下文容量')
   })
 
   it('子代理没有自身上下文时不显示徽标，避免拿主会话水位冒充', async () => {
     const m = mountInspector([], { viewType: 'subagent', contextWindow: null })
     await flush()
-    expect(m.pageText()).not.toContain('上下文')
+    expect(m.contextBadgeEls().length).toBe(0)
   })
 
   it('边路任务仍可通过徽标打开上下文详情抽屉', async () => {
     const m = mountInspector([], { viewType: 'side_task' })
     await flush()
-    expect(m.buttonTexts().some(t => t.includes('上下文'))).toBe(true)
+    expect(m.contextBadgeButtons().length).toBe(1)
 
     m.clickContextBadge()
     await flush()
@@ -620,6 +654,7 @@ describe('TaskInspector 运行轨迹入口：点任务状态徽标（0.0.252）'
     await flush()
     // .phase-badge.idle 被 CSS 隐藏，label 为空字符串：没有可点的状态文本
     expect(m.pageText()).not.toMatch(/执行中|恢复中|待审批|取消中|已完成|失败|已取消/)
+    expect(m.pageText()).not.toContain('空闲')
   })
 })
 
@@ -725,12 +760,14 @@ describe('TaskInspector 新建会话占位', () => {
 
     const text = m.pageText()
     expect(text).toContain('空闲')
-    expect(text).toContain('上下文 0%')
+    expect(text).toContain('0%')
+    expect(m.contextBadgeEls().length).toBe(1)
+    expect(m.contextBadgeButtons().length).toBe(0)
     expect(text).toContain('AGENT:7:氛围编程')
     expect(text).toContain('智能体')
     expect(text).toContain('工作区')
     expect(text).toContain('mao')
-    expect(m.buttonTexts().some(t => t.includes('空闲') || t.includes('上下文'))).toBe(false)
+    expect(m.buttonTexts().some(t => t.includes('空闲'))).toBe(false)
     expect(text).not.toContain('环境变量')
     expect(text).not.toContain('SWITCHER')
   })
@@ -803,5 +840,61 @@ describe('TaskInspector 工作区行：点击打开中央「文件管理」Tab�
     m.clickWorkspaceRow()
     await flush()
     expect(m.fileManagerOpens.value).toBe(0)
+  })
+})
+
+describe('TaskInspector 关联定时任务与信号哨兵专区', () => {
+  it('普通会话有数据时展示卡片、渲染状态汇总胶囊，且默认折叠不自动展开', async () => {
+    scheduledTasksMock.value = [
+      { id: 1, sessionId: 11, name: '日报', status: 'ACTIVE', finished: 0 },
+      { id: 2, sessionId: 11, name: '周报', status: 'PAUSED', finished: 0 },
+    ]
+    signalWatchersMock.value = [
+      { id: 10, name: '仓库监听', status: 'ACTIVE', triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 11 },
+    ]
+    const m = mountInspector([], { viewType: 'chat' })
+    await flush()
+
+    const text = m.pageText()
+    expect(text).toContain('定时任务')
+    expect(text).toContain('1/2 启用')
+    expect(text).toContain('SCHED-COUNT:2')
+    expect(text).toContain('信号哨兵')
+    expect(text).toContain('1 监控')
+    expect(text).toContain('WATCHER-COUNT:1')
+    expect(m.disclosureToggle('定时任务')?.props['aria-expanded']).toBe(false)
+    expect(m.disclosureToggle('信号哨兵')?.props['aria-expanded']).toBe(false)
+  })
+
+  it('定时任务、信号哨兵或进度为 0（或仅含已完结定时任务）时隐藏对应卡片', async () => {
+    scheduledTasksMock.value = [
+      { id: 9, sessionId: 11, name: '已完成的一次性提醒', status: 'ACTIVE', finished: 1 },
+    ]
+    signalWatchersMock.value = []
+    const m = mountInspector([], { viewType: 'chat' })
+    await flush()
+
+    const text = m.pageText()
+    expect(text).not.toContain('定时任务')
+    expect(text).not.toContain('信号哨兵')
+    expect(text).not.toContain('进度')
+  })
+
+  it('新建态与子代理视图不展示定时任务和信号哨兵卡片', async () => {
+    scheduledTasksMock.value = [
+      { id: 1, sessionId: 11, name: '日报', status: 'ACTIVE', finished: 0 },
+    ]
+    signalWatchersMock.value = [
+      { id: 10, name: '仓库监听', status: 'ACTIVE', triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 11 },
+    ]
+    const newTask = mountInspector([], { isNewTask: true, sessionId: '', contextWindow: null })
+    await flush()
+    expect(newTask.pageText()).not.toContain('定时任务')
+    expect(newTask.pageText()).not.toContain('信号哨兵')
+
+    const sub = mountInspector([], { viewType: 'subagent' })
+    await flush()
+    expect(sub.pageText()).not.toContain('定时任务')
+    expect(sub.pageText()).not.toContain('信号哨兵')
   })
 })

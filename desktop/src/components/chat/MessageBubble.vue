@@ -3,7 +3,9 @@
     :id="messageDomId"
     ref="rootEl"
     :class="['message-bubble', role, { 'tool-only': isToolOnly, 'message-locate-flash': flashing }]"
-    @click="onCitationSupClick"
+    @click="onMessageClick"
+    @mouseover="onMessageMouseOver"
+    @mouseout="onMessageMouseOut"
   >
     <div class="message-content">
       <div v-if="showTime" class="message-time-top">
@@ -40,6 +42,24 @@
       </div>
 
       <!-- 用户消息：正常态 -->
+      <!-- 群上下文折叠块（技术方案 2026-12-17）：IM 群聊触发带入的【群内最近消息】展示。
+           放在 .user-text 之前、气泡外，避免被 user-text 的 line-clamp 截断；
+           只读分享页不渲染（群上下文含他人消息，不暴露给匿名访问者）。 -->
+      <div v-if="imContextVisible" class="im-context-block">
+        <button
+          type="button"
+          class="im-context-toggle"
+          :aria-expanded="imContextExpanded"
+          :aria-controls="imContextPanelId"
+          title="查看本次触发带入的群内消息（不含更早轮次已带入的上下文）"
+          aria-label="查看本次触发带入的群内消息（不含更早轮次已带入的上下文）"
+          @click="toggleImContext"
+        >
+          <span class="im-context-toggle-label">群内消息</span>
+          <span class="im-context-toggle-state">{{ imContextExpanded ? '收起' : '展开' }}</span>
+        </button>
+        <div v-if="imContextExpanded" :id="imContextPanelId" class="im-context-panel">{{ imSections.groupContext }}</div>
+      </div>
       <div v-if="role === 'user' && !isEditing" class="message-text user-text" :class="{ collapsed: isUserLong && userCollapsed }">
         <div v-if="message.images && message.images.length > 0 && !isEditing" class="message-images">
           <el-image
@@ -164,25 +184,12 @@
       </template>
 
       <!-- 引用来源区（回复引用溯源）：正文之后、文件变更之前；≥4 条默认折叠 -->
-      <div v-if="showCitations" class="message-citations">
-        <button class="cite-toggle" @click="citationsExpanded = !(citationsExpanded ?? citationsAutoExpanded)">
-          <span class="cite-toggle-label">来源 {{ citations.length }}</span>
-          <span class="cite-toggle-icon">{{ (citationsExpanded ?? citationsAutoExpanded) ? '收起' : '展开' }}</span>
-        </button>
-        <ol v-show="citationsExpanded ?? citationsAutoExpanded" class="cite-list">
-          <li
-            v-for="(c, idx) in citations"
-            :key="c.n"
-            class="cite-item"
-            :data-cite-item="idx + 1"
-            @click="openCitation(c)"
-          >
-            <span class="cite-index">[{{ idx + 1 }}]</span>
-            <span class="cite-title">{{ citationDisplayTitle(c) }}</span>
-            <span v-if="citationDomain(c)" class="cite-domain">{{ citationDomain(c) }}</span>
-          </li>
-        </ol>
-      </div>
+      <MessageCitations
+        v-if="showCitations"
+        ref="citationsRef"
+        :citations="citations"
+        @hover-citation="onCitationCardHover"
+      />
 
       <FileChangePanel
         v-if="!hideFileChanges && message.fileChanges && message.fileChanges.length > 0"
@@ -343,7 +350,9 @@ import {
 import type { FeedbackReason } from '../../api'
 import { stripInternalMarkers } from '../../utils/internalMarkers'
 import { userVisibleText } from '../../utils/imageUrlAnnotation'
+import { splitPromptSections } from '../../utils/promptSections'
 import MessageEditEditor from './MessageEditEditor.vue'
+import MessageCitations from './MessageCitations.vue'
 import {
   getBackgroundCompletion,
   isBackgroundNoticeVisible,
@@ -562,32 +571,29 @@ const showCitations = computed(() =>
   role.value === 'assistant' && citations.value.length > 0 && !isBackgroundNotice.value
 )
 
-/** ≥4 条默认折叠；null = 未手动操作，跟随自动态（metadata 异步到达也能正确） */
-const citationsAutoExpanded = computed(() => citations.value.length < 4)
-const citationsExpanded = ref<boolean | null>(null)
+const citationsRef = ref<InstanceType<typeof MessageCitations> | null>(null)
 
-/** 来源条目标题：缺失时回落域名 + 路径 */
-function citationDisplayTitle(c: Citation): string {
-  if (c.title.trim() !== '') return c.title
-  try {
-    const u = new URL(c.url)
-    return u.hostname + (u.pathname === '/' ? '' : u.pathname)
-  } catch {
-    return c.url
-  }
+/** 悬停/聚焦来源卡片时反向联动高亮正文对应上标 */
+function onCitationCardHover(displayIndex: number | null): void {
+  const root = rootEl.value
+  if (!root) return
+  root.querySelectorAll('.cite-ref.cite-ref-linked').forEach((el) => {
+    el.classList.remove('cite-ref-linked')
+  })
+  if (displayIndex == null) return
+  root.querySelectorAll(`.cite-ref[data-cite="${displayIndex}"]`).forEach((el) => {
+    el.classList.add('cite-ref-linked')
+  })
 }
 
-function citationDomain(c: Citation): string {
-  try {
-    return new URL(c.url).hostname
-  } catch {
-    return ''
-  }
+function onMessageMouseOver(event: MouseEvent): void {
+  if (!showCitations.value) return
+  citationsRef.value?.handleSupMouseOver(event)
 }
 
-/** 外跳系统浏览器：安卓 Capacitor 壳的 WebView 不支持多窗口，裸 window.open 点击无响应 */
-function openCitation(c: Citation): void {
-  void openExternalUrl(c.url)
+function onMessageMouseOut(event: MouseEvent): void {
+  if (!showCitations.value) return
+  citationsRef.value?.handleSupMouseOut(event)
 }
 
 /**
@@ -660,31 +666,20 @@ function handleContentLinkClick(event: MouseEvent): boolean {
   return true
 }
 
-/** 上标点击（事件委托）：滚动到本消息来源区对应条目并高亮，与消息定位闪烁同范式 */
-let citeFlashTimer: ReturnType<typeof setTimeout> | null = null
-function handleCitationSupClick(event: MouseEvent): void {
+function onMessageClick(event: MouseEvent): void {
+  if (handleContentLinkClick(event)) return
+  onCitationSupClick(event)
+}
+
+/** 上标点击（事件委托）：必要时自动展开来源区，再滚动到对应卡片并脉冲高亮 */
+function onCitationSupClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null
   const sup = target?.closest('.cite-ref') as HTMLElement | null
   if (sup == null) return
-  const k = sup.getAttribute('data-cite')
-  if (k == null) return
-  const root = sup.closest('.message-bubble')
-  const item = root?.querySelector(`[data-cite-item="${k}"]`) as HTMLElement | null
-  if (item == null) return
-  item.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-  item.classList.add('cite-item-flash')
-  if (citeFlashTimer) clearTimeout(citeFlashTimer)
-  citeFlashTimer = setTimeout(() => { item.classList.remove('cite-item-flash') }, 1600)
-}
-
-/**
- * 消息根节点的唯一点击委托：正文链接优先（命中即已 preventDefault 并自行处理落点），
- * 其余交给上标引用定位。根节点绑定沿用既有 `onCitationSupClick` 名称（模板结构测试
- * 锁定了它），实际入口逻辑在这里分流。
- */
-function onCitationSupClick(event: MouseEvent): void {
-  if (handleContentLinkClick(event)) return
-  handleCitationSupClick(event)
+  const raw = sup.getAttribute('data-cite')
+  const displayIndex = raw ? Number(raw) : NaN
+  if (!Number.isInteger(displayIndex)) return
+  void citationsRef.value?.focusCitation(displayIndex)
 }
 
 const timelineSegments = computed((): MessageSegment[] => {
@@ -801,6 +796,62 @@ const userText = computed(() => userVisibleText(props.message.content || ''))
 
 /** footer / 复制等与角色无关的出口：用户走剥离口径，assistant 原样。 */
 const displayText = computed(() => role.value === 'user' ? userText.value : (props.message.content || ''))
+
+// ─── IM 群上下文折叠块（技术方案 2026-12-17）───
+
+/**
+ * 落库文本的 IM 段落切分：折叠块读 groupContext，正文口径仍走 userVisibleText，
+ * 两者同源于 splitPromptSections（stripPromptSectionsForDisplay 的委托实现）。
+ * 非 user 角色直接给空切分（不解析 assistant 正文，也不触发下面的 watch 转移）。
+ */
+const imSections = computed(() =>
+  role.value === 'user'
+    ? splitPromptSections(props.message.content)
+    : { groupContext: null, quoted: null, body: '' },
+)
+
+/**
+ * 群上下文折叠块默认展开态状态机（方案 §4.2）：
+ * - auto：groupContext 已存在、按当时正文判定的默认态快照，用户尚未手动操作；
+ *   groupContext 变化时按新正文重算。
+ * - manual：用户点击后的终态，后续 content 变化不再覆盖。
+ */
+type ImContextExpandState = { kind: 'auto'; expanded: boolean } | { kind: 'manual'; expanded: boolean }
+const imContextState = ref<ImContextExpandState>({ kind: 'auto', expanded: false })
+
+/** 正文只由 @ 提及与空白构成（或纯空白）：裸 @ 触发、真正需求在群上下文里，默认展开。 */
+function isBareMentionBody(body: string): boolean {
+  if (body.trim() === '') return true
+  return /^(@[^\s]+)(\s+@[^\s]+)*\s*$/.test(body)
+}
+
+watch(
+  () => imSections.value.groupContext,
+  (groupContext) => {
+    if (groupContext == null) {
+      // 编辑重发原地改写 content 后包装段消失：重置回干净 auto 快照，不复活旧展开态。
+      imContextState.value = { kind: 'auto', expanded: false }
+      return
+    }
+    if (imContextState.value.kind === 'manual') return
+    imContextState.value = { kind: 'auto', expanded: isBareMentionBody(imSections.value.body) }
+  },
+  { immediate: true },
+)
+
+function toggleImContext() {
+  imContextState.value = { kind: 'manual', expanded: !imContextExpanded.value }
+}
+
+const imContextVisible = computed(() =>
+  role.value === 'user'
+  && !readonlyLinks
+  && !props.isEditing
+  && imSections.value.groupContext != null
+)
+const imContextExpanded = computed(() => imContextState.value.expanded)
+/** 内容块 id 由消息 id 派生保证唯一（aria-controls 引用）。 */
+const imContextPanelId = computed(() => `im-context-panel-${String(props.message.id)}`)
 
 const userMessageParts = computed(() => splitUserMessageForDisplay(userText.value))
 const userReplyQuotes = computed(() => role.value === 'user' ? userMessageParts.value.quotes : [])
@@ -1148,6 +1199,60 @@ async function copyMessage() {
   color: var(--aw-primary-on-dark);
 }
 
+/* IM 群上下文折叠块（技术方案 2026-12-17）：与用户气泡同侧右对齐，独立于 .user-text
+   之外（不进 line-clamp 折叠），样式复用既有变量，深浅色主题自动跟随。 */
+.im-context-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.im-context-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border: none;
+  background: none;
+  color: var(--panel-muted);
+  font-size: var(--aw-text-fine);
+  cursor: pointer;
+  border-radius: var(--aw-radius-xs);
+  line-height: 1.5;
+}
+
+.im-context-toggle:hover {
+  color: var(--aw-ink);
+}
+
+.im-context-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--aw-primary-ring);
+}
+
+.im-context-toggle-label {
+  font-weight: 500;
+}
+
+.im-context-panel {
+  width: 100%;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 10px;
+  border-left: 2px solid var(--panel-line-strong);
+  border-radius: var(--aw-radius-xs);
+  background: var(--aw-canvas-parchment);
+  color: var(--panel-muted);
+  font-size: var(--aw-text-fine);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .assistant-text {
   color: var(--aw-body);
   font-size: var(--aw-text-caption);
@@ -1378,118 +1483,42 @@ async function copyMessage() {
   margin-top: 6px;
 }
 
-/* ─── 回复引用溯源（技术方案 2026-10-12）─── */
-
-.message-citations {
-  margin-top: 6px;
-  border: 1px solid var(--aw-hairline);
-  border-radius: var(--aw-radius-sm);
-  background: var(--aw-canvas-parchment);
-  overflow: hidden;
-}
-
-.cite-toggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 10px;
-  border: none;
-  background: none;
-  color: var(--aw-ink-muted-80);
-  font-size: var(--aw-text-fine);
-  line-height: 1.5;
-  cursor: pointer;
-}
-
-.cite-toggle:hover {
-  color: var(--aw-ink);
-}
-
-.cite-toggle-label {
-  font-weight: 500;
-}
-
-.cite-toggle-icon {
-  color: var(--aw-primary);
-}
-
-.cite-list {
-  margin: 0;
-  padding: 2px 10px 8px 10px;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.cite-item {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 3px 6px;
-  border-radius: var(--aw-radius-xs);
-  font-size: var(--aw-text-fine);
-  line-height: 1.6;
-  color: var(--aw-ink-muted-80);
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-.cite-item:hover {
-  background: color-mix(in srgb, var(--aw-primary) 8%, transparent);
-  color: var(--aw-ink);
-}
-
-.cite-index {
-  font-family: var(--aw-font-mono);
-  color: var(--aw-primary);
-  flex-shrink: 0;
-}
-
-.cite-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.cite-domain {
-  flex-shrink: 0;
-  color: var(--aw-ink-muted-48);
-  font-size: var(--aw-text-fine);
-}
-
-.cite-item-flash {
-  animation: cite-item-flash 1.6s ease;
-}
-
-@keyframes cite-item-flash {
-  0%, 40% { background: rgba(255, 193, 7, 0.35); }
-  100% { background: transparent; }
-}
+/* ─── 回复引用溯源：正文内联上标（来源区卡片样式已内聚至 MessageCitations.vue）─── */
 
 .markdown-body :deep(.cite-ref) {
-  display: inline-block;
-  min-width: 14px;
-  margin: 0 1px;
-  padding: 0 3px;
-  border-radius: var(--aw-radius-xs);
-  background: color-mix(in srgb, var(--aw-primary) 12%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 16px;
+  margin: 0 2px;
+  padding: 0 4px;
+  border-radius: var(--aw-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--aw-primary) 22%, transparent);
+  background: var(--aw-primary-lighter);
   color: var(--aw-primary);
   font-size: 10px;
-  line-height: 1.5;
+  font-weight: 600;
+  line-height: 1;
   text-align: center;
   cursor: pointer;
   vertical-align: super;
   font-family: var(--aw-font-mono);
-  transition: background 0.15s;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
 
-.markdown-body :deep(.cite-ref:hover) {
-  background: color-mix(in srgb, var(--aw-primary) 25%, transparent);
+.markdown-body :deep(.cite-ref:hover),
+.markdown-body :deep(.cite-ref.cite-ref-linked) {
+  background: var(--aw-primary);
+  border-color: var(--aw-primary);
+  color: var(--aw-on-primary);
+  box-shadow: 0 0 0 2px var(--aw-primary-ring);
+}
+
+.markdown-body :deep(.cite-ref:active) {
+  transform: scale(0.94);
 }
 
 .message-bubble.user .file-attachments {

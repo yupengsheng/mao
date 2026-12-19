@@ -1,4 +1,5 @@
 import { sessionDispatch } from '../session/session-dispatch-coordinator.js';
+import { isDeployResumingPhase } from '../harness/core/deploy-interrupt.js';
 import type { ContentPart, Message, Session } from '../domain/types.js';
 import { isActivePhase } from '../session/session-vo.js';
 import { channelAssistantReply } from '../session/util/citation-markers.js';
@@ -302,6 +303,10 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
         if (lease == null) await this.deps.harnessService!.execute(sessionId, null, listener, cancelFlag, null);
         else await this.deps.harnessService!.execute(sessionId, null, listener, cancelFlag, null, lease);
         if (cancelFlag.get() || !this.isCurrentGeneration(sessionId, generation)) {
+          if (cancelFlag.get() && this.isCurrentGeneration(sessionId, generation) && await this.isDeployResuming(sessionId)) {
+            state.phase = 'RELEASED';
+            return null;
+          }
           console.info(`微信 Agent 执行已取消, sessionId=${sessionId}, gen=${generation}`);
           await this.finishCancelledSession(sessionId, userId, executionId, lease);
           // 会话已空闲：置接力标记，锁与旗标释放后消费平台排队消息
@@ -317,6 +322,10 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
         return { text: this.getLatestAssistantReply(messages) };
       } catch (e) {
         if (cancelFlag.get() || !this.isCurrentGeneration(sessionId, generation)) {
+          if (cancelFlag.get() && this.isCurrentGeneration(sessionId, generation) && await this.isDeployResuming(sessionId)) {
+            state.phase = 'RELEASED';
+            return null;
+          }
           console.info(`微信 Agent 执行异常但已取消, sessionId=${sessionId}, gen=${generation}`);
           try {
             await this.finishCancelledSession(sessionId, userId, executionId, lease);
@@ -455,6 +464,13 @@ export class AgentWeixinInboundHandler implements WeixinInboundHandler {
     } catch (e) {
       console.warn(`回滚被取代的微信用户消息失败, sessionId=${sessionId}, messageId=${savedMessageId}`, e);
     }
+  }
+
+  /** 排空已把本会话标成 RESUMING。只释放调度占用，不落取消终态。 */
+  private isDeployResuming(sessionId: number): Promise<boolean> {
+    const read = this.deps.sessionService?.getSession;
+    if (read == null) return Promise.resolve(false);
+    return isDeployResumingPhase(async (id) => (await read(id))?.phase, sessionId);
   }
 
   private async finishCancelledSession(

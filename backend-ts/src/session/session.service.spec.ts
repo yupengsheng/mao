@@ -97,6 +97,7 @@ function makeService(options: {
     logicalDeleteAfter: vi.fn(),
     updateById: vi.fn(),
     selectLastUserMessage: vi.fn(),
+    selectLatestUserMessagePreviews: vi.fn(async () => []),
     selectRecentUserMessages: vi.fn(async () => []),
     selectValidBoundaryMessage: vi.fn(),
   } as unknown as MessageRepository;
@@ -198,6 +199,75 @@ describe('SessionService archive', () => {
     expect(result.get(10)).toHaveLength(1);
     expect(result.has(11)).toBe(false);
     expect(sessionRepo.listDescendantSideTasksByRoots).toHaveBeenCalledWith([10, 11]);
+  });
+
+  it('listLastUserMessagePreviews prefers the later own side-task message', async () => {
+    const { service, messageRepo } = makeService();
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValue([
+      { sessionId: 10, messageId: 3, content: '补齐 需要我提供什么信息吗？', createdAt: '2026-12-17 09:00:00', sourceSessionId: null },
+      { sessionId: 20, messageId: 9, content: '发布', createdAt: '2026-12-17 09:45:00', sourceSessionId: null },
+      { sessionId: 21, messageId: 8, content: '更早的边路', createdAt: '2026-12-17 08:00:00', sourceSessionId: null },
+    ]);
+    const map = await service.listLastUserMessagePreviews([10], new Map([
+      [10, [{ id: 20, sessionType: 'SIDE_TASK' }, { id: 21, sessionType: 'SIDE_TASK' }]],
+    ]));
+    expect(map.get(10)).toBe('发布');
+    expect(messageRepo.selectLatestUserMessagePreviews).toHaveBeenCalledWith([10, 20, 21]);
+  });
+
+  it('listLastUserMessagePreviews keeps the main message when it is newer', async () => {
+    const { service, messageRepo } = makeService();
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValue([
+      { sessionId: 10, messageId: 12, content: '主会话后问的', createdAt: '2026-12-17 10:00:00', sourceSessionId: null },
+      { sessionId: 20, messageId: 9, content: '发布', createdAt: '2026-12-17 09:45:00', sourceSessionId: null },
+    ]);
+    const map = await service.listLastUserMessagePreviews([10], new Map([
+      [10, [{ id: 20, sessionType: 'SIDE_TASK' }]],
+    ]));
+    expect(map.get(10)).toBe('主会话后问的');
+  });
+
+  it('listLastUserMessagePreviews ignores fork copies and same-second ties go to the higher id', async () => {
+    const { service, messageRepo } = makeService();
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValueOnce([
+      { sessionId: 10, messageId: 3, content: '主会话问题', createdAt: '2026-12-17 09:00:00', sourceSessionId: null },
+      { sessionId: 20, messageId: 30, content: '复制来的旧问题', createdAt: '2026-12-17 11:00:00', sourceSessionId: 10 },
+    ]);
+    const copied = await service.listLastUserMessagePreviews([10], new Map([
+      [10, [{ id: 20, sessionType: 'SIDE_TASK' }]],
+    ]));
+    expect(copied.get(10)).toBe('主会话问题');
+
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValueOnce([
+      { sessionId: 10, messageId: 4, content: '主会话', createdAt: '2026-12-17 09:45:00', sourceSessionId: null },
+      { sessionId: 20, messageId: 5, content: '边路同一秒', createdAt: '2026-12-17 09:45:00', sourceSessionId: null },
+    ]);
+    const tied = await service.listLastUserMessagePreviews([10], new Map([
+      [10, [{ id: 20, sessionType: 'SIDE_TASK' }]],
+    ]));
+    expect(tied.get(10)).toBe('边路同一秒');
+  });
+
+  it('listLastUserMessagePreviews keeps promoted main history even when the copy is marked with a source', async () => {
+    const { service, messageRepo } = makeService();
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValue([
+      { sessionId: 10, messageId: 40, content: '提升上来的用户消息', createdAt: '2026-12-17 11:00:00', sourceSessionId: 99 },
+      { sessionId: 20, messageId: 9, content: '发布', createdAt: '2026-12-17 09:45:00', sourceSessionId: null },
+    ]);
+    const map = await service.listLastUserMessagePreviews([10], new Map([
+      [10, [{ id: 20, sessionType: 'SIDE_TASK' }]],
+    ]));
+    expect(map.get(10)).toBe('提升上来的用户消息');
+  });
+
+  it('listLastUserMessagePreviews without descendants stays on each main session', async () => {
+    const { service, messageRepo } = makeService();
+    vi.mocked(messageRepo.selectLatestUserMessagePreviews).mockResolvedValue([
+      { sessionId: 10, messageId: 3, content: '只看主会话', createdAt: '2026-12-17 09:00:00', sourceSessionId: null },
+    ]);
+    const map = await service.listLastUserMessagePreviews([10]);
+    expect(map.get(10)).toBe('只看主会话');
+    expect(messageRepo.selectLatestUserMessagePreviews).toHaveBeenCalledWith([10]);
   });
 
   it('promotesSideTaskToNormalSessionAndCopiesMessages', async () => {
@@ -1490,6 +1560,50 @@ describe('SessionService 客户端模型可选（技术方案 2026-11-24 §6.3�
     vi.mocked(agentLookup.findById).mockResolvedValue(setAgent() as never);
     await service.createSession(7, AGENT_ID, 't', 'LOCAL', '/tmp/ws');
     expect(modelLookup.findById).not.toHaveBeenCalled();
+  });
+
+  it('updateRuntimeStatus 合并瞬态字段，null 清空，同会话按调用顺序串行', async () => {
+    const { service, sessionRepo } = makeService();
+    let stored: string | null = null;
+    vi.mocked(sessionRepo.findById).mockImplementation(async () => ({ id: 11, runtimeStatusJson: stored } as never));
+    let releaseFirst: () => void = () => {};
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let writes = 0;
+    vi.mocked(sessionRepo.updateFields).mockImplementation(async (_id, fields) => {
+      writes += 1;
+      if (writes === 1) await firstGate;
+      stored = (fields.runtimeStatusJson as string | null) ?? null;
+      return 1;
+    });
+
+    const compacting = { type: 'session', messageCount: 8, estimatedTokens: 1000 };
+    const first = service.updateRuntimeStatus(11, { compacting });
+    const waiting = { phase: 'stream_data', elapsedSeconds: 2 };
+    const second = service.updateRuntimeStatus(11, { llmWaiting: waiting, llmRetry: null });
+    for (let i = 0; i < 10 && writes < 1; i++) await Promise.resolve();
+    expect(writes).toBe(1);
+    releaseFirst();
+    await first;
+    await second;
+    expect(JSON.parse(stored!)).toEqual({ compacting, llmWaiting: waiting });
+
+    await service.updateRuntimeStatus(11, {
+      llmRetry: { reason: 'rate', attempt: 1, maxRetries: 3, delaySeconds: 2 },
+      llmWaiting: null,
+    });
+    expect(JSON.parse(stored!)).toEqual({
+      compacting,
+      llmRetry: { reason: 'rate', attempt: 1, maxRetries: 3, delaySeconds: 2 },
+    });
+
+    stored = 'not-json';
+    await service.updateRuntimeStatus(11, { llmWaiting: waiting });
+    expect(JSON.parse(stored!)).toEqual({ llmWaiting: waiting });
+
+    await service.updateRuntimeStatus(11, { llmWaiting: null });
+    expect(stored).toBeNull();
+    await service.updateRuntimeStatus(11, null);
+    expect(stored).toBeNull();
   });
 
   it('updateModelId：不可见非默认拒绝；Agent 默认模型放行', async () => {

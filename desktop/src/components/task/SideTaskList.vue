@@ -510,7 +510,7 @@ defineExpose({ updateOverflowHint })
 
 .side-task-empty {
   padding: 6px 0;
-  font-size: var(--aw-text-caption);
+  font-size: var(--aw-text-fine);
   color: var(--aw-ink-muted-48);
 }
 
@@ -619,8 +619,8 @@ defineExpose({ updateOverflowHint })
 .side-task-title {
   flex: 1;
   min-width: 0;
-  font-size: var(--aw-text-caption);
-  line-height: 1.35;
+  font-size: 12.5px;
+  line-height: 1.38;
   color: var(--aw-ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -631,8 +631,8 @@ defineExpose({ updateOverflowHint })
 .side-task-title-input {
   flex: 1;
   min-width: 0;
-  font-size: var(--aw-text-caption);
-  line-height: 1.35;
+  font-size: 12.5px;
+  line-height: 1.38;
   color: var(--aw-ink);
   letter-spacing: var(--aw-tracking-body);
   background: var(--aw-surface);
@@ -781,7 +781,7 @@ defineExpose({ updateOverflowHint })
 
   .side-task-title,
   .side-task-title-input {
-    font-size: 13px;
+    font-size: 12px;
   }
 
   .side-task-item-meta {

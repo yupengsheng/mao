@@ -28,12 +28,14 @@ export const CONTAINER_INHERIT_FIELD_ID = settingFieldId('runtime.container.inhe
 export const CONTAINER_EXTRA_HOSTS_FIELD_ID = settingFieldId('runtime.container.extraHosts')
 export const CONTAINER_AUTO_UPGRADE_FIELD_ID = settingFieldId('runtime.container.autoUpgrade')
 export const MENU_VISIBILITY_FIELD_ID = settingFieldId('admin.menu.hidden')
+export const SHELL_ENV_ENABLED_FIELD_ID = settingFieldId('shell.envVars.enabled')
 
 const SSO_SECTION = 'setting-group-company-sso'
 const ECP_SECTION = 'setting-group-ecp'
 const HOSTS_SECTION = 'setting-group-container-hosts'
 const REBUILD_SECTION = 'setting-group-container-rebuild'
 const MENU_VISIBILITY_SECTION = 'setting-group-menu-visibility'
+const SHELL_ENV_SECTION = 'setting-group-shell-env'
 
 /**
  * 专属面板里的控件。这些项要么不在 system_setting 里逐条存在（JSON 子字段），
@@ -82,11 +84,19 @@ export const PANEL_LOCATOR_FIELDS: LocatorField[] = [
     key: 'admin.menu.hidden',
     detail: '侧边栏菜单 隐藏菜单 部署级配置',
   },
+  {
+    fieldId: SHELL_ENV_ENABLED_FIELD_ID,
+    sectionId: SHELL_ENV_SECTION,
+    label: '环境变量注入总开关',
+    key: 'shell.envVars.enabled',
+    detail: '关闭后三层变量全部不注入，仅保留平台内置凭据',
+  },
 ]
 
 /** 分组卡片本身可被搜到的补充词。控件级命中仍走 PANEL_LOCATOR_FIELDS。 */
 export const SECTION_KEYWORDS: Record<string, string> = {
-  'setting-group-shell-env': '系统环境变量 变量名 envKey 全站变量',
+  'setting-group-shell-env': '系统环境变量 变量名 envKey 全站变量 注入总开关 shell.envVars.enabled',
+  'setting-group-cloud-approval': 'cloud-approval 云端审批',
   'setting-group-container-rebuild': '重建容器 Docker',
   'setting-group-container-hosts': '容器域名解析 hosts /etc/hosts',
   [MENU_VISIBILITY_SECTION]: '菜单可见性 侧边栏 隐藏菜单',

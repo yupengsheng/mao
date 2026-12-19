@@ -204,6 +204,7 @@ import { generateUUID } from '../../utils/uuid'
 import { collectLocalUnsyncedSkills } from '../../utils/localSkills'
 import { collectAgentsMdContent } from '../../utils/agentsMd'
 import { nowDateTime } from '../../utils/datetime'
+import { claimSessionListUserPreview, type SessionListPreviewClaim } from '../task/sidebarVisual'
 import { normalizeMessageRole } from '../../types/chat'
 import { runIndicatorStatus, shouldShowRunIndicator } from './runIndicator'
 import RunIndicator from './RunIndicator.vue'
@@ -253,6 +254,19 @@ const props = defineProps<{
 const sessionStore = useSessionStore()
 const draftStore = useDraftStore()
 const browserLiveStore = useBrowserLiveStore()
+
+/** 当前这次发送的副标题占位。同一面板同时只有一次发送，不同面板各自持有。 */
+let previewClaim: SessionListPreviewClaim | null = null
+
+/** 边路任务刚发出的用户消息写到根主会话的列表副标题。 */
+function publishListUserPreview(sessionId: string, content: string, hasImages: boolean) {
+  previewClaim = claimSessionListUserPreview(sessionId, content, hasImages, {
+    findSideTaskRootKey: (id) => sessionStore.findSideTaskRootKey(id),
+    readPreview: (rowId) => sessionStore.getSessionEntity(rowId)?.lastUserText,
+    updateSession: (id, updates) => sessionStore.updateSession(id, updates),
+  })
+}
+
 const { connect, createSideSession, sendMessage, cancel, retryExecution, subscribe, unsubscribe, sendAskUserQuestionsResult, enqueueMessage } = useStreamWS()
 const { pendingApprovals, confirmApproval } = useToolApprovals()
 
@@ -1173,6 +1187,7 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
           createdAt: nowDateTime(),
           images: imageUrls.length > 0 ? imageUrls : undefined,
         })
+        publishListUserPreview(parentSessionId, resolvedText, imageUrls.length > 0)
         sessionStore.ensureStreamingAssistantMessage(placeholderCacheKey.value)
 
         const created = await createSideSession(
@@ -1211,6 +1226,7 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
           createdAt: nowDateTime(),
           images: imageUrls.length > 0 ? imageUrls : undefined,
         })
+        publishListUserPreview(sid, resolvedText, imageUrls.length > 0)
         sessionStore.ensureStreamingAssistantMessage(sid)
         const sent = await sendMessage(sid, resolvedText, eventId, imageUrls, localSkills, agentsMdContent, currentModelId.value)
         if (!sent) {
@@ -1255,6 +1271,8 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
     waitingForSave.value = false
     ElMessage.error((e as Error)?.message || '消息发送失败，请重试')
   } finally {
+    previewClaim?.commit()
+    previewClaim = null
     sendInFlight.value = false
   }
   // 首发/普通发送成功：乐观消息与流式占位已入列表，DOM 更新后补一次定位
@@ -1323,6 +1341,8 @@ async function submitQuestionAnswer(requestId: string, answers: QuestionAnswer[]
 
 /** 发送失败时回滚乐观插入的用户消息与空 assistant 占位（二者必然位于列表尾部）。 */
 function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) {
+  previewClaim?.rollback()
+  previewClaim = null
   const list = sessionStore.getMessages(cacheKey)
   if (!list || list.length < 2) return
   const last = list[list.length - 1]

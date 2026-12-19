@@ -26,6 +26,7 @@ import {
   shouldDeferAllRecoveryDuringDeploy,
 } from './deploy-lock.js';
 import { stripCitationMarkers } from '../../session/util/citation-markers.js';
+import { isDeployResumingPhase } from './deploy-interrupt.js';
 
 export interface RecoveryExtraListener extends AgentEventListener {
   /** 恢复续跑被取消时的终态通知（如飞书进度卡片 PATCH「已取消」）。 */
@@ -787,6 +788,9 @@ export class CrashRecoveryRunner {
     let extra: RecoveryExtraListener | null = null;
     // 恢复续跑的实际终态：默认 FAILED，供收尾回调（onExecutionFinished）按终态决定队列是否接力消费。
     let terminalPhase: 'COMPLETED' | 'FAILED' | 'CANCELLED' = 'FAILED';
+    // 部署排空复用取消标记停循环，但相位已是 RESUMING。不能 PATCH 卡片为已取消，
+    // 也不能走终态回调（那会删进度卡映射、按失败/取消收敛定时任务并接力队列）。
+    let deployResume = false;
     try {
       // LOCAL 会话恢复前先确认执行端可达：设备离线时恢复跑起来也只会在技能同步处失败，
       // 把 60 秒等待和误导性的超时文案一起带给用户。提前判定可直接给出可执行文案。
@@ -836,11 +840,17 @@ export class CrashRecoveryRunner {
         session.lastRuntimeUserId ?? null, lease,
       );
       if (cancelFlag.get()) {
-        try { await extra?.cancel?.(); } catch (e) {
-          harnessLog('warn', `Recovery extra cancel failed for session ${sessionId}`, e);
+        deployResume = await isDeployResumingPhase(
+          async (id) => (await this.sessionService.getSession(id))?.phase ?? null,
+          sessionId,
+        );
+        if (!deployResume) {
+          try { await extra?.cancel?.(); } catch (e) {
+            harnessLog('warn', `Recovery extra cancel failed for session ${sessionId}`, e);
+          }
+          await this.taskTerminalService.finishExecution(sessionId, userId, 'CANCELLED', executionId, undefined, 'MANUAL', lease);
+          terminalPhase = 'CANCELLED';
         }
-        await this.taskTerminalService.finishExecution(sessionId, userId, 'CANCELLED', executionId, undefined, 'MANUAL', lease);
-        terminalPhase = 'CANCELLED';
       } else {
         await this.taskTerminalService.finishExecution(sessionId, userId, 'COMPLETED', executionId, undefined, 'MANUAL', lease);
         terminalPhase = 'COMPLETED';
@@ -868,7 +878,7 @@ export class CrashRecoveryRunner {
       this.agentLoop.removeCancelFlag(sessionId);
       this.activityHeartbeat.clear(sessionId);
       await this.releaseLeaseQuietly(lease);
-      if (userId != null) {
+      if (userId != null && !deployResume) {
         try {
           await this.onExecutionFinished?.(sessionId, userId, terminalPhase);
         } catch (e) {

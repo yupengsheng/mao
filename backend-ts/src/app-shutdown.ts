@@ -44,6 +44,8 @@ import type { AuthStateCleanup } from './auth/auth-state-cleanup.js';
 import type { GroupMessageLogCleanup } from './channel/group-message-log-cleanup.js';
 import type { FeishuP2pMessageCleanup } from './channel/feishu-p2p-message-cleanup.js';
 import type { FeishuCardSnapshotCleanup } from './feishu/card-snapshot-cleanup.js';
+import { errorText } from './common/errors.js';
+import { interruptDrainingExecutions } from './harness/core/deploy-interrupt.js';
 
 /** 停机时需要优雅关闭的所有组件。 */
 export interface ShutdownDeps {
@@ -140,12 +142,19 @@ export function createShutdownHandler(deps: ShutdownDeps): () => Promise<void> {
     const interrupted = listInFlightSessionIds();
     if (interrupted.length === 0) return;
     console.warn(`停机时仍有 ${interrupted.length} 个执行未收尾，尝试标记 RESUMING: ${interrupted.join(',')}`);
-    for (const sessionId of interrupted) {
-      try {
-        await sessionService.markInterruptedIfActive(sessionId);
-      } catch (error) {
-        console.error(`标记被中断会话失败, sessionId=${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
-      }
+    // 先标 RESUMING 再取消循环，然后才允许外层拆通道。取消标记让循环停在工具结果落库之前，
+    // 避免旧进程把「容器执行环境不可用」一轮轮交回模型。
+    const marked = await interruptDrainingExecutions({
+      sessionIds: interrupted,
+      markInterrupted: (sessionId) => sessionService.markInterruptedIfActive(sessionId),
+      requestCancel: (sessionId) => agentLoop.requestCancel(sessionId),
+      stillActive: () => listInFlightSessionIds(),
+      onMarkError: (sessionId, error) => {
+        console.error(`标记被中断会话失败, sessionId=${sessionId}: ${errorText(error)}`);
+      },
+    });
+    if (marked.length > 0 && listInFlightSessionIds().length > 0) {
+      console.warn(`停机取消后仍有执行未退出: ${listInFlightSessionIds().join(',')}`);
     }
   };
 

@@ -78,6 +78,10 @@ import type { ActivityService } from './session/activity.service.js';
 import { createDefaultToolRegistry } from './harness/tool/tool-registry.js';
 import { ToolDispatcher } from './harness/tool/tool-dispatcher.js';
 import { createMcpReadOnlyLookup } from './harness/mcp/workingset/mcp-read-only-lookup.js';
+import { CloudApprovalAssessor } from './harness/cloud-approval/cloud-approval-assessor.js';
+import { CloudApprovalGate } from './harness/cloud-approval/cloud-approval-gate.js';
+import { createCloudApprovalCallRecorder } from './usage/jev-call-recorder.js';
+import type { CloudApprovalUserRepository } from './harness/cloud-approval/cloud-approval-user-repository.js';
 import { CompactionSignalBus } from './harness/core/compaction-signal-bus.js';
 import { ProgressNoteService } from './harness/core/progress-note.service.js';
 import { AgentLoop } from './harness/core/agent-loop.js';
@@ -154,6 +158,8 @@ export interface HarnessEngineDeps {
   approvalModelResolver: ApprovalModelResolver;
   approvalRuleService: ApprovalRuleService;
   dockerRouter: DockerToolRouter;
+  /** 云端审批用户归属端口（2026-12-16）：findById + 按 session 回查 owner。 */
+  cloudApprovalUserRepo: CloudApprovalUserRepository;
   approvalRegistry: ApprovalRegistry;
   askUserQuestionsRegistry: AskUserQuestionsRegistry;
   inFlightToolRegistry: InFlightToolRegistry;
@@ -341,6 +347,17 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
     agentMapper: d.agentRepo as never,
   });
 
+  // 云端审批（2026-12-16 技术方案）：评分器进程内单例（熔断状态按模型配置版本隔离），
+  // 门接在 ToolDispatcher 所有执行分支之前；未注入（如精简测试装配）时零行为差异。
+  const cloudApprovalAssessor = new CloudApprovalAssessor(
+    d.llmCallService != null ? createCloudApprovalCallRecorder(d.llmCallService) : null,
+  );
+  const cloudApprovalGate = new CloudApprovalGate({
+    settings: d.settingService,
+    userRepo: d.cloudApprovalUserRepo,
+    modelLookup: (id) => d.modelRepo.findById(id),
+    assessor: cloudApprovalAssessor,
+  });
   const toolDispatcher = new ToolDispatcher(
     toolRegistry, d.localToolExecutor, d.dangerAssessor, d.sessionMap,
     d.wsRegistry, d.askUserQuestionsRegistry, d.localToolSessions, d.treeSignalPublisher,
@@ -354,6 +371,7 @@ export function assembleHarnessEngine(deps: HarnessEngineDeps): HarnessEngineRes
       loadModeResolver: d.mcpLoadModeResolver,
       toolsRegistry: d.mcpToolsRegistry,
     }),
+    cloudApprovalGate,
   );
   const compactionSignalBus = new CompactionSignalBus();
   const progressNoteService = new ProgressNoteService(d.llmAdapter, d.activityService);

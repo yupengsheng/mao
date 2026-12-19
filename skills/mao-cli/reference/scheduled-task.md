@@ -43,12 +43,19 @@ cron 同时接受 6 位（秒 分 时 日 月 周）和标准 5 位（分 时 �
 
 ### 用途
 
-列出当前用户的定时任务，按创建时间倒序。Agent 内置工具 `list_scheduled_tasks` 默认只列未完结任务（`finished=1` 过滤掉），传 `include_finished=true` 才包含历史完结任务；本 CLI 命令不按 `finished` 过滤。
+列出当前用户的定时任务，按创建时间倒序。`GET /scheduled-tasks` 不过滤 `finished`，含已完结任务；Agent 内置工具 `list_scheduled_tasks` 默认只列未完结任务（`finished=1` 过滤掉），传 `include_finished=true` 才包含历史完结任务。传入 `--session-id <id>`（对应查询参数 `?sessionId=<id>`）时仅返回绑定到指定会话的定时任务。
+
+### 参数说明
+
+| 参数 | 必填 | 类型 | 默认 | 含义 |
+|------|------|------|------|------|
+| `--session-id` | 否 | 正整数 | - | 按绑定的会话 ID 过滤 |
 
 ### 示例
 
 ```bash
 mao scheduled-task list --json
+mao scheduled-task list --session-id 4038 --json
 ```
 
 ---

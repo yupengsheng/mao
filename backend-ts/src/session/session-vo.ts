@@ -51,7 +51,10 @@ export interface SessionVO {
   startedAt?: string | null;
   phase?: string;
   summary?: string | null;
-  /** 最近一条用户消息的一行预览。空则客户端不展示这条副标题。 */
+  /**
+   * 主会话与全部未归档后代边路任务里，时间最晚的一条用户自己发的消息预览。
+   * 分叉复制进边路任务的历史不算。空则客户端不展示这条副标题。
+   */
   lastUserText?: string | null;
   elapsedMs?: number;
   steps?: unknown;
@@ -84,6 +87,8 @@ export interface AdminSessionVO {
   userName?: string;
   agentId?: number | null;
   agentName?: string;
+  /** 所属 Agent 头像。只在查到 Agent 时出现；无图为 null，前端回落名称首字。 */
+  agentAvatarUrl?: string | null;
   title?: string | null;
   status?: string | null;
   executionMode?: string | null;
@@ -328,7 +333,7 @@ export function toSessionVO(
 export function toAdminSessionVO(
   session: Session,
   userMap: Map<number, { displayName?: string | null; username: string }>,
-  agentMap: Map<number, { name: string; defaultModelId?: number | null }>,
+  agentMap: Map<number, { name: string; defaultModelId?: number | null; avatarUrl?: string | null }>,
   modelMap: Map<number, LlmModelRef>,
   matchSnippet?: string | null,
 ): AdminSessionVO {
@@ -366,6 +371,7 @@ export function toAdminSessionVO(
     const agent = idMapGet(agentMap, session.agentId);
     if (agent) {
       vo.agentName = agent.name;
+      vo.agentAvatarUrl = agent.avatarUrl ?? null;
     }
   }
   let model: LlmModelRef | null | undefined = idMapGet(modelMap, session.modelId);

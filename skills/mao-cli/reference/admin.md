@@ -244,6 +244,15 @@ CLI：`mao llm-call list`（见 [llm-call.md](llm-call.md)）。
 
 CLI：`mao http-tool list|enabled|stats|create|update|delete|set-enabled|test`。
 
+## 信号哨兵
+
+「运行 → 信号哨兵」（`signal:read`）查看全站用户配置的轮询哨兵：名称、属主、探针类型（HTTP 接口 / Shell 脚本）、判定对象（URL 或脚本路径）、间隔、判定模式、触发方式、状态、连续失败、上次轮询 / 上次变化与创建时间，可按状态、属主 ID、判定模式筛选。列表「详情」打开只读抽屉，分两个 Tab：
+
+- **配置详情**：Agent、探针类型、URL 与方法（脚本哨兵显示脚本路径与执行超时）、轮询间隔、判定模式与 JSON 路径、触发方式（复用会话时给出会话链接）、Prompt 模板、请求头（敏感值打码）、请求体（只显示是否配置与字符数，不回显内容）、最近判定值与连续失败次数。脱敏口径与用户侧一致，管理员看不到明文凭据。
+- **轮询记录**：卡片式时间线展示每次探针的时间、HTTP 状态码 / 脚本退出码、结果（失败 / 变化 / 未变）、耗时、触发会话或告警（触发产生的会话可直接跳到会话详情，需 `session:read`），变化记录支持差异高亮、新旧双栏对照、JSON 自动美化与一键复制，按 20 条分页。
+
+哨兵的创建、编辑、暂停 / 恢复与删除由用户在桌面端「设置 → 信号哨兵」完成，后台只读；删除哨兵会同时清除其轮询记录。
+
 ## 系统设置
 
 「系统默认 Git 凭据」可按域名配置全站兜底 Token；个人同域凭据优先，Agent 凭据域限制仍生效，列表不回显 Token。入口与权限见 [git.md](git.md#系统默认凭据)。
@@ -257,12 +266,12 @@ CLI：`mao http-tool list|enabled|stats|create|update|delete|set-enabled|test`�
   - 集成配置（0.0.298）：浮窗助手 Agent（`embed.agentId`，留空回落系统默认 Agent，见下文「浮窗助手」）
 - **文件与存储**：上传（存储方式 local/OSS、访问前缀、单文件大小上限）、阿里云 OSS 对象存储与 STS 临时凭证；已废弃的 `oss.sts.*` 历史设置不再在系统设置页面显示，数据库历史行保留供兼容读取，勿重新添加到管理后台配置。
 - **Agent 引擎**：Agent 运行（0.0.88 迁入，线程池与 WS 超时重启生效）、LLM 超时与重试、上下文压缩（Harness 调参 0.0.89 迁入，保存后重启后端生效）
-- **模型任务**（各功能的默认模型，留空则跟随会话/系统默认）：会话（`session.titleModelId` 标题生成）、代码（`git.commitMessageModelId` Git 提交信息）、记忆（`memory.extractionModelId` 记忆自动抽取）
-- **工具与终端**：网络工具（Tavily / TinyFish 搜索实现切换与各自 API Key，0.0.83 新增双实现）、网页抓取、Shell 会话、云端终端、审批（审批模型与前置决策模型下拉；决策模型在「模型管理 → 决策模型」维护与「测试决策」，系统设置页不再有 Jev 测试按钮）、自定义 HTTP 工具（`tools.http.privateAllowlist` 内网放行 CIDR 清单，见 [http-tool.md](http-tool.md)）、Shell 环境变量（系统级变量与总开关 `shell.envVars.enabled`，变量 CRUD 见 [env.md](env.md)）
+- **模型任务**：会话（`session.titleModelId` 标题生成，留空使用当前会话所用模型：会话已选模型，否则 Agent 默认模型，再否则系统默认模型）、代码（`git.commitMessageModelId` Git 提交信息，留空使用系统默认模型）、Git 默认凭证（按域名托管系统默认 Token，列表只显示前 4 位和后 4 位，留空表示不修改）、记忆（`memory.extractionModelId` 记忆自动抽取，留空使用系统默认模型）
+- **工具与终端**：网络工具（Tavily / TinyFish 搜索实现切换与各自 API Key，0.0.83 新增双实现）、网页抓取、Shell 会话、云端终端、Shell 环境变量（同一张卡片：系统级变量列表与注入总开关 `shell.envVars.enabled`，拨动即保存，见 [env.md](env.md)）、云端智能审批（目录名即卡片名；全局默认关闭，见 [settings.md](settings.md)）、审批（审批模型与前置决策模型下拉；决策模型在「模型管理 → 决策模型」维护与「测试决策」，系统设置页不再有 Jev 测试按钮）、自定义 HTTP 工具（`tools.http.privateAllowlist` 内网放行 CIDR 清单，见 [http-tool.md](http-tool.md)）
 - **通知与消息**：任务通知（0.0.88 迁入，即时生效）、微信（`weixin.agentId` / `weixin.modelId` 微信通道 Agent 与模型）
 - **平台与运维**：菜单可见性（`admin.menu.hidden`，部署级隐藏不用的功能菜单；隐藏不影响访问权限，「系统设置」不可隐藏，详见下文）、分享（匿名分享链接开关）、审计（日志保留天数，后台每小时据此自动清理）、用量（LLM 调用流水保留天数、会话活动保留天数，均默认 180 天、最低 90 天，后台每小时据此自动清理）、运行环境（工作区与 Skill 目录只读展示；容器模式额外展示运行时镜像、依赖指纹、最近预检与在线容器连接健康状态，不主动触发预检）、容器管理（Docker 模式下列出在册容器和未在册残留容器，展示用户名称与 Agent 名称，支持按关键词、运行状态、在册状态和忙碌状态筛选及客户端分页；可单个重建 / 删除或按筛选结果批量处理，权限 `container:manage`）
 
-读写需 `settings:read` / `settings:write` 权限；页面顶部的搜索框支持按配置名称、key、说明或选项搜索，选中结果会跳到对应控件并短暂高亮（SSO / ECP 等 JSON 配置可定位到具体子字段）。已废弃的 `oss.sts.*` 行即使仍存在于数据库，也不会进入页面搜索、分类卡片或通用表单未保存检查。左侧目录按上述分两级展示（默认折叠为分组标题行，点击分组或滚动到该组内容时自动展开），可快速跳转分组；滚动右侧配置时目录固定不跟随页面滚走。CLI：`mao settings list|set`（见 [settings.md](settings.md)）。
+读写需 `settings:read` / `settings:write` 权限；页面顶部的搜索框支持按配置名称、key、说明或选项搜索，选中结果会跳到对应控件并短暂高亮（SSO / ECP 等 JSON 配置可定位到具体子字段）。已废弃的 `oss.sts.*` 行即使仍存在于数据库，也不会进入页面搜索、分类卡片或通用表单未保存检查。左侧目录按上述分两级展示（默认折叠为分组标题行，点击分组或滚动到该组内容时自动展开；已展开的分组互不影响，展开另一组不会把其他组收起），可快速跳转分组；滚动右侧配置时目录固定不跟随页面滚走。CLI：`mao settings list|set`（见 [settings.md](settings.md)）。
 
 ### 菜单可见性
 

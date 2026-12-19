@@ -4,6 +4,7 @@ import {
   type MessageSegment,
   type ToolCall
 } from '../types/chat'
+import { maskCloudApprovalDenial } from '../../../utils/cloudApprovalMask'
 
 export function parseToolArguments(raw: unknown): Record<string, unknown> | undefined {
   if (raw == null || raw === '') return undefined
@@ -23,31 +24,68 @@ export function parseToolArguments(raw: unknown): Record<string, unknown> | unde
   return undefined
 }
 
-export function extractToolPreviewFromMetadata(metadata: unknown): ToolCall['preview'] | undefined {
+function parseMetadataObject(metadata: unknown): Record<string, unknown> | undefined {
   if (metadata == null) return undefined
-  try {
-    const root = typeof metadata === 'string' ? JSON.parse(metadata) : metadata
-    const attachments = (root as { attachments?: unknown[] })?.attachments
-    if (!Array.isArray(attachments) || attachments.length === 0) return undefined
-    const first = attachments[0] as { mime?: string; path?: string; data_uri?: string }
-    if (first?.data_uri) {
-      // 旧载荷 / 导出文件仍是内联 base64，直接渲染
-      return {
-        media_type: 'image',
-        mime: first.mime,
-        data_uri: first.data_uri
-      }
+  if (typeof metadata === 'object' && !Array.isArray(metadata)) {
+    return metadata as Record<string, unknown>
+  }
+  if (typeof metadata === 'string') {
+    try {
+      const parsed = JSON.parse(metadata)
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : undefined
+    } catch {
+      return undefined
     }
-    // compact 列表不再内联图片，只留定位信息；展开工具卡片时按需取
+  }
+  return undefined
+}
+
+export function extractToolPreviewFromMetadata(metadata: unknown): ToolCall['preview'] | undefined {
+  const root = parseMetadataObject(metadata)
+  const attachments = root?.attachments
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
+  const first = attachments[0] as { mime?: string; path?: string; data_uri?: string }
+  if (first?.data_uri) {
+    // 旧载荷 / 导出文件仍是内联 base64，直接渲染
     return {
       media_type: 'image',
-      mime: first?.mime,
-      path: first?.path,
-      attachmentIndex: 0
+      mime: first.mime,
+      data_uri: first.data_uri
     }
-  } catch {
-    return undefined
   }
+  // compact 列表不再内联图片，只留定位信息；展开工具卡片时按需取
+  return {
+    media_type: 'image',
+    mime: first?.mime,
+    path: first?.path,
+    attachmentIndex: 0
+  }
+}
+
+/** 从 TOOL metadata 提取审批放行标记（替我审批 / 前置决策 / 规则放行）。 */
+export function extractApprovalMarkFromMetadata(metadata: unknown): ToolCall['approvalMark'] | undefined {
+  const mark = parseMetadataObject(metadata)?.approvalMark
+  if (mark == null || typeof mark !== 'object') return undefined
+  const node = mark as { mode?: unknown; approved?: unknown; reason?: unknown; ruleId?: unknown }
+  if (node.mode !== 'llm' && node.mode !== 'jev' && node.mode !== 'rule') return undefined
+  if (typeof node.approved !== 'boolean') return undefined
+  return {
+    mode: node.mode,
+    approved: node.approved,
+    reason: typeof node.reason === 'string' ? node.reason : '',
+    ...(node.mode === 'rule' && typeof node.ruleId === 'number' ? { ruleId: node.ruleId } : {})
+  }
+}
+
+/** 后端在工具实现内已截断输出（结果 JSON 顶层 truncated===true）。 */
+export function extractResultTruncatedFromMetadata(metadata: unknown): boolean {
+  return parseMetadataObject(metadata)?.resultTruncated === true
+}
+
+function optionalStartedAtMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 export function normalizeApiToolCall(
@@ -55,26 +93,34 @@ export function normalizeApiToolCall(
   overrides?: Partial<ToolCall>
 ): ToolCall {
   const fn = tc.function as { name?: string; arguments?: unknown } | undefined
+  const base = {
+    id: String(tc.id ?? overrides?.id ?? ''),
+    summary: (tc.summary as string | undefined) ?? overrides?.summary,
+    approvalMark: (tc.approvalMark as ToolCall['approvalMark'] | undefined) ?? overrides?.approvalMark,
+    resultTruncated: tc.resultTruncated === true || overrides?.resultTruncated === true
+      ? true
+      : undefined,
+    startedAtMs: optionalStartedAtMs(tc.startedAtMs) ?? overrides?.startedAtMs,
+    argsStreaming: typeof tc.argsStreaming === 'boolean' ? tc.argsStreaming : overrides?.argsStreaming,
+    argumentsText: typeof tc.argumentsText === 'string' ? tc.argumentsText : overrides?.argumentsText,
+    isExpanded: false
+  }
   if (fn) {
     return {
-      id: String(tc.id ?? overrides?.id ?? ''),
+      ...base,
       name: String(fn.name ?? ''),
       input: parseToolArguments(fn.arguments),
       result: overrides?.result,
-      summary: (tc.summary as string | undefined) ?? overrides?.summary,
-      status: (tc.status as ToolCall['status']) ?? overrides?.status ?? 'success',
-      isExpanded: false
+      status: overrides?.status ?? 'success'
     }
   }
 
   return {
-    id: String(tc.id ?? ''),
+    ...base,
     name: String(tc.name ?? ''),
     input: (tc.input as Record<string, unknown> | undefined) ?? parseToolArguments(tc.arguments),
     result: (tc.result as string | undefined) ?? overrides?.result,
-    summary: (tc.summary as string | undefined) ?? overrides?.summary,
-    status: (tc.status as ToolCall['status']) ?? overrides?.status ?? 'success',
-    isExpanded: false
+    status: (tc.status as ToolCall['status']) ?? overrides?.status ?? 'success'
   }
 }
 
@@ -130,9 +176,36 @@ function attachPreviewLocator(
   return { ...preview, sessionId, messageId: String(messageId) }
 }
 
+interface ToolResultPayload {
+  toolCallId: string
+  content: string
+  preview?: ToolCall['preview']
+  approvalMark?: ToolCall['approvalMark']
+  resultTruncated?: boolean
+}
+
+function applyToolResult(messages: ChatMessage[], payload: ToolResultPayload): boolean {
+  for (let j = messages.length - 1; j >= 0; j--) {
+    const prev = messages[j]
+    if (prev.role !== 'assistant' || !prev.toolCalls?.length) continue
+    const call = prev.toolCalls.find(c => c.id === payload.toolCallId)
+    if (!call) continue
+    // 云端审批拒绝（2026-12-16）：回放层映射为普通失败，不透出评分/阈值/审批语义
+    const displayContent = maskCloudApprovalDenial(payload.content)
+    call.result = displayContent
+    call.status = inferToolStatus(displayContent)
+    if (payload.preview) call.preview = payload.preview
+    if (payload.approvalMark) call.approvalMark = payload.approvalMark
+    if (payload.resultTruncated) call.resultTruncated = true
+    return true
+  }
+  return false
+}
+
 export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>, sessionId?: string): ChatMessage[] {
   const result: ChatMessage[] = []
-  const pendingToolResults: Array<{ toolCallId: string; content: string; preview?: ToolCall['preview'] }> = []
+  /** 第一轮因消息顺序未匹配的 TOOL 结果，留到第二轮处理。 */
+  const pendingToolResults: ToolResultPayload[] = []
 
   for (const m of raw) {
     const roleRaw = String(m.role ?? 'assistant').toLowerCase()
@@ -140,22 +213,16 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>, sessio
     if (roleRaw === 'tool' || roleRaw === 'function') {
       const toolCallId = m.toolCallId != null ? String(m.toolCallId) : ''
       const content = String(m.content ?? '')
-      const preview = attachPreviewLocator(extractToolPreviewFromMetadata(m.metadata), sessionId, m.id)
-      let matched = false
-      for (let j = result.length - 1; j >= 0; j--) {
-        const prev = result[j]
-        if (prev.role !== 'assistant' || !prev.toolCalls?.length) continue
-        const call = prev.toolCalls.find(c => c.id === toolCallId)
-        if (call) {
-          call.result = content
-          call.status = inferToolStatus(content)
-          if (preview) call.preview = preview
-          matched = true
-          break
-        }
+      const metadata = m.metadata
+      const payload: ToolResultPayload = {
+        toolCallId,
+        content,
+        preview: attachPreviewLocator(extractToolPreviewFromMetadata(metadata), sessionId, m.id),
+        approvalMark: extractApprovalMarkFromMetadata(metadata),
+        resultTruncated: extractResultTruncatedFromMetadata(metadata)
       }
-      if (!matched) {
-        pendingToolResults.push({ toolCallId, content, preview })
+      if (!applyToolResult(result, payload)) {
+        pendingToolResults.push(payload)
       }
       continue
     }
@@ -212,14 +279,16 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>, sessio
 
   // Second pass: match pending tool results
   if (pendingToolResults.length > 0) {
-    for (const { toolCallId, content, preview } of pendingToolResults) {
+    for (const payload of pendingToolResults) {
       for (const msg of result) {
         if (msg.role !== 'assistant' || !msg.toolCalls?.length) continue
-        const call = msg.toolCalls.find(c => c.id === toolCallId)
+        const call = msg.toolCalls.find(c => c.id === payload.toolCallId)
         if (call) {
-          call.result = content
-          call.status = inferToolStatus(content)
-          if (preview) call.preview = preview
+          call.result = payload.content
+          call.status = inferToolStatus(payload.content)
+          if (payload.preview) call.preview = payload.preview
+          if (payload.approvalMark) call.approvalMark = payload.approvalMark
+          if (payload.resultTruncated) call.resultTruncated = true
           break
         }
       }

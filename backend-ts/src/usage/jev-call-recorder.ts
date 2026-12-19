@@ -12,11 +12,24 @@ import type { LlmCallService } from './llm-call.service.js';
  * Jev 失败后降级审批 LLM 的主链路。
  */
 export function createJevCallRecorder(llmCallService: LlmCallService): JevCallRecorder {
+  return createSceneCallRecorder(llmCallService, LLM_CALL_SCENES.JEV_PREFILTER);
+}
+
+/**
+ * 云端审批记账适配器（2026-12-16 技术方案 §5.2）：运行时评分记 CLOUD_TOOL_APPROVAL。
+ * 与 JEV_PREFILTER 复用同一入参结构与落库口径，仅场景值不同——用量统计按场景区分，
+ * 但两者都是「真实发起的 Jev 决策请求」。
+ */
+export function createCloudApprovalCallRecorder(llmCallService: LlmCallService): JevCallRecorder {
+  return createSceneCallRecorder(llmCallService, LLM_CALL_SCENES.CLOUD_TOOL_APPROVAL);
+}
+
+function createSceneCallRecorder(llmCallService: LlmCallService, scene: string): JevCallRecorder {
   return {
     async record(input) {
       try {
         await LlmCallContext.runAsync({
-          scene: LLM_CALL_SCENES.JEV_PREFILTER,
+          scene,
           userId: input.userId,
           sessionId: input.sessionId,
           agentId: input.agentId ?? null,
@@ -26,7 +39,9 @@ export function createJevCallRecorder(llmCallService: LlmCallService): JevCallRe
               id: input.modelId ?? undefined,
               name: input.configuredModel ?? null,
               provider: null,
-              apiProtocol: null,
+              // Jev 直连 Decisions API，协议归 'jev-decisions'：NULL 会在协议分布聚合里
+              // 归 'unknown' 显示成「未知」（与场景分布的 Jev 行对不上号）。
+              apiProtocol: 'jev-decisions',
               modelId: input.responseModel ?? input.configuredModel ?? '',
             },
             stream: false,

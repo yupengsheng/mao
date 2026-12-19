@@ -606,7 +606,7 @@ export function createSessionListModule(ctx: {
   async function fetchCloudProjects(): Promise<CloudProject[]> {
     try {
       const { data } = await api.get('/sessions/cloud-projects')
-      return (data || []) as CloudProject[]
+      return (Array.isArray(data) ? data : []) as CloudProject[]
     } catch {
       return []
     }

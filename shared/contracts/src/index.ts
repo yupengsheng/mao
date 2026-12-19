@@ -39,6 +39,8 @@ export type {
 } from './usage';
 export type { SignalCompareMode, SignalProbeType, SignalWatcherStatus, SignalTriggerMode, SignalWatcherWarning, SignalWhenChangeInput, SignalCheckDetailInput } from './signal';
 export { SIGNAL_SNIPPET_MAX_CHARS, truncateSignalSnippet, formatSignalChangeValue, formatSignalCheckDetail } from './signal';
+export type { StrippedSnippet, DiffInlineSegment, DiffLine, CollapsedDiffEntry, SignalDiffResult } from './signal-diff';
+export { stripSignalTruncation, tryPrettySignalJson, computeInlineDiffPair, collapseDiffLines, computeSignalDiff } from './signal-diff';
 export type { PageReadToolName, PageWriteToolName } from './page';
 export type { OnboardingState, ReadinessVO, OnboardingCompleteInput } from './readiness';
 export type { StorageMode, UploadTicketVO } from './storage';

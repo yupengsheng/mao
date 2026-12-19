@@ -31,6 +31,11 @@ export class AgentExecutionContext {
   runtimeUserDisplayName?: string | null;
   agentId?: number | null;
   projectKey?: string | null;
+  /**
+   * 会话来源（session.source）。飞书 / 钉钉通道判定以它为准：入站会话是 feishu / dingtalk，
+   * 客户端在通道工作区新建的会话仍是 web / desktop / android。
+   */
+  source?: string | null;
   systemPrompt?: string | null;
   experiences: string[] = [];
   /**
@@ -131,6 +136,19 @@ export class AgentExecutionContext {
   /** 当前任务台账的请求期 notice；null 表示没有可注入的待办状态，不落库。 */
   todoStateNotice: string | null = null;
   agentsMdContent?: string | null;
+  /**
+   * 云端审批（2026-12-16）：本次执行内已被拒绝的 (toolName, argumentsJson) 精确键。
+   * 拒绝后同参重试不再评分、直接返回同内容拒绝（精确短路）。执行生命周期与
+   * cancelFlag 对齐——buildContext 重建 context 时自然归零，不跨执行、不落库。
+   */
+  cloudDeniedApprovalKeys: Set<string> = new Set();
+  /**
+   * 云端审批历史快照缓存（懒构建一次；技术方案 §3.1「按需构建」）。构建时机 =
+   * 第一次需要评分的调用（gate 返回需评分前由 dispatchTool 触发）。null = 未构建；
+   * 空数组 = 构建过但没有可用的历史样本。压缩重载不主动失效——样本是「调用尝试」
+   * 而非上下文，压缩后仍成立，只是窗口外的样本拿不到（不足五次就少传）。
+   */
+  cloudApprovalRecentCache: Array<{ tool: string; arguments: unknown }> | null = null;
 
   addUserMessage(content: string | ContentPart[]): void {
     this.messages.push({ role: 'user', content });

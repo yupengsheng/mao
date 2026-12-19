@@ -264,7 +264,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     }
     if (options.includeLastUserText === true) {
       const previews = mainIds.length > 0
-        ? await sessionService.listLastUserMessagePreviews(mainIds)
+        ? await sessionService.listLastUserMessagePreviews(mainIds, sidesByParent)
         : new Map<number, string>();
       for (const vo of vos) {
         const text = vo.id != null ? previews.get(vo.id) : undefined;

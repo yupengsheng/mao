@@ -13,36 +13,24 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 const src = readFileSync(new URL('./SignalWatchersView.vue', import.meta.url), 'utf8')
+const drawerSrc = readFileSync(new URL('./SignalCheckDrawer.vue', import.meta.url), 'utf8')
 
-/** 取 el-drawer / el-dialog 开标签里的属性串。 */
-function openTag(name: 'drawer' | 'dialog'): string {
-  const at = src.indexOf(`<el-${name}`)
-  expect(at, `未找到 <el-${name}>`).toBeGreaterThan(-1)
-  return src.slice(at, src.indexOf('>', at))
-}
-
-/** 取某一列的开标签（label 唯一）。 */
-function columnTag(label: string): string {
-  const at = src.indexOf(`<el-table-column label="${label}"`)
-  expect(at, `未找到「${label}」列`).toBeGreaterThan(-1)
-  return src.slice(at, src.indexOf('>', at))
-}
-
-/** 轮询记录抽屉这一段（含表格与分页），避免误匹配页面其他元素。 */
+/** 轮询记录抽屉这一段（含记录列表与分页），避免误匹配页面其他元素。 */
 function checksDrawerBlock(): string {
-  const drawerAt = src.indexOf('<el-drawer')
+  const drawerAt = drawerSrc.indexOf('<el-drawer')
   expect(drawerAt, '未找到 <el-drawer>').toBeGreaterThan(-1)
-  const end = src.indexOf('</el-drawer>', drawerAt)
-  const block = src.slice(drawerAt, end)
-  expect(block).toContain('title="轮询记录"')
+  const end = drawerSrc.indexOf('</el-drawer>', drawerAt)
+  const block = drawerSrc.slice(drawerAt, end)
+  expect(block).toContain('轮询记录')
   return block
 }
 
 describe('信号哨兵轮询记录抽屉移动端布局', () => {
-  it('抽屉宽度随视口收缩，不用固定 560px', () => {
-    const tag = openTag('drawer')
+  it('抽屉宽度随视口收缩，不用固定宽度', () => {
+    const at = drawerSrc.indexOf('<el-drawer')
+    const tag = drawerSrc.slice(at, drawerSrc.indexOf('>', at))
     expect(tag).toContain('100vw')
-    expect(tag).not.toMatch(/size="560px"/)
+    expect(tag).not.toMatch(/size="\d+px"/)
   })
 
   it('新建/编辑与测试结果弹窗同样不溢出屏幕', () => {
@@ -54,31 +42,17 @@ describe('信号哨兵轮询记录抽屉移动端布局', () => {
     }
   })
 
-  it('前四列（时间/状态码/结果/耗时）宽度之和放得下窄屏内容区', () => {
-    // 393px 视口下抽屉内容区实测 321px（抽屉 = min(560, 100vw-32) = 361，减两侧 20px padding）。
-    // 当前 128+56+60+68 = 312px，四列右缘实测 364 ≤ 373（内容区右边界）。
-    const NARROW_CONTENT = 321
-    const EXPECTED = 312
-    const widths = ['时间', '状态码', '结果', '耗时']
-      .map((label) => {
-        const m = /width="(\d+)"/.exec(columnTag(label))
-        expect(m, `「${label}」列应声明固定 width`).not.toBeNull()
-        return Number(m![1])
-      })
-      .reduce((a, b) => a + b, 0)
-    expect(widths).toBe(EXPECTED)
-    expect(widths).toBeLessThanOrEqual(NARROW_CONTENT)
-  })
-
-  it('长文本列（触发/告警、详情）配 show-overflow-tooltip，窄屏省略号而不是撑破格子', () => {
-    for (const label of ['触发/告警', '详情']) {
-      expect(columnTag(label)).toContain('show-overflow-tooltip')
-    }
+  it('轮询记录以卡片列表展示，窄屏下详情/对比区改为单列', () => {
+    const block = checksDrawerBlock()
+    expect(block).toContain('class="check-list"')
+    expect(block).toContain('class="check-card"')
+    expect(drawerSrc).toContain('@media (max-width: 640px)')
+    expect(drawerSrc).toContain('grid-template-columns: 1fr')
   })
 
   it('窄屏分页条左对齐 + 容器内横向滚动，页码再多也不推出屏幕', () => {
-    const pagerCss = src.slice(src.indexOf('.pager {'))
-    expect(pagerCss).toContain('@media (max-width: 768px)')
+    const pagerCss = drawerSrc.slice(drawerSrc.indexOf('.pager {'))
+    expect(pagerCss).toContain('@media (max-width: 640px)')
     expect(pagerCss).toContain('justify-content: flex-start')
     expect(pagerCss).toContain('overflow-x: auto')
   })

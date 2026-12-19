@@ -10,6 +10,7 @@ import { isTokenExpiring } from '../utils/token-expiry'
 import { nowDateTime } from '../utils/datetime'
 import { mapCompactionEvents, mapProgressNotes } from '../utils/chatMessage'
 import { stripImageUrlLines } from '../utils/imageUrlAnnotation'
+import { applySessionListUserPreview } from '../components/task/sidebarVisual'
 import { clientKind, isElectronClient } from '../utils/platform'
 import { getLocalDeviceInfo } from '../utils/device-info'
 import { updateSideTaskTabTitleFor } from './useCenterTabs'
@@ -1320,6 +1321,10 @@ export function useStreamWS() {
           const sid = sessionId
           const content = typeof data?.content === 'string' ? data.content : ''
           const images = Array.isArray(data?.images) && data.images.length > 0 ? data.images as string[] : undefined
+          applySessionListUserPreview(sid, content, (images?.length ?? 0) > 0, {
+            findSideTaskRootKey: (id) => sessionStore.findSideTaskRootKey(id),
+            updateSession: (id, updates) => sessionStore.updateSession(id, updates),
+          })
           const remoteMsgId = data?.messageId != null ? String(data.messageId) : null
           const hasRemoteEcho = content !== '' || (images != null && images.length > 0)
 
@@ -1781,12 +1786,18 @@ export function useStreamWS() {
 
       case 'queue_message_consumed': {
         if (sessionId && data) {
+          const queuedText = typeof data.content === 'string' ? data.content : ''
+          const queuedImages = data.images && data.images.length > 0 ? data.images : undefined
           sessionStore.addUserMessage(sessionId, {
             id: String(data.messageId),
             role: 'user',
-            content: typeof data.content === 'string' ? data.content : '',
+            content: queuedText,
             createdAt: nowDateTime(),
-            images: data.images && data.images.length > 0 ? data.images : undefined
+            images: queuedImages
+          })
+          applySessionListUserPreview(sessionId, queuedText, (queuedImages?.length ?? 0) > 0, {
+            findSideTaskRootKey: (id) => sessionStore.findSideTaskRootKey(id),
+            updateSession: (id, updates) => sessionStore.updateSession(id, updates),
           })
           sessionStore.ensureStreamingAssistantMessage(sessionId)
           refreshQueue(sessionId)

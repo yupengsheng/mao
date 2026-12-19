@@ -154,41 +154,14 @@
         </el-tab-pane>
 
         <el-tab-pane :label="checksTotal > 0 ? `轮询记录（${checksTotal}）` : '轮询记录'" name="checks">
-          <el-table v-loading="checksLoading" :data="checks" size="small">
-            <template #empty><el-empty description="暂无轮询记录" :image-size="48" /></template>
-            <el-table-column label="时间" width="170">
-              <template #default="{ row }">{{ formatDateTime(row.checkedAt) }}</template>
-            </el-table-column>
-            <el-table-column label="状态码" width="80">
-              <template #default="{ row }">
-                {{ row.httpStatus ?? (row.exitCode != null ? `exit ${row.exitCode}` : '-') }}
-              </template>
-            </el-table-column>
-            <el-table-column label="结果" width="80">
-              <template #default="{ row }">
-                <el-tag v-if="row.error" type="danger" size="small">失败</el-tag>
-                <el-tag v-else-if="row.changed === 1" type="warning" size="small">变化</el-tag>
-                <el-tag v-else type="success" size="small">未变</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="耗时" width="90">
-              <template #default="{ row }">{{ row.durationMs != null ? `${row.durationMs}ms` : '-' }}</template>
-            </el-table-column>
-            <el-table-column label="触发/告警" min-width="140" show-overflow-tooltip>
-              <template #default="{ row }">
-                <el-button v-if="row.triggeredSessionId" link type="primary" @click="goSession(row.triggeredSessionId)">
-                  会话 #{{ row.triggeredSessionId }}
-                </el-button>
-                <span v-if="row.warning" class="warn-text">{{ warningLabel(row.warning) }}</span>
-                <span v-if="!row.triggeredSessionId && !row.warning">-</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="详情" min-width="160" show-overflow-tooltip>
-              <template #default="{ row }">
-                <span :class="{ 'fail-text': row.error }" class="detail-cell">{{ checkDetailText(row) }}</span>
-              </template>
-            </el-table-column>
-          </el-table>
+          <SignalCheckList
+            :rows="checks"
+            :loading="checksLoading"
+            :compare-mode="detailCompareMode()"
+            :probe-type="detail?.probeType"
+            :json-path="detailJsonPath()"
+            @open-session="goSession"
+          />
           <ResponsivePagination
             v-if="checksTotal > 0"
             class="pagination"
@@ -206,14 +179,15 @@
 
 <script setup lang="ts">
 import { computed, onActivated, onMounted, reactive, ref } from 'vue'
+import { api } from '../../api'
 import { useRouter } from 'vue-router'
 import { Refresh } from '@element-plus/icons-vue'
-import { api } from '../../api'
-import type { SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherStatus, SignalWatcherWarning } from '@mao/contracts'
-import { formatSignalChangeValue, formatSignalCheckDetail } from '@mao/contracts'
+import type { SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherStatus } from '@mao/contracts'
+import { formatSignalChangeValue } from '@mao/contracts'
 import { formatDateTime } from '../../utils/datetime'
 import { useBreakpoint } from '../../composables/useBreakpoint'
 import ResponsivePagination from '../../components/ResponsivePagination.vue'
+import SignalCheckList, { type AdminCheckRow } from './SignalCheckList.vue'
 
 interface WatcherRow {
   id: number
@@ -256,23 +230,6 @@ interface WatcherDetail extends WatcherRow {
   reuseSessionId: number | null
 }
 
-interface CheckRow {
-  id?: number
-  checkedAt: string | null
-  httpStatus: number | null
-  /** 脚本探针退出码（HTTP 探针为 null）。 */
-  exitCode: number | null
-  valueHash: string | null
-  /** 本次判定所对照的上次值 / 本次值片段；失败行与历史行为 null。 */
-  oldValueSnippet: string | null
-  newValueSnippet: string | null
-  changed: number
-  triggeredSessionId: number | null
-  error: string | null
-  durationMs: number | null
-  warning: SignalWatcherWarning | null
-}
-
 const statusOptions: readonly SignalWatcherStatus[] = ['ACTIVE', 'PAUSED', 'DISABLED']
 const compareModeOptions: readonly SignalCompareMode[] = ['HASH', 'JSON_FIELD', 'STATUS_CODE']
 
@@ -313,10 +270,6 @@ const filters = reactive({
 
 // ── 详情抽屉（配置详情 + 轮询记录，只读）────────────────────────────────────
 
-const WARNING_LABELS: Record<SignalWatcherWarning, string> = {
-  TRIGGER_RATE_LIMITED: '触发频次超限'
-}
-
 /** 轮询记录每页条数（与桌面端「轮询记录」保持一致）。 */
 const CHECKS_PAGE_SIZE = 20
 
@@ -327,7 +280,7 @@ const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailTab = ref('config')
 const detail = ref<WatcherDetail | null>(null)
-const checks = ref<CheckRow[]>([])
+const checks = ref<AdminCheckRow[]>([])
 const checksTotal = ref(0)
 const checksPage = ref(1)
 const checksLoading = ref(false)
@@ -352,22 +305,6 @@ function detailCompareMode(): SignalCompareMode {
 
 function detailJsonPath(): string | null {
   return detail.value?.jsonPath ?? null
-}
-
-/** 轮询记录「详情」列文案（§5.6 与桌面同列名、同文案格式；触发失败行附第二行新旧值对）。 */
-function checkDetailText(row: { changed: number; error: string | null; oldValueSnippet: string | null; newValueSnippet: string | null }): string {
-  return formatSignalCheckDetail({
-    compareMode: detailCompareMode(),
-    changed: row.changed,
-    error: row.error,
-    oldValueSnippet: row.oldValueSnippet,
-    newValueSnippet: row.newValueSnippet,
-    jsonPath: detailJsonPath(),
-  })
-}
-
-function warningLabel(warning: SignalWatcherWarning): string {
-  return WARNING_LABELS[warning] ?? warning
 }
 
 function agentLabel(agentId: number | null): string {
@@ -536,17 +473,6 @@ onActivated(() => {
 .fail-text {
   color: var(--el-color-danger);
   font-weight: 600;
-}
-
-.warn-text {
-  color: var(--el-color-warning);
-  font-size: 12px;
-}
-
-.detail-cell {
-  display: block;
-  white-space: pre-wrap;
-  word-break: break-all;
 }
 
 /* ── 详情抽屉 ─────────────────────────────────────────────────────────── */

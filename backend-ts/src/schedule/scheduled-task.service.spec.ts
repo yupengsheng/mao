@@ -1460,4 +1460,21 @@ describe('ScheduledTaskService manual run', () => {
     await svc.listRuns(5, 7, 500);
     expect(pagedStore.listRuns).toHaveBeenLastCalledWith(5, 50);
   });
+
+  it('listByUserAndSession 优先走 store 专用查询，否则回退内存按 sessionId 过滤', async () => {
+    const store = stubStore();
+    store.listByUser.mockResolvedValue([
+      { id: 1, userId: 7, sessionId: 11, name: 'A' },
+      { id: 2, userId: 7, sessionId: 22, name: 'B' },
+    ]);
+    const svc = new ScheduledTaskService(store, null as never, null as never);
+    const rows = await svc.listByUserAndSession(7, 11);
+    expect(rows.map((r) => r.id)).toEqual([1]);
+
+    const fastStore = { ...store, listByUserAndSession: vi.fn(async () => [{ id: 9, userId: 7, sessionId: 11 }]) };
+    const fastSvc = new ScheduledTaskService(fastStore, null as never, null as never);
+    const fastRows = await fastSvc.listByUserAndSession(7, 11);
+    expect(fastStore.listByUserAndSession).toHaveBeenCalledWith(7, 11);
+    expect(fastRows.map((r) => r.id)).toEqual([9]);
+  });
 });

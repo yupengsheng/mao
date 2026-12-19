@@ -328,9 +328,24 @@ export class TaskTerminalService {
       );
       return { settled };
     }
-    // FAILED 时将错误信息持久化到 runtimeStatusJson，刷新后前端可恢复
+    // 蓝绿排空先把仍在执行的会话标成 RESUMING，再复用取消标记停循环。
+    // 循环退出时各入口会按用户取消收成 CANCELLED / COMPLETED / FAILED；这里必须让路，
+    // 否则新实例看不到 RESUMING，任务不会续跑。
+    if (previous.phase === 'RESUMING') {
+      console.info(
+        `Ignoring terminal transition for draining session: sessionId=${sessionId}, to=${phase}`,
+      );
+      return { settled: false };
+    }
+    // FAILED 时将错误信息持久化到 runtimeStatusJson，刷新后前端可恢复。
+    // 合并语义下必须显式删掉压缩/等待/重试，否则失败后重跑、相位回到 RUNNING 时会把上一轮的整理提示带回来。
     if (phase === 'FAILED' && failureReason != null && failureReason.trim().length > 0) {
-      await this.sessionService.updateRuntimeStatus(sessionId, { executionError: failureReason });
+      await this.sessionService.updateRuntimeStatus(sessionId, {
+        executionError: failureReason,
+        compacting: null,
+        llmWaiting: null,
+        llmRetry: null,
+      });
     } else {
       await this.sessionService.updateRuntimeStatus(sessionId, null);
     }
@@ -508,7 +523,8 @@ export class TaskTerminalService {
    * - SIDE_TASK：侧任务面板未读徽标已承载（SIDE_TASK 可被提升为 parentSessionId=null
    *   的主会话，用 parentSessionId 判定会漏判，故必须读 sessionType）；
    * - CANCELLED：取消多由用户自己发起，无通知价值；
-   * - 微信/飞书/钉钉通道会话：由机器人触发，没有「用户等着看站内」的语义；
+   * - 微信/飞书/钉钉通道会话（source 为 weixin / feishu / dingtalk）：由机器人触发，
+   *   没有「用户等着看站内」的语义。通道工作区里由客户端新建的会话 source 不是这三项，仍写入；
    * - 未知用户：notification.user_id NOT NULL。
    *
    * 异常全吞：收件箱是补充通知，绝不能影响任务完成事件链。
@@ -526,8 +542,8 @@ export class TaskTerminalService {
     if (phase !== 'COMPLETED' && phase !== 'FAILED') return;
     if (session.sessionType === 'SUBAGENT' || session.sessionType === 'SIDE_TASK') return;
     if (session.projectKey === WEIXIN_PROJECT_KEY) return;
-    if (isFeishuChannelSession(session.projectKey, session.workspace)) return;
-    if (isDingtalkChannelSession(session.projectKey, session.workspace)) return;
+    if (isFeishuChannelSession(session.projectKey, session.workspace, session.source)) return;
+    if (isDingtalkChannelSession(session.projectKey, session.workspace, session.source)) return;
     if (ownerId == null) return;
     const sessionId = session.id;
     if (sessionId == null) return;

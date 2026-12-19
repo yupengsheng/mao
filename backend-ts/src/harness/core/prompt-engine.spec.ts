@@ -181,6 +181,35 @@ describe('PromptEngine', () => {
     expect(system).toContain('本地未同步');
   });
 
+  it('channelMediaHintsFollowSessionSourceNotWorkspace', async () => {
+    const engine = new PromptEngine(
+      { hasSkill: () => false, getAllNames: () => [], getAllDocuments: () => [] } as never,
+      { getWorkspaceRoot: () => '/ws' } as never,
+      RuntimeDataResolver.forTest('/tmp/rt', '/tmp/home'),
+      { getByUserIdAndName: async () => null } as never,
+      { getUserSkillDocuments: () => [] } as never,
+    );
+    const systemOf = async (source: string, projectKey: string, workspace: string) => {
+      const context = new AgentExecutionContext();
+      context.source = source;
+      context.projectKey = projectKey;
+      context.workspace = workspace;
+      context.executionMode = 'CLOUD';
+      context.tools = [tool('send_image')];
+      return (await engine.buildRequest(context)).messages[0].content as string;
+    };
+    const webInFeishu = await systemOf('web', 'feishu-2-private-51', '/opt/mao-data/workspace/feishu-chat/2/private-51');
+    expect(webInFeishu).toContain('当前会话没有绑定外部通道');
+    expect(webInFeishu).not.toContain('绑定了飞书');
+    const feishu = await systemOf('feishu', 'feishu-2-private-51', '/opt/mao-data/workspace/feishu-chat/2/private-51');
+    expect(feishu).toContain('绑定了飞书');
+    const desktopInDingtalk = await systemOf('desktop', 'dingtalk-2-private-9', '/opt/mao-data/workspace/dingtalk-chat/2/p2p-9');
+    expect(desktopInDingtalk).toContain('当前会话没有绑定外部通道');
+    expect(desktopInDingtalk).not.toContain('绑定了钉钉');
+    const dingtalk = await systemOf('dingtalk', 'my-project', '/ws/my-project');
+    expect(dingtalk).toContain('绑定了钉钉');
+  });
+
   it('names the LOCAL shell-tool host from platform and leaves CLOUD unchanged', async () => {
     const engine = new PromptEngine(
       { hasSkill: () => false, getAllNames: () => [], getAllDocuments: () => [] } as never,
@@ -570,6 +599,24 @@ describe('PromptEngine experience library', () => {
     expect(nextSection).toBeGreaterThan(start);
     expect(sysWithout).toBe(sysWith.slice(0, start) + sysWith.slice(nextSection + 1));
   });
+
+  it('leaves a blank line before the next section heading', async () => {
+    const workspace = useTmpDir('pe-gap-');
+    writeFileSync(join(workspace, 'AGENTS.md'), '# 工作区\n');
+    const ctx = context({
+      workspace,
+      projectKey: 'feishu-2-private-9',
+      userId: 2,
+      sessionId: 3442,
+      experienceLibrary: { agentId: 1 },
+      tools: [tool('read_file'), tool('send_image')],
+      sessionBaseYmd: '2026-12-18',
+    });
+    const system = (await engine().buildRequest(ctx)).messages[0].content as string;
+    expect(system).toContain('敏感信息。\n\n## 工作环境');
+    expect(system).toContain('自己写只会重复。\n\n## 用户上传的文件');
+    expect(system).toContain('不要改用其他方式重发。\n\n## 工作区规则');
+  });
 });
 
 describe('PromptEngine context manifest', () => {
@@ -708,9 +755,11 @@ describe('PromptEngine context manifest', () => {
 
     const est = new TokenEstimator();
     const sum = manifest.sections.reduce((acc, s) => acc + s.tokens, 0);
-    // handoff 与 messages 口径重叠，仅在无摘要时严格相等
+    // handoff 与 messages 口径重叠，仅在无摘要时严格相等。
+    // 分节各自 floor((bytes+3)/4) 再相加，和整段拼接再估算最多差几个 token；
+    // 分节补结尾空行会再挪一次字节边界。
     const water = est.estimateRequestTokens(request);
-    expect(Math.abs(sum - water)).toBeLessThanOrEqual(4);
+    expect(Math.abs(sum - water)).toBeLessThanOrEqual(5);
   });
 
   it('section token sum ≈ system prompt estimate within per-section tolerance', async () => {

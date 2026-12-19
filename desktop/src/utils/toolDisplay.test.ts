@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { getToolDisplayName, getToolInputPreview } from './toolDisplay'
+import {
+  formatWaitDurationMs,
+  getToolDisplayName,
+  getToolInputPreview,
+  shortShellTargetId,
+  upgradeLegacyShellAwaitSummary,
+} from './toolDisplay'
 
 const dingtalkCases = [
   { name: 'dingtalk_send_image', label: '发送钉钉图片', key: 'image', value: 'images/photo.png' },
@@ -24,36 +30,15 @@ describe('getToolDisplayName', () => {
     expect(getToolDisplayName('custom_tool')).toBe('custom_tool')
   })
 
+  it('text_to_speech 展示中文名并预览朗读文本', () => {
+    expect(getToolDisplayName('text_to_speech')).toBe('语音合成')
+    expect(getToolInputPreview('text_to_speech', { text: '你好，世界' })).toBe('你好，世界')
+    expect(getToolInputPreview('text_to_speech', { text: 'x'.repeat(80) })).toHaveLength(63)
+    expect(getToolInputPreview('text_to_speech', {})).toBe('')
+  })
+
   it('dump_user_messages 展示中文名', () => {
     expect(getToolDisplayName('dump_user_messages')).toBe('导出用户消息')
-  })
-})
-
-describe('BUG-7：码点安全截断', () => {
-  const LONE_HIGH = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/
-  const LONE_LOW = /(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
-
-  function assertNoLoneSurrogate(text: string): void {
-    expect(LONE_HIGH.test(text)).toBe(false)
-    expect(LONE_LOW.test(text)).toBe(false)
-  }
-
-  it('generate_image 预览截断不把 emoji 从代理对中间切开', () => {
-    // 😀 恰落在切点上（UTF-16 下标 59/60 是一对）：旧实现 slice(0,60) 留下孤立高位代理，渲染成 U+FFFD
-    const preview = getToolInputPreview('generate_image', { prompt: 'x'.repeat(59) + '😀' + 'y'.repeat(10) })
-    expect(preview.endsWith('...')).toBe(true)
-    assertNoLoneSurrogate(preview.replace(/\.{3}$/, ''))
-    // emoji 整体落在切点内时完整保留且不产生孤立代理项
-    const preview2 = getToolInputPreview('generate_image', { prompt: 'x'.repeat(58) + '😀' + 'y'.repeat(20) })
-    assertNoLoneSurrogate(preview2.replace(/\.{3}$/, ''))
-    expect(preview2.replace(/\.{3}$/, '')).toContain('😀')
-  })
-
-  it('截断长度语义不变：≤ 上限原样返回，> 上限按码点截到上限内', () => {
-    expect(getToolInputPreview('generate_image', { prompt: 'a'.repeat(60) })).toBe('a'.repeat(60))
-    expect(getToolInputPreview('generate_image', { prompt: 'a'.repeat(61) })).toBe('a'.repeat(60) + '...')
-    expect(getToolInputPreview('shell', { command: 'b'.repeat(59) + '😀' + 'c'.repeat(5) }).replace(/\.{3}$/, ''))
-      .not.toMatch(LONE_HIGH)
   })
 })
 
@@ -181,7 +166,7 @@ describe('getToolInputPreview', () => {
   })
 })
 
-describe('getToolInputPreview 子代理与定时任务/微信补全', () => {
+describe('getToolInputPreview 子代理与定时任务/微信补全（0.0.468）', () => {
   it('check_subagent / cancel_subagent 按任务号展示', () => {
     expect(getToolInputPreview('check_subagent', { task_id: 3 })).toBe('任务 #3')
     expect(getToolInputPreview('cancel_subagent', { task_id: 12 })).toBe('任务 #12')
@@ -220,13 +205,142 @@ describe('getToolInputPreview 子代理与定时任务/微信补全', () => {
     expect(getToolInputPreview('send_wechat_file', {})).toBe('')
   })
 
+  it('send_image / send_file 中文名与参数预览（统一发送媒体方案）', () => {
+    expect(getToolDisplayName('send_image')).toBe('发送图片')
+    expect(getToolDisplayName('send_file')).toBe('发送文件')
+    expect(getToolInputPreview('send_image', { image: 'images/photo.png' })).toBe('images/photo.png')
+    expect(getToolInputPreview('send_image', { image: 42 })).toBe('')
+    expect(getToolInputPreview('send_file', { file: '/tmp/a.pdf', filename: '报告.pdf' })).toBe('报告.pdf')
+    expect(getToolInputPreview('send_file', { file: '/tmp/a.pdf' })).toBe('/tmp/a.pdf')
+    expect(getToolInputPreview('send_file', { filename: '   ' })).toBe('')
+    expect(getToolInputPreview('send_file', {})).toBe('')
+  })
+
   it('subagent_followup 依赖通用回落（task 键），不被新 case 拦截', () => {
     expect(getToolInputPreview('subagent_followup', { child_session_id: 9, task: '继续分析日志' })).toBe('继续分析日志')
     expect(getToolInputPreview('subagent_followup', { child_session_id: 9, task: '继续分析日志', agent_type: 'explore' })).toBe('explore: 继续分析日志')
   })
 
-  it('list_scheduled_tasks / wait_subagents 不加 case，走通用回落', () => {
+  it('list_scheduled_tasks 展示 include_finished（默认不展示），wait_subagents 走通用回落', () => {
     expect(getToolInputPreview('list_scheduled_tasks', {})).toBe('')
+    expect(getToolInputPreview('list_scheduled_tasks', { include_finished: false })).toBe('')
+    expect(getToolInputPreview('list_scheduled_tasks', { include_finished: true })).toBe('含已完结')
     expect(getToolInputPreview('wait_subagents', { timeout_seconds: 60 })).toBe('')
+  })
+})
+
+describe('BUG-7：码点安全截断（docs/code-review/2026-11/2026-11-10-logic-bug-audit-01.md）', () => {
+  const LONE_HIGH = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/
+  const LONE_LOW = /(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+
+  function assertNoLoneSurrogate(text: string): void {
+    expect(LONE_HIGH.test(text)).toBe(false)
+    expect(LONE_LOW.test(text)).toBe(false)
+  }
+
+  it('generate_image 预览截断不把 emoji 从代理对中间切开', () => {
+    // 😀 恰落在切点上（UTF-16 下标 59/60 是一对）：旧实现 slice(0,60) 留下孤立高位代理，渲染成 U+FFFD
+    const preview = getToolInputPreview('generate_image', { prompt: 'x'.repeat(59) + '😀' + 'y'.repeat(10) })
+    expect(preview.endsWith('...')).toBe(true)
+    assertNoLoneSurrogate(preview.replace(/\.{3}$/, ''))
+    // emoji 整体落在切点内时完整保留且不产生孤立代理项
+    const preview2 = getToolInputPreview('generate_image', { prompt: 'x'.repeat(58) + '😀' + 'y'.repeat(20) })
+    assertNoLoneSurrogate(preview2.replace(/\.{3}$/, ''))
+    expect(preview2.replace(/\.{3}$/, '')).toContain('😀')
+  })
+
+  it('截断长度语义不变：≤ 上限原样返回，> 上限按码点截到上限内', () => {
+    expect(getToolInputPreview('generate_image', { prompt: 'a'.repeat(60) })).toBe('a'.repeat(60))
+    expect(getToolInputPreview('generate_image', { prompt: 'a'.repeat(61) })).toBe('a'.repeat(60) + '...')
+    expect(getToolInputPreview('shell', { command: 'b'.repeat(59) + '😀' + 'c'.repeat(5) }).replace(/\.{3}$/, ''))
+      .not.toMatch(LONE_HIGH)
+  })
+})
+
+// ===== 合并自 toolDisplay.bugcheck.test.ts =====
+// 工具参数预览必须与后端工具真实入参字段一致（backend-ts/src/harness/tool/impl）：
+// page-tools.ts 的 page_observe 入参是 { snapshotId }、page_screenshot 是 { maskSensitive, reason }，
+// open-web-page-tool.ts 的 open_web_page 入参是 { url }（required）。
+// 曾把 page_observe / page_screenshot 归到同一个 reason 分支，且通用兜底不含 url，
+// 导致这些工具卡片永远不显示参数。
+describe('工具参数预览与后端真实入参字段一致', () => {
+  it('page_observe 展示真实入参 snapshotId（不是不存在的 reason）', () => {
+    expect(getToolInputPreview('page_observe', { snapshotId: 'snap-42' })).toContain('snap-42')
+  })
+
+  it('open_web_page 展示真实入参 url', () => {
+    expect(getToolInputPreview('open_web_page', { url: 'https://example.com/guide/intro' }))
+      .toContain('https://example.com/guide/intro')
+  })
+
+  it('page_screenshot 的 reason 仍然有效（不被上面两条修复误伤）', () => {
+    expect(getToolInputPreview('page_screenshot', { reason: '确认订单页' })).toBe('确认订单页')
+  })
+})
+
+describe('shell await_async 展示名、参数预览与历史摘要升级', () => {
+  it('按 action 区分 shell 展示名', () => {
+    expect(getToolDisplayName('shell')).toBe('执行命令')
+    expect(getToolDisplayName('shell', { action: 'exec', command: 'ls' })).toBe('执行命令')
+    expect(getToolDisplayName('shell', { action: 'await_async', session_id: 'sh-1' })).toBe('等待后台命令')
+    expect(getToolDisplayName('shell', { action: 'write_stdin', input: 'y' })).toBe('写入终端输入')
+    expect(getToolDisplayName('shell', { action: 'close', session_id: 'sh-1' })).toBe('关闭 Shell 会话')
+    expect(getToolDisplayName('shell', { action: 'list' })).toBe('列出 Shell 会话')
+  })
+
+  it('格式化等待上限时长与缩短长会话 ID', () => {
+    expect(formatWaitDurationMs(500)).toBe('500ms')
+    expect(formatWaitDurationMs(5000)).toBe('5s')
+    expect(formatWaitDurationMs(60000)).toBe('1m')
+    expect(formatWaitDurationMs(280000)).toBe('4m40s')
+    expect(formatWaitDurationMs(290000)).toBe('4m50s')
+    expect(formatWaitDurationMs(5400000)).toBe('1h30m')
+    expect(formatWaitDurationMs(0)).toBe('')
+    expect(shortShellTargetId('sh-4147-1797414159610-4c6fa301')).toBe('#4c6fa301')
+    expect(shortShellTargetId('sh-1')).toBe('sh-1')
+  })
+
+  it('await_async 参数预览：等待条件 / 时长上限优先，缺省回退短会话或任务 ID', () => {
+    expect(getToolInputPreview('shell', {
+      action: 'await_async',
+      session_id: 'sh-4147-1797414159610-4c6fa301',
+      yield_time_ms: 290000,
+    })).toBe('最长 4m50s')
+    expect(getToolInputPreview('shell', {
+      action: 'await_async',
+      session_id: 'sh-1',
+      wait_for: 'Listening on',
+      yield_time_ms: 60000,
+    })).toBe('匹配「Listening on」 · 最长 1m')
+    expect(getToolInputPreview('shell', {
+      action: 'await_async',
+      session_id: 'sh-4147-1797414159610-4c6fa301',
+    })).toBe('会话 #4c6fa301')
+    expect(getToolInputPreview('shell', {
+      action: 'await_async',
+      task_id: 'bg-9',
+    })).toBe('任务 bg-9')
+  })
+
+  it('历史落库的「Shell 命令 (未完成/超时)」旧摘要按新口径升级，新摘要原样透传', () => {
+    expect(upgradeLegacyShellAwaitSummary(
+      'shell',
+      { action: 'await_async', session_id: 'sh-1' },
+      JSON.stringify({ exit_code: -1, completed: false, output: '' }),
+      'Shell 命令 (未完成/超时)',
+    )).toBe('等待后台命令 (仍在运行)')
+    expect(upgradeLegacyShellAwaitSummary(
+      'shell',
+      { action: 'await_async', session_id: 'sh-1' },
+      JSON.stringify({ exit_code: 0, completed: true, output: 'a\nb\n' }),
+      'Shell 命令 (2 行输出)',
+    )).toBe('等待后台命令 (已完成，2 行输出)')
+    // 非旧格式摘要返回 null，由调用方保留原 summary
+    expect(upgradeLegacyShellAwaitSummary(
+      'shell',
+      { action: 'await_async', session_id: 'sh-1' },
+      JSON.stringify({ exit_code: -1, completed: false, output: '' }),
+      '等待后台命令 (仍在运行)',
+    )).toBeNull()
   })
 })

@@ -156,8 +156,8 @@ describe('buildCommands 命令清单（§2.3 定案 29 条）', () => {
       '/settings/skills',
       '/settings/commands',
       '/settings/scheduled-tasks',
-      '/settings/open-api',
-      '/settings/signal-watchers'
+      '/settings/signal-watchers',
+      '/settings/open-api'
     ]
     const commands = buildCommands(makeHost())
     const navItems = commands.filter((c) => c.group === 'nav')

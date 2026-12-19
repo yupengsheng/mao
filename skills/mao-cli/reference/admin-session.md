@@ -43,7 +43,7 @@
 **管理端关键词缓存与预算**：同一关键词 + 搜索范围 + 时间窗的命中会话 ID 在后端进程内缓存 60 秒，最多保留 50 个条件；翻页和重复搜索直接复用，缓存过期前新写入的消息不会立即改变结果。窗口内命中会话超过 2000 个时退回逐会话 `EXISTS` 检索；SQL 带 3 秒执行上限，并与用户搜索共用全局 / 单 key 并发闸门，超时或繁忙统一返回 `SEARCH_BUSY`，不会降级成全历史扫描。请缩小时间窗或换更具体的关键词。
 
 
-关键词会同时匹配标题、摘要与消息正文。消息正文默认只搜对话双方（`USER`/`ASSISTANT`），命中片段 `matchSnippet` 同口径——工具输出、读到的文件内容、`ls` 文件名不再把会话顶上来；要反查工具输出里的词时加 `--search-scope all`（等同旧口径，含 `TOOL`/`SYSTEM`）。记录带 `sessionType`（`NORMAL`/`SIDE_TASK`/`SUBAGENT`）与 `parentSessionId`：管理后台列表「类型」列三种类型都着标签（边路任务橙色、子代理与主会话蓝色），悬停显示来源说明；`parentSessionId` 非空时指向父会话。
+关键词会同时匹配标题、摘要与消息正文。消息正文默认只搜对话双方（`USER`/`ASSISTANT`），命中片段 `matchSnippet` 同口径——工具输出、读到的文件内容、`ls` 文件名不再把会话顶上来；要反查工具输出里的词时加 `--search-scope all`（等同旧口径，含 `TOOL`/`SYSTEM`）。记录带 `sessionType`（`NORMAL`/`SIDE_TASK`/`SUBAGENT`）与 `parentSessionId`，以及所属 Agent 的 `agentAvatarUrl`（无图为 `null`，未查到 Agent 时缺省）。管理后台列表「类型」「执行模式」用图标：主会话显示 Agent 头像（无图时用名称首字），边路任务与子代理用客户端同款图标；执行模式用云朵（云端）和显示器（本地）。悬停看到中文说明，`parentSessionId` 非空时带上父会话编号。来源列和详情页仍用文字标签。
 
 ```bash
 mao admin-session list --user-id 1 --execution-mode LOCAL --page 1 --size 20
@@ -171,7 +171,7 @@ mao admin-session recover-failed run --session-ids 431,473
 
 列表记录与详情 VO 均含 `pendingQuestionCount`：当前等待用户回答的提问数量（内存态，此时 `phase` 仍为 `RUNNING`）。`phase=RUNNING` 且该值大于 0 表示会话正在等用户答复，管理后台「任务阶段」显示为「等待回复」。
 
-列表记录与详情 VO 均含 `sessionType` 与 `parentSessionId`：`sessionType` 取 `NORMAL`（主会话，缺省同）/`SIDE_TASK`（边路任务）/`SUBAGENT`（子代理），管理后台「类型」列据此着色标注（主会话不标）；`parentSessionId` 为边路 / 子代理会话的父会话 ID，主会话为 `null`。
+列表记录与详情 VO 均含 `sessionType` 与 `parentSessionId`：`sessionType` 取 `NORMAL`（主会话，缺省同）/`SIDE_TASK`（边路任务）/`SUBAGENT`（子代理）；`parentSessionId` 为边路 / 子代理会话的父会话 ID，主会话为 `null`。列表另含 `agentAvatarUrl`（查到 Agent 时出现，无图为 `null`），供「类型」列的主会话头像使用。管理后台列表「类型」「执行模式」以图标展示，悬停为中文说明；「来源」和详情页仍是文字标签。
 
 列表记录与详情 VO 均含 `failureReason`：`phase=FAILED` 时的失败原因（后端在终态落库的 `executionError`），非失败态为 `null`。管理后台列表的「失败」标签悬浮展示、详情页「会话信息」展示完整文本；移动端列表限 3 行预览。
 

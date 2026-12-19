@@ -31,6 +31,10 @@ import type { DockerToolRouter } from '../container/docker-tool-router.js';
 import { isDockerOnlyTool } from '../container/docker-tool-router.js';
 import type { ApprovalHint, ApprovalRuleFacade, ApprovalRuleMatchHit } from '../approval/approval-hint.js';
 import { restoreMcpCallForLocal } from '../mcp/workingset/impl/mcp-call-tool.js';
+import { errorText } from '../../common/errors.js';
+import type { CloudApprovalGate } from '../cloud-approval/cloud-approval-gate.js';
+import type { CloudApprovalRecentCall } from '../cloud-approval/cloud-approval-assessor.js';
+import { denyKeyOf } from '../cloud-approval/cloud-approval-gate.js';
 
 /**
  * 飞书进度卡上的提问表单。
@@ -163,6 +167,11 @@ export class ToolDispatcher {
      * 全量模式必须保持改造前「MCP 一律审批」的行为（设计 §5.6）。
      */
     private readonly mcpReadOnlyLookup?: ((sessionId: number | null, fullToolName: string) => boolean | Promise<boolean>) | null,
+    /**
+     * 云端审批门（2026-12-16 技术方案）：可选注入，未注入或 null 时零行为差异。
+     * 插在所有执行分支之前，仅 CLOUD 生效；LOCAL 的审批仍走 shouldRequireApproval 链。
+     */
+    private readonly cloudApprovalGate?: CloudApprovalGate | null,
   ) {}
 
   /**
@@ -216,6 +225,22 @@ export class ToolDispatcher {
   async dispatchInvocation(invocation: ToolInvocation): Promise<ToolResult> {
     const started = Date.now();
     try {
+      // 云端审批门（2026-12-16）：在所有执行分支之前。注入且 CLOUD 模式才生效；
+      // LOCAL / 未注入保持零行为差异。拒绝与黑名单直接返回工具错误，不进入执行链。
+      if (this.cloudApprovalGate && invocation.executionMode !== 'LOCAL') {
+        const gate = await this.cloudApprovalGate.check({
+          toolName: invocation.toolName,
+          argumentsJson: invocation.argumentsJson,
+          userId: invocation.userId,
+          sessionId: invocation.sessionId,
+          agentId: invocation.agentId ?? null,
+          recentCalls: invocation.recentCalls ?? null,
+          deniedKeys: invocation.deniedApprovalKeys ?? null,
+        });
+        if (gate.outcome !== 'allowed') {
+          return normalizeToolResult(invocation.callId, gate.raw ?? '', Date.now() - started);
+        }
+      }
       const outcome = await this.dispatchFullOutcome(
         invocation.toolName, invocation.argumentsJson, invocation.executionMode,
         invocation.sessionId, invocation.userId, invocation.workspace,
@@ -493,7 +518,7 @@ export class ToolDispatcher {
     // 飞书会话屏蔽提问（工具列表已滤掉，这里兜底拦截历史/幻觉调用，避免再次挂起任务）
     if (sessionId != null) {
       session ??= await this.sessionMapper.selectById(sessionId);
-      if (isFeishuChannelSession(session?.projectKey, session?.workspace)) {
+      if (isFeishuChannelSession(session?.projectKey, session?.workspace, session?.source)) {
         return JSON.stringify({ error: '当前通道不支持向用户提问，请在回复中直接说明' });
       }
     }
@@ -501,7 +526,7 @@ export class ToolDispatcher {
       session = await this.sessionMapper.selectById(sessionId);
     }
     const feishuChannel = this.feishuAsk != null && sessionId != null
-      && isFeishuChannelSession(session?.projectKey, session?.workspace);
+      && isFeishuChannelSession(session?.projectKey, session?.workspace, session?.source);
     const userOnline = this.streamingWsRegistry.hasConnection(userId);
     let questions: Array<Record<string, unknown>> = [];
     let metadata: Record<string, unknown> | null = null;

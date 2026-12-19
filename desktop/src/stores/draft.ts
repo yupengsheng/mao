@@ -31,6 +31,16 @@ export const useDraftStore = defineStore('draft', () => {
   const drafts = ref<Map<string, DraftEntry>>(new Map())
   /** 已被显式清除的键：卸载兜底保存时跳过，防止已删会话/任务的草稿复活 */
   const clearedKeys = new Set<string>()
+  /** 键的写入版本号：setDraft / clearDraft / clearDraftAndMark 都会推进。兜底保存用它发现别的实例或发送清空已动过该键。 */
+  const generation = new Map<string, number>()
+
+  function bumpGeneration(key: string): void {
+    generation.set(key, (generation.get(key) ?? 0) + 1)
+  }
+
+  function getDraftGeneration(key: string): number {
+    return generation.get(String(key)) ?? 0
+  }
 
   function getDraft(key: string): DraftEntry | undefined {
     return drafts.value.get(String(key))
@@ -41,6 +51,7 @@ export const useDraftStore = defineStore('draft', () => {
     const k = String(key)
     drafts.value = new Map(drafts.value)
     clearedKeys.delete(k)
+    bumpGeneration(k)
     if (isEmptyDraft(entry)) {
       drafts.value.delete(k)
       return
@@ -60,6 +71,7 @@ export const useDraftStore = defineStore('draft', () => {
     const k = String(key)
     drafts.value = new Map(drafts.value)
     drafts.value.delete(k)
+    bumpGeneration(k)
   }
 
   /**
@@ -71,17 +83,19 @@ export const useDraftStore = defineStore('draft', () => {
     drafts.value = new Map(drafts.value)
     drafts.value.delete(k)
     clearedKeys.add(k)
+    bumpGeneration(k)
   }
 
   /** 登出时全量清空 */
   function reset(): void {
     drafts.value = new Map()
     clearedKeys.clear()
+    generation.clear()
   }
 
   function isCleared(key: string): boolean {
     return clearedKeys.has(String(key))
   }
 
-  return { drafts, getDraft, setDraft, hasDraft, clearDraft, clearDraftAndMark, reset, isCleared }
+  return { drafts, getDraft, setDraft, hasDraft, clearDraft, clearDraftAndMark, reset, isCleared, getDraftGeneration }
 })

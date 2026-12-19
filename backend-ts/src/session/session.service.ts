@@ -215,7 +215,10 @@ export class SessionService {
   /** 同一会话的 context token / manifest 写入按调用顺序串行，避免并发 UPDATE 把旧快照写回去。 */
   private readonly contextTokenWrites = new Map<number, Promise<void>>();
 
-  /** 管理端关键词召回缓存（键含搜索范围与时间窗）。 */
+  /** 同一会话的 runtime_status 读改写按调用顺序串行，避免后写整列盖掉先写的瞬态字段。 */
+  private readonly runtimeStatusWrites = new Map<number, Promise<void>>();
+
+  /** 管理端关键词召回缓存（键含搜索范围与时间窗，见 resolveAdminKeywordSessions）。 */
   private readonly adminKeywordCache = new Map<string, AdminKeywordCacheEntry>();
 
   async createSession(
@@ -591,14 +594,64 @@ export class SessionService {
     return this.sessionRepo.listDescendantSideTasksByRoots(rootIds);
   }
 
-  /** 会话列表副标题：批量取每个会话最近一条用户消息的一行预览（纯图片给「图片」）。 */
-  async listLastUserMessagePreviews(sessionIds: number[]): Promise<Map<number, string>> {
-    const rows = await this.messageRepo.selectLatestUserMessagePreviews(sessionIds);
-    const map = new Map<number, string>();
+  /**
+   * 会话列表副标题。
+   * 只传主会话时，各自取最近一条用户消息。
+   * 传入未归档后代边路任务时，在主会话和这些边路任务之间取时间最晚的一条。
+   * 主会话不过滤 source_session_id：普通主会话的用户消息本来就是自己发的；
+   * 边路提升成主会话后，复制进来的历史都会带上来源 id，那就是这条主会话的正文。
+   * 只有边路任务丢掉分叉复制。复制发生在边路自己发言之前，最近一条仍是复制品，
+   * 就说明这条边路还没有自己的用户消息。
+   */
+  async listLastUserMessagePreviews(
+    sessionIds: number[],
+    descendantsByRoot: Map<number, Session[]> = new Map(),
+  ): Promise<Map<number, string>> {
+    const roots = [...new Set(sessionIds.filter((id) => Number.isInteger(id) && id > 0))];
+    if (roots.length === 0) return new Map();
+    const rootSet = new Set(roots);
+    const sideToRoot = new Map<number, number>();
+    for (const [rootId, list] of descendantsByRoot) {
+      if (!rootSet.has(rootId)) continue;
+      for (const side of list) {
+        const id = side.id;
+        if (id == null || rootSet.has(id) || sideToRoot.has(id)) continue;
+        sideToRoot.set(id, rootId);
+      }
+    }
+    const rows = await this.messageRepo.selectLatestUserMessagePreviews([...roots, ...sideToRoot.keys()]);
+    const bySession = new Map<number, UserPreviewCandidate>();
     for (const row of rows) {
       const text = userMessagePreview(row.content);
       if (!text) continue;
-      map.set(Number(row.sessionId), text);
+      bySession.set(row.sessionId, {
+        messageId: row.messageId,
+        createdAt: row.createdAt,
+        sourceSessionId: row.sourceSessionId,
+        text,
+      });
+    }
+    const map = new Map<number, string>();
+    const sidesByRoot = new Map<number, number[]>();
+    for (const [sideId, rootId] of sideToRoot) {
+      const list = sidesByRoot.get(rootId) ?? [];
+      list.push(sideId);
+      sidesByRoot.set(rootId, list);
+    }
+    for (const rootId of roots) {
+      const candidates: UserPreviewCandidate[] = [];
+      const main = bySession.get(rootId);
+      if (main) candidates.push(main);
+      for (const sideId of sidesByRoot.get(rootId) ?? []) {
+        const side = bySession.get(sideId);
+        if (side == null || side.sourceSessionId != null) continue;
+        candidates.push(side);
+      }
+      let best: UserPreviewCandidate | undefined;
+      for (const item of candidates) {
+        if (best == null || isNewerUserPreview(item, best)) best = item;
+      }
+      if (best) map.set(rootId, best.text);
     }
     return map;
   }
@@ -2017,10 +2070,56 @@ export class SessionService {
     }
   }
 
+  /**
+   * 持久化会话瞬态状态（压缩中 / 模型等待 / 重试 / 失败原因）。
+   * 传对象时与当前列浅合并：值为 null 的键删除，其余键覆盖，未出现的键保留。
+   * 传 null、或合并后没有任何键时清空整列。压缩结束、本轮结束、出错、非失败终态依赖清空。
+   */
   async updateRuntimeStatus(sessionId: number, runtimeStatus: unknown | null): Promise<void> {
-    await this.sessionRepo.updateFields(sessionId, {
-      runtimeStatusJson: runtimeStatus == null ? null : JSON.stringify(runtimeStatus),
+    const prev = this.runtimeStatusWrites.get(sessionId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(async () => {
+      const runtimeStatusJson = runtimeStatus == null
+        ? null
+        : await this.mergeRuntimeStatusJson(sessionId, runtimeStatus);
+      await this.sessionRepo.updateFields(sessionId, { runtimeStatusJson });
     });
+    const tracked = run.then(() => undefined, () => undefined);
+    this.runtimeStatusWrites.set(sessionId, tracked);
+    try {
+      await run;
+    } finally {
+      if (this.runtimeStatusWrites.get(sessionId) === tracked) {
+        this.runtimeStatusWrites.delete(sessionId);
+      }
+    }
+  }
+
+  /** 读当前列并浅合并。损坏或非对象快照视为空对象，避免一次坏数据挡住后续瞬态。 */
+  private async mergeRuntimeStatusJson(sessionId: number, patch: unknown): Promise<string | null> {
+    const current = await this.readRuntimeStatusObject(sessionId);
+    if (patch == null || typeof patch !== 'object' || Array.isArray(patch)) {
+      return JSON.stringify(patch);
+    }
+    const merged: Record<string, unknown> = { ...current };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) delete merged[key];
+      else merged[key] = value;
+    }
+    return Object.keys(merged).length === 0 ? null : JSON.stringify(merged);
+  }
+
+  private async readRuntimeStatusObject(sessionId: number): Promise<Record<string, unknown>> {
+    const raw = (await this.sessionRepo.findById(sessionId))?.runtimeStatusJson;
+    if (raw == null || raw.trim() === '') return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 损坏的快照当空对象。
+    }
+    return {};
   }
 
   async updateContextAnchor(sessionId: number, lastPromptTokens: number, contextAnchorMsgId: number): Promise<void> {
@@ -2269,4 +2368,19 @@ function parseAttachmentDataUri(
   if (match == null) return null;
   const mime = typeof item.mime === 'string' && item.mime.trim() !== '' ? item.mime.trim() : match[1];
   return { mime, bytes: Buffer.from(match[2], 'base64') };
+}
+
+interface UserPreviewCandidate {
+  messageId: number;
+  createdAt: string | null;
+  sourceSessionId: number | null;
+  text: string;
+}
+
+/** 用户消息时间倒序；同一秒再按消息 id。没有时间的排在有时间的后面。 */
+function isNewerUserPreview(next: UserPreviewCandidate, current: UserPreviewCandidate): boolean {
+  const a = javaLocalDateTimeString(next.createdAt) ?? '';
+  const b = javaLocalDateTimeString(current.createdAt) ?? '';
+  if (a !== b) return a > b;
+  return next.messageId > current.messageId;
 }

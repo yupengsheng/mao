@@ -4,7 +4,7 @@
       暂无任务清单
     </div>
     <template v-else>
-      <div class="todo-summary">
+      <div v-if="!hideProgressBar" class="todo-summary">
         <span class="todo-progress-text">{{ completedCount }}/{{ todos.length }} 已完成</span>
         <div class="todo-progress-bar">
           <div class="todo-progress-fill" :style="{ width: progressPercent + '%' }"></div>
@@ -25,8 +25,8 @@
           class="todo-item"
           :class="`status-${item.status}`"
         >
-          <span class="todo-icon">
-            <el-icon v-if="item.status === 'completed'" :size="14" class="icon-done"><Select /></el-icon>
+          <span class="todo-icon" aria-hidden="true">
+            <el-icon v-if="item.status === 'completed'" :size="12" class="icon-done"><Select /></el-icon>
             <span v-else-if="item.status === 'in_progress'" class="icon-active"></span>
             <span v-else class="icon-pending"></span>
           </span>
@@ -45,6 +45,7 @@ import { focusScrollDelta } from '../../utils/todoScroll'
 
 const props = defineProps<{
   todos?: TodoItem[]
+  hideProgressBar?: boolean
 }>()
 
 const listEl = ref<HTMLElement | null>(null)
@@ -196,15 +197,17 @@ defineExpose({ revealFocus })
 }
 
 .todo-item {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  font-size: var(--aw-text-caption);
+  gap: 6px;
+  font-size: var(--aw-text-fine);
+  line-height: 1.48;
   color: var(--aw-ink-muted-80);
-  letter-spacing: -0.224px;
-  padding: 4px 6px;
-  border-radius: 4px;
-  transition: background 0.15s ease;
+  letter-spacing: var(--aw-tracking-body);
+  padding: 4.5px 8px 4.5px 9px;
+  border-radius: var(--aw-radius-sm);
+  transition: background-color 0.15s ease;
 }
 
 .todo-item:hover {
@@ -216,8 +219,8 @@ defineExpose({ revealFocus })
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   margin-top: 2px;
 }
 
@@ -226,17 +229,17 @@ defineExpose({ revealFocus })
 }
 
 .icon-active {
-  width: 10px;
-  height: 10px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: var(--aw-accent);
   animation: pulse 1.5s infinite ease-in-out;
 }
 
 .icon-pending {
-  width: 14px;
-  height: 14px;
-  border: 1.5px solid var(--aw-hairline);
+  width: 10.5px;
+  height: 10.5px;
+  border: 1.4px solid var(--aw-hairline);
   border-radius: 50%;
   display: inline-block;
 }
@@ -248,11 +251,20 @@ defineExpose({ revealFocus })
   overflow-wrap: anywhere;
 }
 
-/* in_progress: bold highlight + left accent */
+/* 进行中：淡主色底 + 左侧内嵌圆角细竖条，聚焦但不生硬 */
 .status-in_progress {
-  background: var(--aw-accent-bg, rgba(var(--aw-accent-rgb, 59, 130, 246), 0.08));
-  border-left: 3px solid var(--aw-accent);
-  padding-left: 8px;
+  background: var(--aw-primary-soft);
+}
+
+.status-in_progress::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--aw-accent);
 }
 
 .status-in_progress .todo-content {

@@ -88,6 +88,27 @@ describe('toAdminSessionVO', () => {
     expect(legacy.requestBytes).toBeNull();
     expect(toAdminSessionVO({ userId: 1 }, new Map(), new Map(), new Map()).requestBytes).toBeNull();
   });
+  it('透出 Agent 头像，没有 Agent 时不带该字段', () => {
+    const withAvatar = toAdminSessionVO(
+      { userId: 1, agentId: 3 },
+      new Map(),
+      new Map([[3, { name: '梁子', avatarUrl: '/uploads/a.png' }]]),
+      new Map(),
+    );
+    expect(withAvatar.agentName).toBe('梁子');
+    expect(withAvatar.agentAvatarUrl).toBe('/uploads/a.png');
+
+    const noPhoto = toAdminSessionVO(
+      { userId: 1, agentId: 3 },
+      new Map(),
+      new Map([[3, { name: '梁子', avatarUrl: null }]]),
+      new Map(),
+    );
+    expect(noPhoto.agentAvatarUrl).toBeNull();
+
+    expect(toAdminSessionVO({ userId: 1 }, new Map(), new Map(), new Map()).agentAvatarUrl).toBeUndefined();
+  });
+
   it('FAILED 会话透出失败原因，非失败态与坏快照均为 null', () => {
     const failed = toAdminSessionVO(
       {

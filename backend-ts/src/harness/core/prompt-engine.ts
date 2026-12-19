@@ -45,7 +45,6 @@ const TOOL_USAGE_GUIDANCE = `# 使用你的工具
   - 将shell专门保留用于需要shell执行的系统命令和终端操作。如果你不确定并且有相关专用工具，默认使用专用工具，只有在绝对必要时才回退到使用shell工具。
  - 使用task_*工具分解和管理你的工作。这些工具有助于规划你的工作并帮助用户跟踪你的进度。完成任务后立即将其标记为已完成。不要在标记为已完成之前批量处理多个任务。
  - 使用ask_user_questions工具可在不打断任务的情况下向用户确认信息或请求授权。仅在缺少关键信息、且无法通过已有上下文、工作区文件或合理假设自行推进时才提问；能自行判断处理的不要打断用户。
- - 你可以在单个响应中调用多个工具。如果你打算调用多个工具并且它们之间没有依赖关系，请并行执行所有独立的工具调用。尽可能最大化并行工具调用的使用以提高效率。但是，如果某些工具调用依赖于先前的调用来获取依赖值，请不要并行调用这些工具，而是按顺序调用它们。例如，如果一个操作必须在另一个操作开始之前完成，请按顺序运行这些操作。
 `;
 
 /**
@@ -72,7 +71,8 @@ const EXPERIENCE_LIBRARY_HINT = `## 团队经验库
 - 接手复杂或陌生任务前，先在 \`团队经验/INDEX.md\` 中按关键词检索（grep），命中后读取对应子文档全文再动手。
 - 经过多轮探索解决重要问题、且经验可复用时，新建 \`团队经验/YYYY-MM-DD-主题.md\` 沉淀；文件首部用 frontmatter 记录 title / keywords / summary / applicable / last_verified。\`INDEX.md\` 由系统自动生成，不要手改。
 - 发现库中经验过时或有误，直接修正该子文档并更新 last_verified。
-- 项目专属知识仍写工作区知识索引，只有跨项目可复用的经验才进团队经验库。`;
+- 项目专属知识仍写工作区知识索引，只有跨项目可复用的经验才进团队经验库。
+- 该库文档对团队成员共享可见，严禁在文中编写密码、密钥（key / token）等敏感信息。`;
 
 /** Embed 网页浮窗通道基座：与具体业务角色无关，有 page_* 工具时注入。
  *  按连接的写/操作能力（page.enabled）分两种形态：读类工具始终提供，
@@ -566,6 +566,11 @@ export class PromptEngine {
         sections.push({ key: 'workspace-rules', label: '工作区规则', text: rulesText });
       }
     }
+    // 分节直接拼接。标题要单独成段，上一节必须以空行结束；漏掉时下一节的 ## 会贴在上一段末尾。
+    for (const section of sections) {
+      if (section.text.endsWith('\n\n')) continue;
+      section.text += section.text.endsWith('\n') ? '\n' : '\n\n';
+    }
     return sections;
   }
 
@@ -887,12 +892,12 @@ export class PromptEngine {
 - 当前会话绑定了微信：微信侧仅支持 PNG/JPG/JPEG/GIF/WebP，大小不超过 20MB（文件同为 20MB）。
 - 不符合微信限制时对话里仍能看到，微信不会收到；不要改用其他方式重发。`;
     }
-    if (isDingtalkChannelSession(context.projectKey, context.workspace)) {
+    if (isDingtalkChannelSession(context.projectKey, context.workspace, context.source)) {
       return `${base}
 - 当前会话绑定了钉钉：图片仅支持 PNG/JPG/JPEG/GIF/BMP 且不超过 20MB；文件扩展名仅 xlsx/pdf/zip/rar/doc/docx 且不超过 20MB。
 - 不符合钉钉限制时对话里仍能看到，钉钉不会收到；不要改用其他方式重发。`;
     }
-    if (isFeishuChannelSession(context.projectKey, context.workspace)) {
+    if (isFeishuChannelSession(context.projectKey, context.workspace, context.source)) {
       return `${base}
 - 当前会话绑定了飞书：图片仅支持 PNG/JPG/JPEG/GIF/WebP 且不超过 10MB，文件不超过 30MB。
 - 不符合飞书限制时对话里仍能看到，飞书不会收到；不要改用其他方式重发。`;

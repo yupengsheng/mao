@@ -17,9 +17,10 @@ function row(): DingtalkPendingBindingMessage {
   };
 }
 
-function setup(options: { existingOwner?: number | null; replayFails?: boolean; disabled?: boolean; missingUnion?: boolean } = {}) {
+function setup(options: { existingOwner?: number | null; replayFails?: boolean; disabled?: boolean; missingUnion?: boolean; missingUserid?: boolean } = {}) {
   const pendingRow = row();
   if (options.missingUnion === true) pendingRow.event.senderUnionId = null;
+  if (options.missingUserid === true) pendingRow.event.senderUserid = null;
   const pending = {
     findByState: vi.fn(async () => pendingRow),
     claim: vi.fn(async () => ({ ...pendingRow, status: 'CLAIMED' })),
@@ -77,8 +78,15 @@ describe('钉钉密码绑定路由', () => {
     expect(replayPending).not.toHaveBeenCalled();
   });
 
-  it('缺少 senderUnionId 时拒绝绑定且不补投', async () => {
-    const { app, auth, repository, replayPending, pending } = setup({ missingUnion: true });
+  it('缺少 senderUnionId 时回退 senderUserid 完成绑定并补投', async () => {
+    const { app, auth, repository, replayPending } = setup({ missingUnion: true });
+    const response = await app.inject({ method: 'POST', url: '/v1/dingtalk/binding/complete', payload: { state: 'st-1' }, headers: auth });
+    expect(response.json().data.status).toBe('success');
+    expect(repository.bind).toHaveBeenCalledWith(USER_ID, 'staff-1', 'staff-1');
+    expect(replayPending).toHaveBeenCalled();
+  });
+  it('senderUnionId 与 senderUserid 都缺失时拒绝绑定且不补投', async () => {
+    const { app, auth, repository, replayPending, pending } = setup({ missingUnion: true, missingUserid: true });
     const response = await app.inject({ method: 'POST', url: '/v1/dingtalk/binding/complete', payload: { state: 'st-1' }, headers: auth });
     expect(response.json().data.status).toBe('failed');
     expect(response.json().data.message).toContain('未能识别');
