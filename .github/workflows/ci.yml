@@ -39,6 +39,9 @@ jobs:
         working-directory: backend-ts
         run: npm ci
 
+      - name: Test backend deployment preflight
+        run: bash scripts/tests/release-staging.sh
+
       - name: Build backend-ts
         working-directory: backend-ts
         run: npm run build
@@ -317,29 +320,24 @@ jobs:
       - name: 部署后健康检查
         run: |
           set -euo pipefail
-          # 蓝绿端口会切换，两个都探一遍；后端启动要数秒，最多等 60 秒
+          # 只检查蓝绿切流后的活跃端口，旧实例正常不代表新版本部署成功。
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
             ubuntu@43.142.86.132 '
               set -e
-              for port in 9080 9081; do
-                code=$(curl -fsS -o /dev/null -w "%{http_code}" \
+              port=$(tr -d "[:space:]" < /opt/mao-data/runtime/active-backend-port)
+              case "$port" in
+                9080|9081) ;;
+                *) echo "无效的活跃后端端口：${port}" >&2; exit 1 ;;
+              esac
+              for _ in $(seq 1 30); do
+                code=$(curl --max-time 3 -fsS -o /dev/null -w "%{http_code}" \
                   "http://127.0.0.1:${port}/api/v1/health" 2>/dev/null || true)
                 if [ "$code" = "200" ]; then
-                  echo "后端健康检查通过：端口 ${port} /api/v1/health -> 200"
+                  echo "后端健康检查通过：活跃端口 ${port} /api/v1/health -> 200"
                   exit 0
                 fi
-              done
-              for _ in $(seq 1 30); do
-                for port in 9080 9081; do
-                  code=$(curl -fsS -o /dev/null -w "%{http_code}" \
-                    "http://127.0.0.1:${port}/api/v1/health" 2>/dev/null || true)
-                  if [ "$code" = "200" ]; then
-                    echo "后端健康检查通过：端口 ${port} /api/v1/health -> 200"
-                    exit 0
-                  fi
-                done
                 sleep 2
               done
-              echo "后端健康检查失败：9080 / 9081 的 /api/v1/health 均未返回 200" >&2
+              echo "后端健康检查失败：活跃端口 ${port} /api/v1/health 未返回 200" >&2
               exit 1
             '

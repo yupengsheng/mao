@@ -7,7 +7,7 @@ import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fastifyLoggerOptions, redactCredentialQuery } from './common/structured-logger.js';
 import { sendJson, sendOk, handleError } from './common/http-error.js';
 import { loadConfig, type AppConfig } from './config/app-config.js';
@@ -233,6 +233,7 @@ import {
   dataUriOf,
 } from './feishu-media.js';
 import { createPlatformQueueRelay, expandHome, parseSqlTimeMs, resolveSendDir, resolveShareDir, runtimeSessionCleanup } from './app-utils.js';
+import { resolveReleasePaths } from './config/release-paths.js';
 import { registerAllRoutes } from './app-routes.js';
 import { registerAppHooks } from './app-hooks.js';
 import { assembleContainerRuntime } from './app-container-runtime.js';
@@ -331,7 +332,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     delegator: async (request: FastifyRequest) => corsForRequest(request, ssoExchangePath, bootstrapSettings),
   });
   await app.register(multipart, { limits: { fileSize: multipartLimitMb * 1024 * 1024, files: 500 } });
-  const uploadDir = resolve(expandHome(cfg.app.file.uploadDir));
+  const { uploadDir, stagingDir: releaseStagingDir } = resolveReleasePaths(cfg.app.file.uploadDir);
   mkdirSync(uploadDir, { recursive: true });
   // 发送附件快照根：与 uploadDir 平级，不挂进 Nginx、不进容器挂载清单。
   // resolveSendDir 对「落在 uploadDir 之内」启动即拒——那种配置会让本该鉴权下载的
@@ -758,7 +759,6 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   // send-files/，下载由服务端代读。
   // 客户端发布暂存区（管理后台 / mao-cli 两阶段上传）：与 uploadDir 平级，
   // 绝不挂进 /uploads/ 静态树（jwt-hook 对整树免鉴权），半成品不可被公开下载。
-  const releaseStagingDir = resolve(join(dirname(uploadDir), 'releases-staging'));
   const releaseService = new ReleaseService(join(uploadDir, 'releases'), releaseStagingDir);
   const sendFileService = new SendFileService(
     new SendFileEntityRepository(db),

@@ -1,6 +1,7 @@
 ## 1.0.60 (2026-12-19)
 
 ### 后端
+- **修复生产部署启动失败**：客户端发布暂存目录缺失且运行用户无权创建时，部署脚本按实际上传路径仅初始化私有 `releases-staging` 目录，并校验运行用户权限；避免新后端因 `EACCES` 退出。自动部署改为后端蓝绿切流成功后再发布桌面端和管理后台，健康检查只检查活跃端口，避免前端已升级、后端仍为旧版本。新增部署权限回归测试。
 - **新增云端任务智能审批（默认关闭）**：CLOUD 任务的可审批工具调用（shell.exec / write_stdin、MCP 实际调用、浏览器 page_* 等）在执行前由管理员选定的决策模型评分，危险评分达到阈值（默认 80）即拒绝本次调用并提示改用安全方案；只读文件工具、文件写入、shell 轮询动作、等待协调型工具免审。评分失败 / 熔断（连续失败 3 次熔断 60 秒）/ 模型不可用时放行并告警，原有权限与黑名单限制不变；同执行内与已被拒调用完全一致的重试不再重复评分。实际 Jev 请求记 `llm_call`（场景：云端审批评估 / 云端审批测试）。
 - **云端审批配置接口与用户三态**：新增 `GET/PUT /v1/cloud-approval/policy`（settings:read/write）、`GET /v1/cloud-approval/default-criteria`、`POST /v1/cloud-approval/test`（内置 12 案例批测，用草稿评分，不执行工具）、用户三态 `GET/PUT /v1/users/:id/cloud-approval`（user:read/write）；通用 settings PUT 与专用接口走同一校验，仍有强制开启用户时不可清空决策模型。
 - **迁移 V244**：`user.cloud_approval_mode`（INHERIT/FORCE_ON/FORCE_OFF，默认跟随全局）与 `system_setting` 键 `cloudApproval.policy`。全局与用户默认均关闭，升级后行为不变。被云端审批策略选中的 decision 模型拒绝删除 / 停用 / 改类型。

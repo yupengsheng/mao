@@ -7,9 +7,10 @@
 # 构建产物留在服务器本地，避免 CI 与线上工具链版本不一致。
 #
 # 顺序不可调换（DEPLOY.md）：
-#   1) deploy-desktop.sh  构建 desktop/dist（Nginx root 直接指向该目录）
-#   2) deploy-admin.sh    构建 admin/dist 并 rsync 到 /opt/mao/admin/dist
-#   3) restart-backend.sh 构建后端 + 对齐 mao-runtime 镜像 + 蓝绿重启
+#   1) restart-backend.sh 构建后端 + 对齐 mao-runtime 镜像 + 蓝绿重启
+#   2) deploy-desktop.sh  构建 desktop/dist（Nginx root 直接指向该目录）
+#   3) deploy-admin.sh    构建 admin/dist 并 rsync 到 /opt/mao/admin/dist
+# 后端先成功切流再发布前端，避免启动失败时留下新前端调用旧后端的接口 404。
 # 先 desktop 后 admin：管理后台浮窗助手的 Embed SDK 产物由 desktop 部署提供，反序则浮窗不出现。
 #
 # 用法（在服务器上执行）：
@@ -251,15 +252,24 @@ else
   echo "==> 依赖清单与 node_modules 均无变化，跳过 npm ci"
 fi
 
-# ---- 部署三端 ----
+# ---- 部署三端：后端就绪后再发布依赖新 API 的前端 ----
+# 新增私有数据目录在构建和切流前准备，避免权限问题直到新进程启动才暴露。
+# 与 bg_deploy 一致，先读取 .env 中可能配置的后端运行用户。
+(
+  set -a
+  source "$ROOT_DIR/backend-ts/.env"
+  set +a
+  bg_prepare_release_staging "$ROOT_DIR/backend-ts"
+) || exit 1
+
+echo "==> 部署 backend-ts（构建 + 对齐运行时镜像 + 蓝绿重启）..."
+bash "$ROOT_DIR/scripts/restart-backend.sh"
+
 echo "==> 部署 desktop（构建 desktop/dist）..."
 bash "$ROOT_DIR/scripts/deploy-desktop.sh"
 
 echo "==> 部署 admin（构建并同步 /opt/mao/admin/dist）..."
 bash "$ROOT_DIR/scripts/deploy-admin.sh"
-
-echo "==> 部署 backend-ts（构建 + 对齐运行时镜像 + 蓝绿重启）..."
-bash "$ROOT_DIR/scripts/restart-backend.sh"
 
 # 记录本次部署的提交，供下次部署比对依赖变化
 echo "$HEAD_SHA" > "$MARKER"

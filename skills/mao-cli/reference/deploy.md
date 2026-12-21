@@ -189,6 +189,15 @@ sudo -n -u mao test -r /opt/mao/backend-ts/.env
 
 如运行用户不是 `mao`，可在 `backend-ts/.env` 设置 `MAO_BACKEND_RUN_USER=<用户名>`；部署账号仍需可免密切换到该用户。部署脚本以 `0022` umask 构建，并在启动前检查运行用户能否读取 `dist/main.js`、进入 `node_modules`；历史产物权限过严时会自动补 `a+rX`。生产启动只执行 `node dist/main.js`，不会静默回退到 `tsx`。启动失败会输出 `backend-ts-<port>.log` 尾部并非零退出，不会把旧实例的 200 当成新实例健康。
 
+客户端发布的私有暂存区默认是 `FILE_UPLOAD_DIR` 的兄弟目录（生产为 `/opt/mao-data/releases-staging`）。蓝绿脚本会按实际运行用户的配置解析路径，在启动前检查该目录；缺失时优先由运行用户创建，父目录不可写时通过免密 sudo 仅创建该目录（属主为运行用户，权限 `0700`）。已存在但不可读写的目录会明确报错，不递归修改数据目录权限。旧部署遇到 `EACCES: permission denied, mkdir '/opt/mao-data/releases-staging'`，可在确认路径为真实目录且没有符号链接后修复：
+
+```bash
+sudo install -d -m 0700 -o mao -g mao /opt/mao-data/releases-staging
+sudo -u mao test -w /opt/mao-data/releases-staging
+```
+
+暂存区不得挂入公开 `/uploads/` 或配置 Nginx alias；非默认上传路径按其实际兄弟目录处理。
+
 蓝绿切流要求 `/etc/nginx/sites-enabled/` 中所有 `/api/`、`/api/ws/` location 都引用 upstream，不能硬编码 `127.0.0.1:9080` 或 `localhost:9080`。`restart.sh` 只更新 `/etc/nginx/conf.d/mao-upstream.conf`，验证方式见下节。
 
 验证：
@@ -453,8 +462,8 @@ sudo -n -u mao test -r /opt/mao/backend-ts/.env
   - SSH 启用 `BatchMode` + `StrictHostKeyChecking`，并用 `ssh-keyscan` 预置目标主机指纹。
 - **依赖安装**：用 `/opt/mao/.last-deployed-sha` 记录上次部署的提交，只在该区间内 `package.json` / `package-lock.json` 变化或 `node_modules` 缺失时才跑 `npm ci`，避免每次部署都重装（该标记文件已加入 `.gitignore`，不会影响工作区干净度判断）。
 - **desktop 依赖安装**：自动部署在服务器上只构建 `desktop/dist`，因此 desktop 依赖使用 `npm ci --ignore-scripts`，跳过 Electron 二进制下载脚本；Electron 安装包仍由本地或 CI 的 `npm run dist` 构建。
-- **部署顺序**：desktop → admin → backend-ts，与人工部署一致。**desktop 必须在 admin 之前**，管理后台浮窗助手的 Embed SDK 产物由 desktop 部署提供，反序则浮窗不出现。
-- **健康检查**：部署后轮询 `9080` / `9081` 的 `/api/v1/health`，最多等 60 秒，未返回 200 则任务失败。
+- **部署顺序**：backend-ts → desktop → admin。后端构建、镜像对齐和蓝绿切流成功后才发布前端，避免后端启动失败时新前端请求旧接口。**desktop 必须在 admin 之前**，管理后台浮窗助手的 Embed SDK 产物由 desktop 部署提供，反序则浮窗不出现。
+- **健康检查**：部署后仅检查 `active-backend-port` 记录的活跃实例 `/api/v1/health`（9080 或 9081），不接受另一端口的旧实例返回 200 作为成功依据。
 - **手动重跑**：`Actions → CI → Deploy to 43.142.86.132 → Run workflow`（环境需选 `production`）。若只想在线上重跑而不重新拉取，可手工执行 `bash /opt/mao/scripts/remote-deploy.sh --no-pull`。
 
 ## 七、Electron（可选）

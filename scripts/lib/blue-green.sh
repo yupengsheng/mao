@@ -205,6 +205,103 @@ bg_validate_backend_runtime() {
   fi
 }
 
+# Build the same shell/user/HOME/cwd/env for preflight and for the real launch.
+bg_backend_command() {
+  local -n argv="$1"
+  local run_user="$2" app_dir="$3" port="$4"
+  shift 4
+  argv=()
+  if [ "$run_user" != "$(id -un)" ]; then
+    argv=(sudo -n -H -u "$run_user")
+  fi
+  argv+=(bash -c '
+    umask 0027
+    cd -- "$1" || exit 1
+    set -a
+    . ./.env >&2 || exit 1
+    set +a
+    export MAO_TS_PORT="$2"
+    shift 2
+    exec "$@"
+  ' _ "$app_dir" "$port" "$@")
+}
+
+# Can run after npm ci and before tsc; only app-config and its YAML dependency
+# are loaded, never dist or the backend entry point.
+bg_prepare_release_staging() {
+  local app_dir="$1" port="${2:-$MAO_BLUE_GREEN_PORT_A}"
+  local run_user owner paths upload parent staging stage_name public_path configured_parent
+  local -a resolve_cmd as_user=()
+  run_user="$(bg_backend_run_user)"
+  owner="$(id -u "$run_user"):$(id -g "$run_user")" || return 1
+  if [ "$run_user" != "$(id -un)" ]; then
+    as_user=(sudo -n -H -u "$run_user")
+  fi
+  bg_backend_command resolve_cmd "$run_user" "$app_dir" "$port" \
+    node --disable-warning=ExperimentalWarning --experimental-strip-types --input-type=module -e '
+      import { loadConfig } from "./src/config/app-config.ts";
+      import { resolveReleasePaths } from "./src/config/release-paths.ts";
+      const { uploadDir, stagingDir } = resolveReleasePaths(loadConfig().app.file.uploadDir);
+      process.stdout.write(`${uploadDir}\n${stagingDir}\n`);
+    '
+  if ! paths="$("${resolve_cmd[@]}")" || [[ "$paths" != *$'\n'* ]]; then
+    echo "错误：无法以 ${run_user} 解析 FILE_UPLOAD_DIR；请检查 .env、MAO_CONFIG_FILE 和 Node 22（先在 backend-ts 执行 npm ci）。" >&2
+    return 1
+  fi
+  upload="${paths%%$'\n'*}"
+  staging="${paths#*$'\n'}"
+  stage_name="${staging##*/}"
+  configured_parent="$(dirname -- "$staging")"
+  # Fresh installs may not have created the upload parent yet. Only the backend
+  # user may create that parent; privileged fallback is limited to staging itself.
+  if ! "${as_user[@]}" test -e "$configured_parent"; then
+    "${as_user[@]}" mkdir -p -- "$configured_parent" || return 1
+  fi
+  if ! IFS= read -r -d '' parent < <("${as_user[@]}" realpath -ez -- "$configured_parent") \
+    || ! "${as_user[@]}" test -d "$configured_parent" \
+    || ! "${as_user[@]}" test -x "$configured_parent"; then
+    printf '错误：运行用户 %s 无法进入 staging 父目录。请创建配置指定的父目录或修正其遍历权限，先检查：namei -l -- %q\n' "$run_user" "$staging" >&2
+    return 1
+  fi
+  staging="${parent%/}/$stage_name"
+  if { "${as_user[@]}" test -e "$upload" || "${as_user[@]}" test -L "$upload"; } \
+    && ! "${as_user[@]}" test -d "$upload"; then
+    printf '错误：FILE_UPLOAD_DIR 不是有效目录。请修正配置，先检查：namei -l -- %q\n' "$upload" >&2
+    return 1
+  fi
+  # Follow a configured uploads alias only to verify that staging stays outside
+  # its public tree. Never use the uploads target to derive the staging location.
+  if ! public_path="$("${as_user[@]}" realpath -m -- "$upload")" \
+    || [[ "$public_path" == / || "$public_path" == "$staging" || "$staging" == "$public_path/"* || "$public_path" == "$staging/"* ]] \
+    || "${as_user[@]}" test -L "$staging"; then
+    printf '错误：release staging 路径不安全（与公开 uploads 重叠或为符号链接）。请检查：namei -l -- %q %q\n' "$upload" "$staging" >&2
+    return 1
+  fi
+
+  if ! "${as_user[@]}" test -e "$staging"; then
+    if "${as_user[@]}" test -w "$parent"; then
+      "${as_user[@]}" mkdir -m 0700 -- "$staging" || true
+    else
+      # Anchor the privileged operation to the canonical parent; mkdir (without
+      # -p) must succeed before chown, so an existing path is never adopted.
+      bg_as_root bash -c '
+        cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit 1
+        mkdir -m 0700 -- "$2" && chown --no-dereference -- "$3" "$2"
+      ' _ "$parent" "$stage_name" "$owner" || true
+    fi
+  fi
+
+  if "${as_user[@]}" test -L "$staging" || ! "${as_user[@]}" test -d "$staging" \
+    || ! "${as_user[@]}" test -r "$staging" || ! "${as_user[@]}" test -w "$staging" \
+    || ! "${as_user[@]}" test -x "$staging"; then
+    printf '错误：运行用户 %s 无法读写/遍历私有 release staging：%q\n' "$run_user" "$staging" >&2
+    printf '     请检查：namei -l -- %q\n' "$staging" >&2
+    printf '     若目录不存在：sudo install -d -m 0700 -o %q -g %q -- %q\n' "${owner%:*}" "${owner#*:}" "$staging" >&2
+    printf '     若是已有的真实 staging 目录，请人工确认后仅修正该目录：sudo chown --no-dereference %q -- %q && sudo chmod u+rwx -- %q\n' "$owner" "$staging" "$staging" >&2
+    return 1
+  fi
+}
+
 # 构建由部署用户完成，后端却以独立用户运行。若部署用户的 umask 是 077，
 # dist/node_modules 会变成 700/600，运行用户看不到构建产物，旧脚本甚至会
 # 静默回退到 npx tsx 并因缺少依赖退出。启动前必须显式校验，历史产物则一次性
@@ -359,7 +456,6 @@ bg_start_port() {
   local port="$2"
   local log_dir="$3"
   local log_file="${log_dir}/backend-ts-${port}.log"
-  local env_file="${app_dir}/.env"
   local pid_file
   pid_file="$(bg_pid_file_for_port "$app_dir" "$port")"
 
@@ -377,23 +473,19 @@ bg_start_port() {
     fi
   fi
 
-  local run_user current_user
+  local run_user
   bg_validate_backend_runtime "$app_dir" || return 1
   run_user="$(bg_backend_run_user)"
-  current_user="$(id -un)"
   bg_prepare_backend_artifacts "$app_dir" || return 1
+  bg_prepare_release_staging "$app_dir" "$port" || return 1
 
   echo "Starting mao-server-ts on port ${port} as ${run_user}..."
   bg_rotate_log "$log_file"
   mkdir -p "$log_dir"
-  local entry_script='exec node dist/main.js'
-  local launch_cmd=(bash -c "umask 0027; cd \"\$1\" || exit 1; set -a; if [ -f \"\$2\" ]; then . \"\$2\"; fi; set +a; export MAO_TS_PORT=\"\$3\"; ${entry_script}" _ "$app_dir" "$env_file" "$port")
+  local -a launch_cmd
+  bg_backend_command launch_cmd "$run_user" "$app_dir" "$port" node dist/main.js
   local launcher_pid
-  if [ "$run_user" = "$current_user" ]; then
-    setsid nohup "${launch_cmd[@]}" >> "$log_file" 2>&1 </dev/null &
-  else
-    setsid nohup sudo -n -H -u "$run_user" "${launch_cmd[@]}" >> "$log_file" 2>&1 </dev/null &
-  fi
+  setsid nohup "${launch_cmd[@]}" >> "$log_file" 2>&1 </dev/null &
   launcher_pid=$!
   echo "$launcher_pid" > "$pid_file"
   disown 2>/dev/null || true
