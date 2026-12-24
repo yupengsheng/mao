@@ -1,11 +1,22 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
-import type { InboxItem, InboxKind, InboxListResult, InboxPreference, InboxSource, BrowserReplayListItem, BrowserReplayListResult, ReplaySummary, ReplayTimeline, NotificationChannel, Result, TaskNotificationPreference } from '@mao/contracts'
+import type { InboxItem, InboxKind, InboxListResult, InboxPreference, InboxSource, BrowserReplayListItem, BrowserReplayListResult, ReplaySummary, ReplayTimeline, NotificationChannel, Result, TaskNotificationPreference, SessionFilterMatch, SessionSearchLimits } from '@mao/contracts'
+
+// axios 自定义 config 字段（OD-12）：skipErrorToast / skipBusinessCodes 是本文件
+// 拦截器的内部约定，模块增强一次声明后全站无需再 cast。
+declare module 'axios' {
+  export interface AxiosRequestConfig {
+    skipErrorToast?: boolean;
+    skipBusinessCodes?: number[];
+  }
+}
+
 import { redirectToLogin } from '../utils/login-redirect'
 import { useAuthStore } from '../stores/auth'
 import { getRefreshToken, getToken, setTokens } from '../utils/auth-storage'
 import type { MessageSearchResult } from '../types/chat'
 import type { WorkspaceOverviewResult, WorkspaceReference } from '../types/workspace-overview'
+import type { Session } from '../stores/session/types'
 
 /** 强制下线：动态引入 router（避免模块加载期创建路由，破坏 Node 环境单测）。 */
 async function forceRelogin(): Promise<void> {
@@ -334,7 +345,7 @@ export async function testMyMcpServer(id: number): Promise<McpToolItem[]> {
 export interface SessionSearchParams {
   /** 起始日期（YYYY-MM-DD），与 dateTo 共同必填。 */
   dateFrom: string
-  /** 结束日期（YYYY-MM-DD），含首尾最多 7 个自然日。 */
+  /** 结束日期（YYYY-MM-DD），与 dateFrom 含首尾，跨度上限取系统设置「会话搜索」（缺省 90 个自然日）。 */
   dateTo: string
   agentId?: number | null
   sessionType?: 'NORMAL' | 'SIDE_TASK' | null
@@ -356,6 +367,40 @@ export async function searchSessions(keyword: string, options: SessionSearchPara
     skipErrorToast: true
   } as any)
   return data ?? { items: [], truncated: false }
+}
+
+export type { SessionFilterMatch, SessionSearchLimits }
+
+/** 当前生效的会话搜索阈值（系统设置「会话搜索」）；取不到时由调用方回落缺省值。 */
+export async function fetchSessionSearchLimits(): Promise<SessionSearchLimits> {
+  const { data } = await api.get('/sessions/search-limits', { skipErrorToast: true })
+  return data
+}
+
+export interface SessionFilterResult {
+  /** 命中的主会话（含已归档），按最近活跃倒序 */
+  items: Session[]
+  /** 会话 id → 匹配信息 */
+  matches: Record<string, SessionFilterMatch>
+  /** 正文没扫完（超出扫描上限或超时）：结果可能不全 */
+  partial: boolean
+  /** 本次正文扫描实际覆盖的会话数 */
+  scannedSessions: number
+}
+
+/** 左侧任务列表过滤：标题或用户消息正文命中关键词的主会话。groupKey 为空 = 全部工作区。 */
+export async function filterSessions(
+  keyword: string,
+  options: { groupKey?: string | null; signal?: AbortSignal } = {},
+): Promise<SessionFilterResult> {
+  const params: Record<string, unknown> = { keyword }
+  if (options.groupKey) params.groupKey = options.groupKey
+  const { data } = await api.get('/sessions/filter', {
+    params,
+    signal: options.signal,
+    skipErrorToast: true,
+  })
+  return data ?? { items: [], matches: {}, partial: false, scannedSessions: 0 }
 }
 
 // ─── 站内收件箱 ───
@@ -1015,7 +1060,7 @@ export async function fetchMyUsageTrends(
   return data
 }
 
-/** 我的调用明细（分页；场景 / 模型 / 成败筛选，后端 /v1/llm-calls/me 均已支持）。 */
+/** 我的调用明细（分页；场景 / 模型 / 成败 / 会话筛选，后端 /v1/llm-calls/me 均已支持）。 */
 export async function fetchMyLlmCalls(params: {
   page?: number
   size?: number
@@ -1024,6 +1069,8 @@ export async function fetchMyLlmCalls(params: {
   success?: boolean
   /** 取消筛选（第三态）：true = 只要取消，false = 排除取消 */
   cancelled?: boolean
+  /** 会话筛选：正整数会话 ID，后端按 JWT 当前用户 + session_id 过滤 */
+  sessionId?: number
 }): Promise<{ records: MyLlmCallRecord[]; total: number; page: number; size: number }> {
   const { data } = await api.get('/llm-calls/me', { params })
   return data
@@ -1042,8 +1089,8 @@ export async function fetchMyBudgets(): Promise<MyBudgetsVO> {
 
 // ── 信号哨兵（/v1/signal-watchers）─────────────────────────────────────────
 
-export type { SignalCompareMode, SignalTriggerMode, SignalWatcherStatus, SignalProbeType } from '@mao/contracts'
-import type { SignalCompareMode, SignalTriggerMode, SignalWatcherStatus, SignalProbeType } from '@mao/contracts'
+export type { SignalCompareMode, SignalTriggerMode, SignalBusyMode, SignalWatcherStatus, SignalProbeType } from '@mao/contracts'
+import type { SignalBusyMode, SignalCompareMode, SignalTriggerMode, SignalWatcherStatus, SignalProbeType } from '@mao/contracts'
 
 export interface SignalWatcherView {
   id: number
@@ -1068,10 +1115,14 @@ export interface SignalWatcherView {
   status: SignalWatcherStatus
   /** 触发方式：NEW_SESSION=每次新建会话，REUSE_SESSION=复用自己的会话，SPECIFIED_SESSION=指定执行会话。 */
   triggerMode: SignalTriggerMode
+  /** 忙时行为（V244）：QUEUE=排队（默认），INTERRUPT=插队纠偏；NEW_SESSION 恒为 QUEUE。 */
+  busyMode: SignalBusyMode
   /** REUSE_SESSION 模式当前复用的会话 id（只读；指针由系统维护，不接受提交）。 */
   reuseSessionId: number | null
   /** SPECIFIED_SESSION 模式的执行会话 id（只读；保存时服务端已校验归属）。 */
   specifiedSessionId: number | null
+  /** 连续失败自动停用阈值（V243）：null=关闭（永不自动停用）。 */
+  autoPauseThreshold: number | null
   lastValueHash: string | null
   /** 上次判定内容片段（失败不覆盖它）。 */
   lastValueSnippet: string | null
@@ -1144,10 +1195,20 @@ export interface SignalWatcherInput {
   /** 触发方式；缺省 = NEW_SESSION（保持现状语义）。 */
   triggerMode?: SignalTriggerMode
   /**
+   * 忙时行为（V244）：QUEUE=排队（默认），INTERRUPT=插队纠偏（仅 REUSE_SESSION /
+   * SPECIFIED_SESSION 可配；NEW_SESSION 提交 INTERRUPT 会被服务端拒绝）。
+   */
+  busyMode?: SignalBusyMode
+  /**
    * 指定执行会话 id（仅 SPECIFIED_SESSION 模式下发）：省略该键 = 服务端保留原值，
    * `null` = 清空。非指定模式不下发（服务端单侧归空清列）。
    */
   specifiedSessionId?: number | null
+  /**
+   * 连续失败自动停用阈值（V243，1~100）：省略该键 = 服务端保留原值，
+   * `null` = 关闭（永不自动停用）。新建缺省 = 关闭。
+   */
+  autoPauseThreshold?: number | null
   /**
    * 复制源哨兵 id（仅新建生效）：敏感请求头与请求体由后端从源行解密继承，
    * 前端不下发明文。reuseSessionId 刻意不在入参里——指针系统维护。
@@ -1208,6 +1269,58 @@ export async function listScheduledTasks(params?: { sessionId?: number }): Promi
     return list.filter((t) => Number(t.sessionId) === params.sessionId)
   }
   return list
+}
+
+/** 新建定时任务请求体：归属取 JWT，agentId 由所选会话推导，不接收 status。 */
+export interface ScheduledTaskCreatePayload {
+  sessionId: number
+  name: string
+  prompt: string
+  cronExpression: string
+  once?: boolean
+  retryMax?: number
+  retryIntervalMinutes?: number
+  missedPolicy?: 'RUN_ONCE' | 'SKIP'
+}
+
+/** 新建定时任务：POST /scheduled-tasks，返回新任务（与列表行同形）。 */
+export async function createScheduledTask(payload: ScheduledTaskCreatePayload): Promise<SessionScheduledTaskView> {
+  const { data } = await api.post('/scheduled-tasks', payload)
+  return data
+}
+
+/** 新建对话框的执行会话选项：GET /sessions?keyword=，默认仅返回本人 ACTIVE 主会话。 */
+export interface ScheduledTaskSessionOption {
+  id: number
+  title: string
+  agentId: number | null
+  agentName: string | null
+  executionMode: string | null
+}
+
+export async function listScheduledTaskSessionOptions(keyword?: string): Promise<ScheduledTaskSessionOption[]> {
+  const { data } = await api.get('/sessions', {
+    params: keyword != null && keyword.trim() !== '' ? { keyword: keyword.trim() } : undefined,
+    skipErrorToast: true,
+  })
+  // GET /v1/sessions 返回 SessionVO[]（Result 已被拦截器解包，{ data } 即数组）。
+  const list = (Array.isArray(data) ? data : []) as Array<{
+    id?: number | null
+    title?: string | null
+    sessionType?: string | null
+    agentId?: number | null
+    agentName?: string | null
+    executionMode?: string | null
+  }>
+  return list
+    .filter((s) => (s.sessionType ?? 'NORMAL') === 'NORMAL' && s.agentId != null)
+    .map((s) => ({
+      id: Number(s.id),
+      title: String(s.title ?? '').trim() || '未命名会话',
+      agentId: Number(s.agentId),
+      agentName: s.agentName ?? null,
+      executionMode: s.executionMode ?? null,
+    }))
 }
 
 export async function setScheduledTaskStatus(id: number, status: 'ACTIVE' | 'PAUSED'): Promise<SessionScheduledTaskView> {

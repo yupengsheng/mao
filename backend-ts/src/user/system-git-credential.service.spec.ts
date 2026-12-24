@@ -61,4 +61,20 @@ describe('SystemGitCredentialService', () => {
     expect(await codeOf(() => service.update(1, 'token'))).toBe(ErrorCode.GIT_CREDENTIAL_NOT_FOUND.code);
     expect(await codeOf(() => service.delete(1))).toBe(ErrorCode.GIT_CREDENTIAL_NOT_FOUND.code);
   });
+
+  it('加密输出可用同密钥 decryptAesCbc 还原（与用户凭据同口径；错误密钥不能还原原文）', async () => {
+    const svc = new SystemGitCredentialService(mockDb() as never, SECRET);
+    const created = await svc.create('git.acg.team', 'tok-roundtrip', null);
+    expect(decryptAesCbc(created.accessToken, SECRET)).toBe('tok-roundtrip');
+    // AES-CBC 无认证标签：错误密钥多数会因 PKCS 填充失败抛错，偶发填充碰巧合法时仍会吐出乱码。
+    let wrongKeyPlain: string | undefined;
+    try {
+      wrongKeyPlain = decryptAesCbc(created.accessToken, 'other-secret');
+    } catch (e) {
+      expect(e).toBeInstanceOf(BusinessException);
+    }
+    if (wrongKeyPlain !== undefined) {
+      expect(wrongKeyPlain).not.toBe('tok-roundtrip');
+    }
+  });
 });

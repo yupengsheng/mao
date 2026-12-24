@@ -15,12 +15,19 @@ import { toWorkspaceRelative } from '../common/workspace-path.js';
 import { mapWithConcurrency } from '../common/concurrency.js';
 import { isActivePhase } from '../session/util/session-group-key.js';
 import { INBOUND_IMAGE_COMPRESS_CONCURRENCY, PromptImageResizer } from '../harness/tool/prompt-image-resizer.js';
+import { errorText } from '../common/errors.js';
 import type { LeaseHandle } from '../task/execution-lease.service.js';
 
 export interface FeishuSessionAdapter {
   getOrCreateSession(accountId: string, context: FeishuInboundContext): Promise<{ id: number; workspace?: string | null; executionUserId?: number | null }>;
-  /** 保存用户消息。metadata 用于标记该消息与某条队列行的关联（hydrate 判断消息是否已落库）。 */
-  saveUserMessage(sessionId: number, content: unknown, metadata?: string | null): Promise<void>;
+  /**
+   * 钉会话入口（群 `/new` 指针竞态防护）：会话已由 buildGroupContext 当时的指针确定，不再读新指针；
+   * 但适配器的既有副作用必须保留——resolveFeishuUserId（executionUserId）、applyFeishuBotConfig（机器人热切换）、
+   * 群名称刷新（feishu_chat.title 展示名）。未配置时钉会话路径回退 getOrCreateSession。
+   */
+  pinnedSession?(accountId: string, context: FeishuInboundContext, sessionId: number, workspace: string | null): Promise<{ id: number; workspace?: string | null; executionUserId?: number | null }>;
+  /** 保存用户消息，返回落库消息 id（供待绑定补投登记幂等标记）。metadata 用于标记该消息与某条队列行的关联（hydrate 判断消息是否已落库）。 */
+  saveUserMessage(sessionId: number, content: unknown, metadata?: string | null): Promise<number | void>;
   /**
    * 终态回复连同其消息 ID 一次取出（同一批消息，文本与 id 同源）：
    * 文本即卡片正文口径（channelAssistantReply，取最后一条 ASSISTANT，不论 content 是否为空）；
@@ -248,6 +255,17 @@ export class AgentFeishuInboundHandler implements FeishuInboundHandler {
     ) => Promise<boolean>;
     /** 进度卡在途工具耗时刷新间隔（ms）；缺省用监听器默认值（与 app-config feishu.bot.cardToolTickMs 对齐）。 */
     cardToolTickMs?: number;
+    /** 图片/文件 reply 锚点：轮次开始记录触发消息，结束清空（发送侧优先锚定本轮触发消息）。
+     *  实现内部吞错，不阻断执行；未配置时跳过（媒体发送回退「最新入站」口径）。 */
+    replyAnchor?: {
+      begin(sessionId: number, messageId: string | null | undefined): Promise<void>;
+      end(sessionId: number): Promise<void>;
+    };
+    /**
+     * 待绑定补投的用户消息落库后登记幂等标记（消息 id 记到待绑定行），恢复巡检据此跳过重复执行。
+     * 未配置时跳过；内部吞错，不阻断本轮执行（登记失败最多让恢复多看一次 message）。
+     */
+    markPendingBindingReplayed?: (state: string, messageId: number) => Promise<void>;
   }) {}
 
   authorizeDirectMessage(): boolean { return true; }
@@ -849,12 +867,20 @@ export class AgentFeishuInboundHandler implements FeishuInboundHandler {
       }
       const metadata = Object.keys(metadataParts).length > 0 ? JSON.stringify(metadataParts) : null;
       const messageForEcho = message;
+      let saved: number | void;
       try {
-        await this.options.sessionService.saveUserMessage(sessionId, message, metadata);
+        saved = await this.options.sessionService.saveUserMessage(sessionId, message, metadata);
       } catch (error) {
         await this.options.sessionService.updatePhase?.(sessionId, previousPhase).catch(() => undefined);
         await this.options.taskTerminalService?.releaseExecutionLease?.(lease).catch(() => undefined);
         throw error;
+      }
+      if (context.pendingBindingState != null && context.pendingBindingState !== '' && typeof saved === 'number') {
+        try {
+          await this.options.markPendingBindingReplayed?.(context.pendingBindingState, saved);
+        } catch (error) {
+          console.warn(`飞书记录待绑定补投幂等标记失败, sessionId=${sessionId}: ${errorText(error)}`);
+        }
       }
       this.echoUserMessageSaved(sessionId, executionUserId, messageForEcho);
       // 先于 execute：已打开的网页在上一轮 COMPLETED 后会丢弃流式事件，直到这条 RUNNING。

@@ -60,6 +60,8 @@ const bannerText = computed(() => {
 </script>
 
 <style scoped>
+/* 两态同款柔和实底胶囊：按文案宽度收缩、无边框、吸顶；
+   严重度 / 语义仅由文字颜色区分——warning 橙、info 绿（主题无关令牌）。 */
 .local-target-banner {
   position: sticky;
   top: 0;
@@ -84,6 +86,7 @@ const bannerText = computed(() => {
 }
 
 .local-target-banner .banner-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

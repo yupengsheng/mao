@@ -1735,4 +1735,227 @@ describe('AgentLoop', () => {
       expect(ctx.todoStateNotice).toBeNull();
     });
   });
+
+  // 工具轮两段式落库（技术方案 2026-12-19 §3.2.1/§6.1）：事务①执行前落 ASSISTANT，
+  // 事务②回写带 summary 的 toolCalls；取消路径按 reason 落取消占位。
+  describe('两段式落库与取消占位（技术方案 2026-12-19）', () => {
+    function twoPhasePersistence() {
+      return {
+        onSaveAssistantMessage: vi.fn(),
+        onSaveToolMessage: vi.fn(),
+        onSaveToolRound: vi.fn(),
+        onSaveAssistantRound: vi.fn(async () => 101),
+        onSaveToolResults: vi.fn(),
+        onSaveCancelPlaceholders: vi.fn(),
+      };
+    }
+
+    function stubOneToolRound(): void {
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(5);
+      toolDispatcher.dispatchInvocation.mockResolvedValue(toolResult('{"ok":true}'));
+      llmAdapter.stream.mockImplementation(async (_r: unknown, _c: unknown, callback: StreamCallback) => {
+        if (llmAdapter.stream.mock.calls.length === 1) {
+          callback.onChunk(toolChunk({ id: 'call-1', function: { name: 'shell', arguments: '{"command":"pwd"}' } }));
+          callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+        } else {
+          callback.onChunk(contentChunk(null, 'done'));
+          callback.onComplete({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
+        }
+      });
+    }
+
+    it('事务①在 executeToolCalls 之前落库且 toolCalls 无 summary；事务②回写带 summary 副本', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      stubOneToolRound();
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      // 事务①先于工具执行，toolCalls 尚无 summary
+      expect(p.onSaveAssistantRound).toHaveBeenCalledTimes(1);
+      const preCalls = p.onSaveAssistantRound.mock.calls[0][2] as ToolCall[];
+      expect(preCalls[0]).toEqual(expect.objectContaining({ id: 'call-1', function: expect.objectContaining({ name: 'shell' }) }));
+      expect(preCalls[0].summary).toBeUndefined();
+      // 事务②拿到带 summary 的最终副本（ToolResultSummarizer 产物）
+      expect(p.onSaveToolResults).toHaveBeenCalledTimes(1);
+      expect(p.onSaveToolResults.mock.calls[0][0]).toBe(101);
+      const finalCalls = p.onSaveToolResults.mock.calls[0][1] as ToolCall[];
+      expect(finalCalls[0].summary).toEqual(expect.any(String));
+      // 降级口径未走（最终文本轮的 onSaveAssistantMessage 与工具轮落库无关，不计）
+      expect(p.onSaveToolRound).not.toHaveBeenCalled();
+    });
+
+    it('事务①抛错时执行不中断，事务②降级走单事务旧口径', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      p.onSaveAssistantRound.mockRejectedValue(new Error('db down'));
+      stubOneToolRound();
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      expect(toolDispatcher.dispatchInvocation).toHaveBeenCalledTimes(1);
+      expect(p.onSaveToolResults).not.toHaveBeenCalled();
+      expect(p.onSaveToolRound).toHaveBeenCalledTimes(1);
+      expect(p.onSaveToolRound.mock.calls[0][2]).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 'call-1', summary: expect.any(String) }),
+      ]));
+    });
+
+    it('onSaveAssistantRound 返回 null 时事务②降级走单事务旧口径', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      p.onSaveAssistantRound.mockResolvedValue(null);
+      stubOneToolRound();
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      expect(p.onSaveToolResults).not.toHaveBeenCalled();
+      expect(p.onSaveToolRound).toHaveBeenCalledTimes(1);
+    });
+
+    it('回调未装配两段式方法时保持旧 onSaveToolRound 口径', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = { onSaveAssistantMessage: vi.fn(), onSaveToolMessage: vi.fn(), onSaveToolRound: vi.fn() };
+      stubOneToolRound();
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      expect(p.onSaveToolRound).toHaveBeenCalledTimes(1);
+    });
+
+    it('执行中取消（USER）：内存回滚 + 事务①行保留 + 取消占位（用户停止文案）', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const l1 = listener();
+      const p = twoPhasePersistence();
+      agentLoop.registerCancelFlag(11);
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(5);
+      toolDispatcher.dispatchInvocation.mockImplementation(async () => {
+        agentLoop.requestCancel(11, 'USER');
+        return toolResult('{"ok":true}');
+      });
+      llmAdapter.stream.mockImplementationOnce(async (_r: unknown, _c: unknown, callback: StreamCallback) => {
+        callback.onChunk(toolChunk({ id: 'call-1', function: { name: 'shell', arguments: '{"command":"pwd"}' } }));
+        callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+      });
+
+      await agentLoop.execute(ctx, l1, p);
+
+      expect(p.onSaveAssistantRound).toHaveBeenCalledTimes(1);
+      expect(p.onSaveToolResults).not.toHaveBeenCalled();
+      // 取消占位：USER 档文案 + 内存同步补占位（历史如实呈现该轮被停止）
+      expect(p.onSaveCancelPlaceholders).toHaveBeenCalledTimes(1);
+      expect(p.onSaveCancelPlaceholders.mock.calls[0][0]).toEqual([{ toolCallId: 'call-1', toolName: 'shell' }]);
+      expect(p.onSaveCancelPlaceholders.mock.calls[0][1]).toBe(true);
+      expect(ctx.messages.some((m) => m.role === 'tool' && m.toolCallId === 'call-1' && m.content.includes('已被用户主动停止'))).toBe(true);
+      expect(ctx.messages.some((m) => m.role === 'assistant' && m.toolCalls?.length)).toBe(true);
+      agentLoop.removeCancelFlag(11);
+    });
+
+    it('执行中取消（DRAIN）：占位为通用中断文案，不写用户字样', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      agentLoop.registerCancelFlag(11);
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(5);
+      // 排空取消在工具执行中到达：requestCancel 带 DRAIN 原因（app-shutdown → deploy-interrupt）
+      toolDispatcher.dispatchInvocation.mockImplementation(async () => {
+        agentLoop.requestCancel(11, 'DRAIN');
+        return toolResult('{"ok":true}');
+      });
+      llmAdapter.stream.mockImplementationOnce(async (_r: unknown, _c: unknown, callback: StreamCallback) => {
+        callback.onChunk(toolChunk({ id: 'call-1', function: { name: 'shell', arguments: '{"command":"pwd"}' } }));
+        callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+      });
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      // 中断在结果产生前：走取消占位分支，DRAIN → 通用中断文案（非「用户停止」）
+      expect(p.onSaveCancelPlaceholders).toHaveBeenCalledTimes(1);
+      expect(p.onSaveCancelPlaceholders.mock.calls[0][0]).toEqual([{ toolCallId: 'call-1', toolName: 'shell' }]);
+      expect(p.onSaveCancelPlaceholders.mock.calls[0][1]).toBe(false);
+      expect(ctx.messages.some((m) => m.role === 'tool' && m.content.includes('没有对应输出'))).toBe(true);
+      expect(JSON.stringify(ctx.messages)).not.toContain('已被用户主动停止');
+      // 事务②未执行（无真实结果）
+      expect(p.onSaveToolResults).not.toHaveBeenCalled();
+      agentLoop.removeCancelFlag(11);
+    });
+
+    it('执行中取消（SIGNAL 插队）：占位为通用中断文案，不写用户字样', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      agentLoop.registerCancelFlag(11);
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(5);
+      // 哨兵插队打断（V244）：requestCancel 带 SIGNAL 原因，不得谎称用户主动停止
+      toolDispatcher.dispatchInvocation.mockImplementation(async () => {
+        agentLoop.requestCancel(11, 'SIGNAL');
+        return toolResult('{"ok":true}');
+      });
+      llmAdapter.stream.mockImplementationOnce(async (_r: unknown, _c: unknown, callback: StreamCallback) => {
+        callback.onChunk(toolChunk({ id: 'call-1', function: { name: 'shell', arguments: '{"command":"pwd"}' } }));
+        callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+      });
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      expect(p.onSaveCancelPlaceholders).toHaveBeenCalledTimes(1);
+      expect(p.onSaveCancelPlaceholders.mock.calls[0][1]).toBe(false);
+      expect(ctx.messages.some((m) => m.role === 'tool' && m.content.includes('执行被中断或结果未保存'))).toBe(true);
+      expect(JSON.stringify(ctx.messages)).not.toContain('已被用户主动停止');
+      expect(p.onSaveToolResults).not.toHaveBeenCalled();
+      agentLoop.removeCancelFlag(11);
+    });
+
+    it('工具全部完成后取消信号才到：真实结果正常落库，不补「未产生结果」占位', async () => {
+      const ctx = context();
+      ctx.tools = [namedTool('shell')];
+      const p = twoPhasePersistence();
+      agentLoop.registerCancelFlag(11);
+      promptEngine.buildRequest.mockResolvedValue({ messages: [], stream: true });
+      backgroundTaskManager.consumeCompletedResults.mockReturnValue({});
+      stubActiveContext(5);
+      // 循环开头 isCancelled（getSession 第 1 次）= RUNNING；工具完整执行（不在派发时置 flag）；
+      // 工具后 :577 isCancelled（getSession 第 2 次）读到 CANCELLED——模拟取消竞态窗口：
+      // 工具结果已真实产生（pendingToolSaves 已 push），取消在 executeToolCalls 返回后才生效。
+      sessionService.getSession
+        .mockResolvedValueOnce({ phase: 'RUNNING' })
+        .mockResolvedValueOnce({ phase: 'CANCELLED' });
+      toolDispatcher.dispatchInvocation.mockResolvedValue(toolResult('{"ok":true}'));
+      llmAdapter.stream.mockImplementationOnce(async (_r: unknown, _c: unknown, callback: StreamCallback) => {
+        callback.onChunk(toolChunk({ id: 'call-1', function: { name: 'shell', arguments: '{"command":"pwd"}' } }));
+        callback.onComplete({ promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+      });
+
+      await agentLoop.execute(ctx, listener(), p);
+
+      // 结果真实：事务②落库，绝不写取消占位（否则成功操作被误标未执行，恢复后可能重复重发）
+      expect(p.onSaveToolResults).toHaveBeenCalledTimes(1);
+      expect(p.onSaveCancelPlaceholders).not.toHaveBeenCalled();
+      expect(ctx.messages.some((m) => m.role === 'tool' && m.toolCallId === 'call-1' && m.content.includes('{"ok":true}'))).toBe(true);
+      expect(JSON.stringify(ctx.messages)).not.toContain('未产生结果');
+      agentLoop.removeCancelFlag(11);
+    });
+
+    it('requestCancel 记录原因，removeCancelFlag 一并清理', () => {
+      agentLoop.registerCancelFlag(77);
+      agentLoop.requestCancel(77, 'USER');
+      expect(agentLoop.getCancelFlag(77)?.get()).toBe(true);
+      expect(agentLoop.getCancelReason(77)).toBe('USER');
+      agentLoop.removeCancelFlag(77);
+      expect(agentLoop.getCancelReason(77)).toBeUndefined();
+    });
+  });
 });

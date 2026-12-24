@@ -321,6 +321,18 @@
 |---|---|---|---|
 | 输入效率包 | [2026-11-10-rich-paste-annotate.md](2026-11-10-rich-paste-annotate.md)（**已实施** 1.0.2，技术方案见 [../plan/2026-11-10-rich-paste-annotate-technical-design.md](../plan/2026-11-10-rich-paste-annotate-technical-design.md)） | 富文本 / Excel 粘贴转 Markdown、表格单元格竖线转义、截图轻标注 | 中 |
 
+## 第二十一批（2026-12）
+
+背景：延续「现有功能完整度」方向，补齐定时任务手动创建、会话用量可见与 Embed SDK 暗色模式。本批提案按月份放在 `2026-12/`，技术方案放在 `docs/plan/2026-12/`。
+
+| 提案 | 文档 | 一句话 | 状态 |
+|---|---|---|---|
+| 定时任务手动创建 | [2026-12/2026-12-21-scheduled-task-manual-create.md](2026-12/2026-12-21-scheduled-task-manual-create.md) | 桌面端与 CLI 补齐创建入口（POST 创建端点 + 常用频率预设 + 会话检查器入口） | 已实施 |
+| 会话用量与成本可见 | [2026-12/2026-12-21-session-usage-visibility.md](2026-12/2026-12-21-session-usage-visibility.md) | 检查器「本会话用量」卡 + 用量明细按会话筛选与深链 | 待评审 |
+| Embed SDK 暗色模式 | [2026-12/2026-12-21-embed-sdk-dark-theme.md](2026-12/2026-12-21-embed-sdk-dark-theme.md) | `theme.mode` 三档与暗色令牌 | 已实施 |
+| LOCAL 技能同步可靠性优化 | [2026-12/2026-12-21-skill-sync-resilience.md](2026-12/2026-12-21-skill-sync-resilience.md) | 凭据过期自愈、长连接闪断补发、投递判定与观测性 | 已实施 |
+| 语音生成双协议 | [2026-12/2026-12-22-tts-dual-protocol.md](2026-12/2026-12-22-tts-dual-protocol.md) | OpenAI 专用 TTS / Chat 音频输出双协议 | 暂缓（本轮未纳入） |
+
 ## 已评估、明确不做
 
 以下各项已复审定案，**不再重启、不再提案**（存档文档已标否决，勿再评审）：

@@ -394,13 +394,14 @@ import { copyText as copyToClipboard } from '../../utils/clipboard'
 import MarkdownContent from '../../components/common/MarkdownContent.vue'
 import openApiDocMarkdown from './open-api-doc.md?raw'
 import { formatMs } from '../../utils/llmCallLabels'
-import { defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
+import { DEFAULT_SESSION_SEARCH_MAX_DAYS, defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
+import { getSessionSearchLimits } from '../../utils/sessionSearchLimits'
 
 const router = useRouter()
 
 /** GET /v1/agents 列表项（后端 Agent DTO：enabled 为 1/0 数字，使用侧列表默认不返回停用项）。 */
 interface AgentOption { id: number; name: string | null; enabled?: number | boolean | null }
-/** `/v1/sessions/search` 在必填的任意历史区间内搜索用户消息（最多 7 个自然日，含首尾），分组结果用来选会话。 */
+/** `/v1/sessions/search` 在必填的任意历史区间内搜索用户消息（跨度上限取系统设置「会话搜索」，含首尾），分组结果用来选会话。 */
 interface SessionOption { id: number; title?: string | null }
 
 const tokens = ref<ApiTokenView[]>([])
@@ -410,6 +411,9 @@ const agents = ref<AgentOption[]>([])
 const sessionOptions = ref<SessionOption[]>([])
 /** 会话搜索日期范围仅用于远程检索，不随触发器保存；默认最近 7 天，可改选任意历史短区间。 */
 const sessionSearchDateRange = ref<[string, string] | null>(defaultSessionSearchRange())
+/** 日期跨度上限（系统设置「会话搜索」）：取不到时为缺省值，不影响搜索 */
+const sessionSearchMaxDays = ref(DEFAULT_SESSION_SEARCH_MAX_DAYS)
+void getSessionSearchLimits().then((limits) => { sessionSearchMaxDays.value = limits.maxDays })
 let sessionSearchAbort: AbortController | null = null
 
 const tokensLoading = ref(false)
@@ -432,7 +436,7 @@ const tokenForm = ref({ name: '', scopes: ['open:run'] as string[] })
 const triggerForm = ref<{ name: string; agentId: number | null; sessionId: number | null }>({ name: '', agentId: null, sessionId: null })
 const sessionSearchPlaceholder = computed(() => {
   if (triggerForm.value.agentId == null) return '请先选择 Agent，再搜索用户消息'
-  if (sessionSearchDateRange.value == null) return '请选择日期范围（最多 7 个自然日）'
+  if (sessionSearchDateRange.value == null) return `请选择日期范围（最多 ${sessionSearchMaxDays.value} 个自然日）`
   return '输入关键词搜索用户消息'
 })
 const subscriptionForm = ref({ event: 'task.completed', targetUrl: '' })
@@ -515,7 +519,7 @@ async function fetchAgents(): Promise<void> {
 }
 
 function validSessionSearchDateRange(range = sessionSearchDateRange.value): [string, string] | null {
-  return isValidSessionSearchRange(range) ? range : null
+  return isValidSessionSearchRange(range, sessionSearchMaxDays.value) ? range : null
 }
 
 function clearSessionSearchOptions(): void {
@@ -527,7 +531,7 @@ function clearSessionSearchOptions(): void {
 
 function onSessionSearchDateChange(): void {
   if (sessionSearchDateRange.value != null && validSessionSearchDateRange() == null) {
-    ElMessage.warning('日期范围最多 7 个自然日（含首尾）')
+    ElMessage.warning(`日期范围最多 ${sessionSearchMaxDays.value} 个自然日（含首尾）`)
     sessionSearchDateRange.value = null
   }
   clearSessionSearchOptions()

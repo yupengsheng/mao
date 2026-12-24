@@ -67,11 +67,16 @@
           :messages="displayMessages"
           :sending="mainRunning"
           :session-id="hasRealSession ? String(realSessionId) : ''"
+          :editing-message-id="editingMessageId"
+          :can-edit-message="canEditMessage"
           :compaction-events="compactionEvents"
           :progress-notes="progressNotes"
           :dislike-enabled="hasRealSession"
           :fork-enabled="true"
           :share-enabled="hasRealSession"
+          @edit="startEdit"
+          @cancel-edit="cancelEdit"
+          @confirm-edit="confirmEdit"
           @add-to-command="(content: string) => commandEditDialogRef?.open({ content })"
           @fork="openSideTask?.('fork', $event)"
           @share="openShareDialog"
@@ -207,15 +212,17 @@ import { nowDateTime } from '../../utils/datetime'
 import { claimSessionListUserPreview, type SessionListPreviewClaim } from '../task/sidebarVisual'
 import { normalizeMessageRole } from '../../types/chat'
 import { runIndicatorStatus, shouldShowRunIndicator } from './runIndicator'
+import { shouldSyncSendingFromSideMeta } from './sideMetaSending'
+import { shouldRefetchMessagesAfterTurn } from '../../utils/sessionDispatch'
 import RunIndicator from './RunIndicator.vue'
-import type { QuestionAnswer } from '../../types/chat'
+import type { ChatMessage, QuestionAnswer } from '../../types/chat'
 import { useToolApprovals } from '../../composables/useChat'
 import { loadDislikedIds } from '../../composables/useMessageFeedback'
 import { useForkPreview } from '../../composables/useForkPreview'
 import { useChatScroll } from '../../composables/useChatScroll'
 import { useChatQueue } from '../../composables/useChatQueue'
 import { useCurrentDevice } from '../../composables/useCurrentDevice'
-import { guardUploadsBeforeSend, waitForMessageSaved, awaitExecutionSettled, finalizeCancelledSession } from '../../composables/chatSessionActions'
+import { guardUploadsBeforeSend, waitForMessageSaved, awaitExecutionSettled, finalizeCancelledSession, editAndResendMessage, canEditUserMessage } from '../../composables/chatSessionActions'
 import { LOCATE_FLASH_KEY, newestUserMessageId, useMessageLocate } from '../../composables/useMessageLocate'
 import { uploadImages } from '../../utils/imageUpload'
 import { uploadPendingFiles } from '../../utils/chatFileUpload'
@@ -710,9 +717,22 @@ const executionError = computed(() => {
 const ACTIVE_PHASES = new Set(['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING'])
 const TERMINAL_PHASES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'IDLE'])
 
-async function stopTask() {
-  if (dispatch.value?.mainState !== 'IDLE' || !dispatch.value.canStopTask) return
-  if (!await cancel(String(realSessionId.value), true)) ElMessage.error('停止失败，网络连接不可用，请重试')
+/**
+ * 本地发送 / 重试 / 编辑重发开始的代数。
+ * 相位帧到达时不推进：那一轮已经写进实时相位，详情补拉应继续按相位回写 sending。
+ */
+let localSideSendEpoch = 0
+
+function claimLocalSideSend() {
+  localSideSendEpoch += 1
+}
+
+async function stopTask(onFailure?: () => void) {
+  if (dispatch.value?.mainState !== 'IDLE' || !dispatch.value.canStopTask) return onFailure?.()
+  if (!await cancel(String(realSessionId.value), true)) {
+    onFailure?.()
+    ElMessage.error('停止失败，网络连接不可用，请重试')
+  }
 }
 
 /** 边路任务 session 是否正在执行中 */
@@ -735,7 +755,8 @@ watch(
     if (TERMINAL_PHASES.has(phase)) {
       sending.value = false
       if (hasRealSession.value && prevPhase && ACTIVE_PHASES.has(prevPhase)) {
-        if (sessionStore.getQueueMessages(String(realSessionId.value)).length === 0) {
+        const sid = String(realSessionId.value)
+        if (shouldRefetchMessagesAfterTurn(sessionStore.getQueueMessages(sid).length, sessionStore.getSessionDispatch(sid))) {
           fetchMessages()
         }
       }
@@ -780,6 +801,7 @@ watch(
 async function loadSideSessionMeta() {
   if (!hasRealSession.value) return
   const sid = realSessionId.value
+  const sendEpochAtRequest = localSideSendEpoch
   const rootKey = sessionStore.findSideTaskRootKey(sid)
   const agentAtRequest = rootKey
     ? sessionStore.getSideTasks(rootKey).find(t => t.id === sid)?.agentId
@@ -815,8 +837,12 @@ async function loadSideSessionMeta() {
     if (data?.phase) {
       // 补拉可能读到执行启动前的旧 phase（IDLE）：WS 已登记实时 phase 时不得回退，
       // 否则刚开始运行的边路任务会被打回空闲态（徽标与圆点一起消失）。
-      const effectivePhase = sessionStore.applySnapshotPhase(String(sid), data.phase)
-      sending.value = ACTIVE_PHASES.has(effectivePhase)
+      const effectivePhase = sessionStore.applySnapshotPhase(String(sid), data.phase, data?.sessionType)
+      const phaseActive = ACTIVE_PHASES.has(effectivePhase)
+      // 请求发出后本地又开始了新一轮：终态快照不能把 sending 打回 false（相位帧可能还没到）
+      if (shouldSyncSendingFromSideMeta(sendEpochAtRequest, localSideSendEpoch, sending.value, phaseActive)) {
+        sending.value = phaseActive
+      }
     }
   } catch {
     // ignore
@@ -966,7 +992,7 @@ async function loadNewerMessages(): Promise<boolean> {
 
 // --- 自动滚动：与主聊天共用 useChatScroll（同一套手势判定与定位时序） ---
 const {
-  scrollToBottom, resumeFollow, restoreAfterActivate, cancelRestoreAfterActivate, pauseFollow, prefetchNewer, handleMarkdownRendered,
+  userScrolledUp, scrollToBottom, resumeFollow, restoreAfterActivate, cancelRestoreAfterActivate, pauseFollow, prefetchNewer, handleMarkdownRendered,
   handleWheel, handleTouchStart, handleTouchMove, handlePointerDown, handleKeyDown, handleScroll,
   resetScrollBaseline, dispose: disposeScroll,
 } = useChatScroll(messagesContainer, {
@@ -977,12 +1003,20 @@ const {
 })
 prefetchAfterLocate = prefetchNewer
 
+function handleBackgroundReviewSaved(e: Event) {
+  const detail = (e as CustomEvent<{ sessionId?: number | string; hasToolRounds?: boolean }>).detail
+  if (!detail?.hasToolRounds || !hasRealSession.value) return
+  if (detail.sessionId == null || String(detail.sessionId) !== String(realSessionId.value)) return
+  void fetchMessages()
+}
+
 onMounted(async () => {
   const el = messagesContainer.value
   el?.addEventListener('scroll', handleScroll, { passive: true })
   el?.addEventListener('wheel', handleWheel, { passive: true })
   el?.addEventListener('keydown', handleKeyDown)
   window.addEventListener('mao:markdown-rendered', handleMarkdownRendered)
+  window.addEventListener('mao:background-review-saved', handleBackgroundReviewSaved)
 
   if (hasRealSession.value) {
     subscribe(String(realSessionId.value))
@@ -1014,6 +1048,7 @@ onUnmounted(() => {
   el?.removeEventListener('wheel', handleWheel)
   el?.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('mao:markdown-rendered', handleMarkdownRendered)
+  window.removeEventListener('mao:background-review-saved', handleBackgroundReviewSaved)
   disposeScroll()
 
   if (hasRealSession.value) {
@@ -1110,6 +1145,8 @@ async function handleChatSend(text: string, files: File[], pendingUploads?: Pend
     }
 
     // 非执行中发送/首发：置忙碌。成功后由 phase 终态/watcher 收敛 sending；失败路径自行复位。
+    // 先记代数再置位：进行中的详情补拉不能用上一轮终态把这次发送清掉。
+    claimLocalSideSend()
     sending.value = true
     busyClaimed = true
     const releaseBusy = () => {
@@ -1306,14 +1343,16 @@ async function handleStop() {
   sending.value = false
 }
 
-async function handleRetryExecution() {
+async function handleRetryExecution(onFailure?: () => void) {
   const sid = realSessionId.value
-  if (sid <= 0) return
+  if (sid <= 0) return onFailure?.()
+  claimLocalSideSend()
   sending.value = true
   sessionStore.clearExecutionError(String(sid))
   const ok = await retryExecution(String(sid))
   if (!ok) {
-    sending.value = false
+    if (realSessionId.value === sid) sending.value = false
+    onFailure?.()
     ElMessage.error('重试失败，网络连接不可用，请重试')
     return
   }
@@ -1321,7 +1360,10 @@ async function handleRetryExecution() {
   // 与主会话一致：等本轮执行收敛（终态/失败）后再收敛本地忙碌态
   try {
     await awaitExecutionSettled(String(sid))
-  } catch {
+  } catch (error: any) {
+    // 被更新的等待者顶替：让位，不动本地忙碌态
+    if (error?.toastShown) return
+    onFailure?.()
     // 失败提示由流事件负责，这里只收敛本地状态
   }
   if (realSessionId.value === sid) sending.value = false
@@ -1335,6 +1377,72 @@ async function submitQuestionAnswer(requestId: string, answers: QuestionAnswer[]
   const ok = await sendAskUserQuestionsResult(String(realSessionId.value), requestId, answers)
   done(ok)
   // Keep the panel until the server confirms completion with ask_user_questions_cancelled.
+}
+
+// --- 编辑重发（主会话 / 边路任务同一实现：判据 canEditUserMessage + 动作 editAndResendMessage） ---
+
+const editingMessageId = ref<string | null>(null)
+
+/** 边路忙碌判据：sending（在途/入队窗口）、派发态与激活相位任一为真都不能编辑 */
+const sideEditingBlocked = computed(() => sending.value || mainRunning.value || isSideActive.value)
+
+function canEditMessage(msg: ChatMessage): boolean {
+  if (!hasRealSession.value) return false
+  return canEditUserMessage(displayMessages.value, msg, sideEditingBlocked.value)
+}
+
+function startEdit(msg: ChatMessage) {
+  editingMessageId.value = msg.id
+}
+
+function cancelEdit() {
+  editingMessageId.value = null
+}
+
+async function confirmEdit(messageId: string, newContent: string, images: string[]) {
+  editingMessageId.value = null
+  userScrolledUp.value = false
+  await editAndResend(messageId, newContent, images)
+  nextTick(scrollToBottom)
+}
+
+async function editAndResend(messageId: string, newContent: string, images?: string[] | null) {
+  const sid = realSessionId.value
+  if (!(sid > 0)) return
+  const sidText = String(sid)
+  await editAndResendMessage({
+    sessionId: sidText,
+    messageId,
+    newContent,
+    images,
+    executionMode: parentExecutionMode.value,
+    workspace: parentWorkspace.value,
+    isElectron,
+    subscribeOwner: `side:${sidText}`,
+    isRunning: () => sideEditingBlocked.value,
+    setRunning: (running) => {
+      if (running) claimLocalSideSend()
+      sending.value = running
+    },
+    isStillCurrent: () => {
+      if (hasRealSession.value && String(realSessionId.value) === sidText) return true
+      ElMessage.warning('会话已切换，请重新发送')
+      return false
+    },
+    onSettled: async (targetSid) => {
+      await loadSideSessionMeta()
+      if (String(realSessionId.value) === targetSid && shouldRefetchMessagesAfterTurn(
+        sessionStore.getQueueMessages(targetSid).length,
+        sessionStore.getSessionDispatch(targetSid),
+      )) {
+        await fetchMessages()
+      }
+    },
+    onRollback: async () => {
+      // 边路会话不在主列表实体里，拉详情同步设备 / 派发态 / 相位（与 onSettled 同一收尾入口）
+      await loadSideSessionMeta()
+    },
+  })
 }
 
 // --- 消息队列操作 ---

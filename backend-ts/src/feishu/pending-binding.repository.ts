@@ -109,10 +109,17 @@ export class MysqlFeishuPendingBindingRepository {
     );
   }
 
-  async markReplayed(state: string): Promise<void> {
+  async markReplayed(state: string, messageId?: number): Promise<void> {
+    if (messageId === undefined) {
+      await this.db.execute(
+        "UPDATE feishu_pending_binding_message SET replayed_at = CURRENT_TIMESTAMP WHERE state = ? AND status = 'CLAIMED' AND replayed_at IS NULL",
+        [state],
+      );
+      return;
+    }
     await this.db.execute(
-      "UPDATE feishu_pending_binding_message SET replayed_at = CURRENT_TIMESTAMP WHERE state = ? AND status = 'CLAIMED' AND replayed_at IS NULL",
-      [state],
+      "UPDATE feishu_pending_binding_message SET replayed_message_id = ? WHERE state = ?",
+      [messageId, state],
     );
   }
 
@@ -153,16 +160,17 @@ export class MysqlFeishuPendingBindingRepository {
     return Number(result.affectedRows ?? 0);
   }
 
-  /** 补投是否已落库（幂等标记命中返回消息 id），用于恢复时不重复执行。 */
+  /**
+   * 补投是否已落库（幂等标记命中返回消息 id），用于恢复时不重复执行。
+   * 读待绑定行自身的 replayed_message_id（state 唯一索引），不再反查 message.metadata
+   * 的 JSON 表达式（177 万行全表扫描 ~20s）。
+   */
   async findReplayedMessageId(state: string): Promise<number | null> {
-    const row = await this.db.queryOne<{ id: number }>(
-      `SELECT id FROM message
-       WHERE deleted = 0
-         AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.${PENDING_BINDING_STATE_METADATA_KEY}')) = ?
-       ORDER BY id DESC LIMIT 1`,
+    const row = await this.db.queryOne<{ replayedMessageId: number | null }>(
+      'SELECT replayed_message_id AS replayedMessageId FROM feishu_pending_binding_message WHERE state = ? LIMIT 1',
       [state],
     );
-    return row == null ? null : Number(row.id);
+    return row?.replayedMessageId == null ? null : Number(row.replayedMessageId);
   }
 
   /**

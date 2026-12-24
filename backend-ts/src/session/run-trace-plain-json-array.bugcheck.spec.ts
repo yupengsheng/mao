@@ -29,9 +29,11 @@ function serviceFor(content: string): RunTraceService {
     selectUserStarts: async () => [userMessage],
     selectUserStamps: async () => [{ id: 10, createdAt: userMessage.createdAt, updatedAt: userMessage.updatedAt }],
     selectRange: async () => [userMessage],
+    selectFirstUserStamp: async () => ({ id: userMessage.id, createdAt: userMessage.createdAt }),
+    selectNextUserStamp: async () => null,
   };
   const llmCallRepo = { selectBySessionWindow: async () => [] };
-  const activityRepo = { selectBySessionAll: async () => [] };
+  const activityRepo = { selectBySessionAll: async () => [], selectBySessionWindow: async () => [] };
   const compactionEventRepo = { selectBySessionId: async () => [] };
   return new RunTraceService(
     messageRepo as never,

@@ -254,6 +254,10 @@ export function assembleLifecycle(deps: LifecycleDeps): LifecycleResult {
   }
   void Promise.resolve(d.dingtalk?.recoverPendingBindings?.())
     .catch((error: unknown) => console.error('恢复钉钉待绑定消息失败', error));
+  // 触发进度卡恢复扫描（方案 2026-12-19 §9.1）：启动 + 周期。只补可见状态，不重跑模型。
+  if (d.channelRunProgress != null) {
+    d.channelRunProgress.startRecovery();
+  }
   d.shellManager.startCleanup();
   d.terminalManager.startCleanup();
   const runtimeCleanup = new RuntimeCleanupScheduler(

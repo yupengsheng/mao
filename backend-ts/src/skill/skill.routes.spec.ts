@@ -30,6 +30,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 7, agentId: 9 })),
@@ -168,6 +169,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 7, agentId: 9 })),
@@ -222,6 +224,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 99, agentId: 9 })),
@@ -258,6 +261,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 7, agentId: 9 })),
@@ -328,6 +332,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 1, agentId: 9 })),
@@ -448,6 +453,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 1, agentId: 9 })),
@@ -523,6 +529,7 @@ describe('skill routes', () => {
       skillDocService: new SkillDocService(loader),
       skillSyncService: {
         writeSyncZip: vi.fn(async (_a, _s, out) => { out.end(); }),
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
       } as unknown as SkillSyncService,
       sessionService: {
         getSession: vi.fn(async () => ({ id: 1, userId: 1, agentId: 9 })),
@@ -685,6 +692,7 @@ describe('skill routes', () => {
     });
     registerSkillSyncRoutes(app, {
       skillSyncService: {
+        takeLocalSyncDispatchedAt: vi.fn(() => null),
         writeSyncZip: vi.fn(async (_agent, _sessionId, stream) => {
           stream.end();
           throw error;

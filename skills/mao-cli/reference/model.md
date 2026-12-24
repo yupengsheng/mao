@@ -166,7 +166,7 @@ mao model list --provider openai --status 1
 - 用于前置审批的快速风险预判（Jev Decisions 协议），仅在系统设置「审批 → 前置决策模型」下拉中出现；
 - **固定 `--auth-type api_key`**，不支持 `ecp`；
 - `--base-url` 填**完整决策端点**（如 `https://api.typesafe.ai/v1/systemone`；OpenRouter 通道填 `https://openrouter.ai/api/alpha/decisions`），不追加任何路径后缀；
-- 不参与默认模型与客户端模型选择器：`--is-default` 固定 `0`、`--client-visible` 固定 `1`（仅内部归一，客户端模型选择器只查文本模型）；`--api-protocol` / `--effort` / `--client-impersonation`、价格、视觉、上下文窗口等字段会被服务端忽略并清空。
+- 不参与默认模型与客户端模型选择器：`--is-default` 固定 `0`（客户端模型选择器只查文本模型）；价格、视觉、上下文窗口等字段会被服务端忽略并清空。
 
 价格规则（`price_input` / `price_output` 自 0.0.243、缓存两档自 0.0.250 起）：
 
@@ -214,6 +214,9 @@ mao model create \
 | `--api-key` | 否 | 字符串 | API Key；**留空表示不修改**（0.0.84 起编辑弹窗不回填掩码值，误提交掩码会被拦截提示） | `apiKey` |
 | `--model-id` | 否 | 字符串 | 模型 ID | `modelId` |
 | `--model-type` | 否 | `text`/`image`/`audio`/`decision` | 模型类型（不传=保持原值） | `modelType` |
+| `--effort` | 否 | 字符串 | 推理强度参数 | `effort` |
+| `--client-impersonation` | 否 | 字符串 | 客户端伪装标识 | `clientImpersonation` |
+| `--max-request-body-bytes` | 否 | 整数 | 单次请求体上限（字节） | `maxRequestBodyBytes` |
 | `--context-window-tokens` | 否 | 整数 | 上下文窗口 | `contextWindowTokens` |
 | `--supports-vision` | 否 | `0`/`1` | 视觉 | `supportsVision` |
 | `--is-default` | 否 | `0`/`1` | 默认 | `isDefault` |

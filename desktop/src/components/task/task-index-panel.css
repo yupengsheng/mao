@@ -216,12 +216,6 @@
   opacity: 0.5;
 }
 
-/* 多选入口的激活态与模式切换同口径 */
-.task-index-panel .select-toggle-btn.active,
-.task-index-panel .select-toggle-btn.active:hover {
-  color: var(--aw-primary);
-}
-
 .task-index-panel .panel-loading,.task-index-panel .panel-empty {
   display: flex;
   align-items: center;

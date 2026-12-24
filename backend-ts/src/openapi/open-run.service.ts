@@ -16,7 +16,8 @@ import type { MessageQueueSource } from '../session/types.js';
 import type { OpenRunAdmission, OpenRunAdmissionBinding } from './admission.js';
 import type { ExternalEventRef, ExternalEventTrace } from '../task/types.js';
 import type { LeaseHandle } from '../task/execution-lease.service.js';
-import type { SignalEnqueueMode, SignalEnqueueOutcome } from '../session/message-queue.service.js';
+import type { SignalBusyMode } from '@mao/contracts';
+import type { SignalEnqueueMode, SignalEnqueueOutcome, SignalQueueInput } from '../session/message-queue.service.js';
 import { OPEN_RUN_MESSAGE_MAX_LENGTH } from '../common/limits.js';
 
 /**
@@ -31,6 +32,16 @@ export interface OpenRunSignal {
   watcherId: number;
   /** 本次触发时间（上海时间、秒精度），仅在合并时写入正文时间头 */
   triggeredAt: string;
+  /**
+   * 触发种类（V243）：缺省/'CHANGE'=普通变化触发（参与同源合并与空闲队尾探测）；
+   * 'CHECK'=自动停用后的排查触发——独立成条，不参与合并、不探测队尾。
+   */
+  kind?: 'CHANGE' | 'CHECK';
+  /**
+   * 忙时行为（V244）：缺省/'QUEUE'=排队等待；'INTERRUPT'=插队纠偏（队首插入并打断当前主执行）。
+   * 非法值归一为 QUEUE，不影响整条身份的有效性。
+   */
+  busyMode?: SignalBusyMode;
 }
 
 /** 入队成功的统一结果：不启动新一轮，由原调度器继续消费。 */
@@ -43,7 +54,11 @@ function normalizeSignal(signal: OpenRunSignal | null | undefined): OpenRunSigna
   if (signal == null) return null;
   if (!Number.isInteger(signal.watcherId) || signal.watcherId <= 0) return null;
   if (typeof signal.triggeredAt !== 'string' || signal.triggeredAt.trim() === '') return null;
-  return { watcherId: signal.watcherId, triggeredAt: signal.triggeredAt };
+  // kind 缺省归一为 'CHANGE'（普通变化触发）；CHECK 排查触发原样保留
+  const kind = signal.kind === 'CHECK' ? 'CHECK' : 'CHANGE';
+  // 忙时行为白名单归一：只有显式 INTERRUPT 保留，其余一律 QUEUE；不得因非法值把整条 signal 判 null
+  const busyMode: SignalBusyMode = signal.busyMode === 'INTERRUPT' ? 'INTERRUPT' : 'QUEUE';
+  return { watcherId: signal.watcherId, triggeredAt: signal.triggeredAt, kind, busyMode };
 }
 
 /** 与 ScheduledTaskService.executeTask 同构的精简执行依赖（决策 2：不重构 schedule 域）。 */
@@ -85,9 +100,14 @@ export interface OpenRunDeps {
     enqueue(sessionId: number, userId: number, content: string, images: string | null, scheduledTaskId?: number | null, source?: MessageQueueSource | null, openTriggerId?: number | null, openCallLogId?: number | null, externalEventId?: string | null, externalEventScope?: string | null): Promise<unknown>;
     /** 哨兵专用入队（技术方案 2026-12-15 §4.1）：同事务内决定追加队尾还是另插一条。 */
     enqueueSignal(
-      input: { sessionId: number; userId: number; content: string; watcherId: number; triggeredAt: string },
+      input: SignalQueueInput,
       mode: SignalEnqueueMode,
     ): Promise<SignalEnqueueOutcome>;
+    /**
+     * 哨兵插队入队（V244）：插到插队带末尾/普通消息之前并重排 sort_order，返回队列项 id。
+     * 可选以兼容精简测试桩；缺失时 OpenRun 降级为按排队处理。
+     */
+    enqueueSignalInterrupt?(input: SignalQueueInput): Promise<{ queueId: number }>;
   };
   harnessService: {
     executeFromEvent(sessionId: number, executionId: string, listener: unknown, cancelFlag?: unknown, lease?: LeaseHandle | null): Promise<void>;
@@ -124,8 +144,13 @@ export interface OpenRunDeps {
    * 由装配层接 StreamingWsHandler 的队列推送入口。失败只记录，不回滚已提交的触发。
    */
   onQueueChanged?: ((sessionId: number, userId: number) => Promise<void>) | null;
+  /**
+   * 插队纠偏启动回调（V244）：消息插到队首后调用，装配层接 StreamingWsHandler.interruptQueued。
+   * 只做内存标记与异步提交，必须同步返回；缺失或抛错只记日志，消息留在队首由队列消费。
+   */
+  interruptQueued?: (sessionId: number, userId: number, queueId: number) => void;
   /** 注入的 live WS 执行路径（createScheduledLiveExecution）；null 时走 no-op listener 兜底。 */
-  liveExecution: ((session: Session, userId: number, executionId: string, savedMessage: Message, startedAt?: number, scheduledTaskId?: number | null, source?: 'SCHEDULED' | 'WEBHOOK' | 'API' | 'SIGNAL' | null, externalEvent?: ExternalEventRef | null, lease?: LeaseHandle | null) => Promise<void>) | null;
+  liveExecution: ((session: Session, userId: number, executionId: string, savedMessage: Message, startedAt?: number, scheduledTaskId?: number | null, source?: 'SCHEDULED' | 'WEBHOOK' | 'API' | 'SIGNAL' | null, externalEvent?: ExternalEventRef | null, lease?: LeaseHandle | null, triggerMeta?: { kind: 'SCHEDULED' | 'SIGNAL'; refId: number | null } | null) => Promise<void>) | null;
   /** 任务域外部事件查询：入口预检查，命中直接返回 deduplicated。 */
   findExternalEvent?: (scope: string, id: string) => Promise<ExternalEventTrace | null>;
   /**
@@ -152,9 +177,15 @@ export interface OpenRunInput {
   externalEvent?: ExternalEventRef | null;
   /**
    * 内部哨兵身份（技术方案 2026-12-15 §3.1）：仅有 WatcherService 传值，外部请求体不能指定。
-   * 满足 source=SIGNAL 且身份完整时才参与相邻排队消息追加合并。
+   * 满足 source=SIGNAL 且身份完整时才参与相邻排队消息追加合并（kind='CHECK' 除外）。
    */
   signal?: OpenRunSignal | null;
+  /**
+   * 准入回调（V243，仅内部构造使用）：直跑路径在锁释放、prepareExecution 完成后、
+   * 进入长执行前调用一次；入队路径在队列提交并刷新快照后调用一次；准入失败不调用。
+   * 执行失败/取消不回退为启动失败（执行本身走既有终态）；回调异常只记日志。
+   */
+  onAdmitted?: (sessionId: number) => void;
 }
 
 export interface OpenRunResult {
@@ -269,7 +300,21 @@ export class OpenRunService {
     }
 
     // 内部哨兵身份：只有 source=SIGNAL 且 WatcherService 传了完整身份才参与合并。
+    // kind='CHECK' 的排查触发（V243）不参与合并也不探测队尾，恒独立成条。
     const signal = input.source === 'SIGNAL' ? normalizeSignal(input.signal) : null;
+    const isCheck = signal?.kind === 'CHECK';
+    // 准入回调只发一次：直跑在准入完成时调用；入队路径由 enqueueBusy 调用。
+    const onAdmitted = input.onAdmitted;
+    let admitted = false;
+    const admitOnce = (id: number): void => {
+      if (admitted) return;
+      admitted = true;
+      try {
+        onAdmitted?.(id);
+      } catch (e) {
+        console.warn(`onAdmitted 回调失败, sessionId=${id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
 
     const dispatch = sessionDispatch();
     // undefined = 未装配 dispatch（精简桩），与原始逻辑一致：不做预约直接执行。
@@ -292,29 +337,37 @@ export class OpenRunService {
         }
         const busy = this.deps.isSessionBusy(sessionId) || isActivePhase(latest.phase);
         if (busy) {
-          // 忙则排队：哨兵命中同源队尾就追加，否则落 source_type + open_trigger_id 按原样入队。
-          return await this.enqueueBusy(input, sessionId, message, signal);
+          // 忙则排队：哨兵命中同源队尾就追加（CHECK 不参与合并），否则原样入队。
+          return await this.enqueueBusy(input, sessionId, message, signal, admitOnce);
         }
         // 已有会话且看似空闲：先看当时的队尾是否有同源触发在等（上轮刚结束、队列尚未取走的场景）。
         // 只处理已在排队的同源消息，不改变其它来源的调度优先级；新建会话不可能命中，跳过探测。
         // 队列接下来不会被自动消费时（失败暂停 / 调度暂停 / 子任务结果在等）也不追加：
         // 否则这次触发会被记为成功却一直留在队列里，保持原「直接执行」口径更安全。
-        if (signal != null && input.sessionId != null && await this.queueWillDrain(dispatch, sessionId)) {
+        // CHECK（排查触发）跳过同源队尾探测，独立成条直跑；
+        // INTERRUPT（V244 插队纠偏）同样跳过探测：空闲时直接执行新一轮，不并入旧排队消息。
+        if (signal != null && !isCheck && signal.busyMode !== 'INTERRUPT' && input.sessionId != null
+          && await this.queueWillDrain(dispatch, sessionId)) {
           const probe = await this.enqueueSignal(input, sessionId, message, signal, 'onlyIfMatching');
-          if (probe !== 'miss') return queuedResult(sessionId);
+          if (probe !== 'miss') {
+            admitOnce(sessionId);
+            return queuedResult(sessionId);
+          }
         }
         // source 由 WatcherService / 开放路由分别写死；不接受请求体指定准入级别。
         runId = await dispatch?.tryStart(sessionId, input.source === 'SIGNAL' ? 'FRESH_SIGNAL' : 'OTHER');
         if (runId === null) {
           // 预约被拒：必须在锁内重新读取队尾（不复用上面探测的结果），一次事务完成合并或插入。
-          return await this.enqueueBusy(input, sessionId, message, signal);
+          return await this.enqueueBusy(input, sessionId, message, signal, admitOnce);
         }
         prepared = await this.prepareExecution(input, sessionId, session, latest);
       } finally {
         releaseLock();
       }
-      // 准入完成（已占 run 占位 + 已落 USER 消息）：进入长执行前释放会话锁。
+      // 重复事件已在 prepareExecution 里收口成结果：没真正准入，不回调和释放。
       if ('terminalPhase' in prepared!) return prepared!;
+      // 准入完成（已占 run 占位 + 已落 USER 消息）：进入长执行前回调并释放会话锁。
+      admitOnce(sessionId);
       outcome = 'FAILED';
       const result = await this.completeExecution(input, sessionId, session, prepared!);
       outcome = result.terminalPhase;
@@ -407,11 +460,12 @@ export class OpenRunService {
   }
 
   /**
-   * 入队出口：忙或预约被拒时使用。哨兵带内部身份时一次事务完成合并或插入，
-   * 否则沿用原有 enqueue（source/trigger/callLog 三列照旧落库）。
+   * 入队出口：忙或预约被拒时使用。哨兵带内部身份时一次事务完成合并或插入
+   * （CHECK 排查触发走「不合并」的插入分支），否则沿用原有 enqueue
+   * （source/trigger/callLog 三列照旧落库）。入队提交后调用准入回调。
    */
   private async enqueueBusy(
-    input: OpenRunInput, sessionId: number, message: string, signal: OpenRunSignal | null,
+    input: OpenRunInput, sessionId: number, message: string, signal: OpenRunSignal | null, admitOnce: (id: number) => void,
   ): Promise<OpenRunResult> {
     if (signal == null) {
       // 落 source_type + open_trigger_id 两列（类比 scheduledTaskId 回写绑定）
@@ -419,9 +473,55 @@ export class OpenRunService {
         sessionId, input.userId, message, null, null, input.source, input.triggerId ?? null, input.callLogId ?? null,
         input.externalEvent?.id ?? null, input.externalEvent?.scope ?? null,
       );
+      admitOnce(sessionId);
       return queuedResult(sessionId);
     }
+    // 插队纠偏（V244）：会话忙或预约被拒时把消息插到队首并启动打断流程
+    if (signal.busyMode === 'INTERRUPT') {
+      return this.enqueueInterrupt(input, sessionId, message, signal, admitOnce);
+    }
     await this.enqueueSignal(input, sessionId, message, signal, 'always');
+    admitOnce(sessionId);
+    return queuedResult(sessionId);
+  }
+
+  /**
+   * 插队纠偏入队（V244）：消息插到队首（插队带末尾/普通消息之前），提交后刷新队列快照、
+   * 调用准入回调，再同步启动打断流程并立即返回（不在 60 秒窗口里等旧任务收尾）。
+   * `enqueueSignalInterrupt` 缺失（精简测试桩）降级为按排队处理；打断启动抛错只记日志，
+   * 消息已留在队首由队列后续消费，不判触发失败、不丢消息。
+   */
+  private async enqueueInterrupt(
+    input: OpenRunInput, sessionId: number, message: string, signal: OpenRunSignal, admitOnce: (id: number) => void,
+  ): Promise<OpenRunResult> {
+    const queue = this.deps.messageQueueService;
+    if (queue.enqueueSignalInterrupt == null) {
+      console.warn(`哨兵插队入队未装配，降级为排队, sessionId=${sessionId}, watcherId=${signal.watcherId}`);
+      await this.enqueueSignal(input, sessionId, message, signal, 'always');
+      admitOnce(sessionId);
+      return queuedResult(sessionId);
+    }
+    const { queueId } = await queue.enqueueSignalInterrupt({
+      sessionId,
+      userId: input.userId,
+      content: message,
+      watcherId: signal.watcherId,
+      triggeredAt: signal.triggeredAt,
+      // kind 必须透传：队列层用它把 CHECK 排查触发排除在合并身份之外（V243）
+      kind: signal.kind,
+    });
+    await this.notifyQueueChanged(sessionId, input.userId);
+    // admitOnce 不能漏：排查触发只认 onAdmitted，漏调会让排查会话 60 秒后误判「未能启动」
+    admitOnce(sessionId);
+    if (this.deps.interruptQueued == null) {
+      console.warn(`哨兵插队打断未装配，消息留在队首由队列消费, sessionId=${sessionId}, queueId=${queueId}`);
+      return queuedResult(sessionId);
+    }
+    try {
+      this.deps.interruptQueued(sessionId, input.userId, queueId);
+    } catch (e) {
+      console.warn(`哨兵插队打断启动失败, sessionId=${sessionId}, queueId=${queueId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
     return queuedResult(sessionId);
   }
 
@@ -435,6 +535,8 @@ export class OpenRunService {
       content: message,
       watcherId: signal.watcherId,
       triggeredAt: signal.triggeredAt,
+      // kind 必须透传：队列层用它把 CHECK 排查触发排除在合并之外（V243）
+      kind: signal.kind,
     }, mode);
     if (outcome !== 'miss') await this.notifyQueueChanged(sessionId, input.userId);
     return outcome;
@@ -497,10 +599,13 @@ export class OpenRunService {
     let terminalPhase: 'COMPLETED' | 'FAILED' | 'CANCELLED';
     if (this.deps.liveExecution != null) {
       // liveExecution（runExecution）内部吞掉失败/取消并落终态后正常返回，
-      // 必须回读会话真实终态（照抄 executeTask 的回读逻辑）
+      // 必须回读会话真实终态（照抄 executeTask 的回读逻辑）。
+      // 哨兵触发透传 watcherId（方案 2026-12-19 §4.1）：触发卡据此展示「信号哨兵「名称」触发」。
+      const signal = input.source === 'SIGNAL' ? normalizeSignal(input.signal) : null;
       await this.deps.liveExecution(
         session, input.userId, executionId, savedMessage, startedAt, null,
         input.source, input.externalEvent ?? null, lease,
+        input.source === 'SIGNAL' ? { kind: 'SIGNAL', refId: signal?.watcherId ?? null } : null,
       );
       const after = await this.deps.sessionService.getSession(sessionId);
       const actual = after?.phase;

@@ -1,19 +1,20 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
+import { SIGNAL_AUTO_PAUSE_THRESHOLD_MAX, SIGNAL_AUTO_PAUSE_THRESHOLD_MIN } from './types.js';
 import type { SignalWatcher, SignalWatcherCheck } from './types.js';
 import type { MysqlSignalCheckRepository, MysqlSignalWatcherRepository } from './signal.repository.js';
 import type { ContainerScriptProbe } from '../harness/container/container-script-probe.js';
+import { ScriptProbeInfrastructureError } from '../harness/container/container-script-probe.js';
 import { SignalSecretCipher } from './signal-cipher.js';
 import type { ProbeResult } from './probe-client.js';
 import type { ScriptProbeResult } from './script-probe.js';
 import type { WatcherCredentialResolver } from './watcher-credential-resolver.js';
 import {
-  WATCHER_DISABLE_AFTER_FAILURES,
   WATCHER_MAX_TRIGGERS_PER_HOUR,
   WatcherService,
   toConfiguredViewPath,
@@ -31,6 +32,9 @@ function sha256(text: string): string {
 function makeCipher(): SignalSecretCipher {
   return new SignalSecretCipher(SECRET);
 }
+
+/** V243 前的固定停用阈值（用例按旧行为构造场景时引用；不再来自生产代码）。 */
+const WATCHER_DISABLE_AFTER_FAILURES = 5;
 
 function watcher(overrides: Partial<SignalWatcher> = {}): SignalWatcher {
   return {
@@ -55,7 +59,10 @@ function watcher(overrides: Partial<SignalWatcher> = {}): SignalWatcher {
     lastChangedAt: null,
     consecutiveFailures: 0,
     triggerMode: 'NEW_SESSION',
+    busyMode: 'QUEUE',
     reuseSessionId: null,
+    specifiedSessionId: null,
+    autoPauseThreshold: null,
     createdAt: null,
     updatedAt: null,
     ...overrides,
@@ -103,6 +110,8 @@ function harness(options: {
   sessions?: WatcherSessionLookup[];
   getSession?: (id: number) => Promise<WatcherSessionLookup | null>;
   credentialResolver?: WatcherCredentialResolver | null;
+  /** 单次触发（openRun.run）最长等待时间；排查触发的准入超时用例注入短值。 */
+  triggerTimeoutMs?: number;
 } = {}): Harness {
   const watchers = new Map<number, SignalWatcher>();
   const initial = options.watcher ?? watcher();
@@ -118,8 +127,16 @@ function harness(options: {
   const scriptProbeExecute = vi.fn(async () => (options.scriptProbe
     ? options.scriptProbe()
     : { ok: true, exitCode: 0, stdout: 'body', stdoutBytes: Buffer.from('body', 'utf8'), error: null, durationMs: 5 }));
-  // openRun.run 回显入参 sessionId（真实语义：显式传 = 在该会话执行，null = 新建会话）；新建分支恒 42。
-  const openRun = { run: vi.fn(async (input?: { sessionId?: number | null }) => ({ sessionId: input?.sessionId ?? 42, messageId: 1, queued: false, terminalPhase: 'COMPLETED' as const })) };
+  // openRun.run 回显入参 sessionId（真实语义：显式传 = 在该会话执行，null = 新建会话）；
+  // 新建分支恒 42，既有 REUSE 指针回写用例依赖该值。
+  // 真实 OpenRun 在准入完成（落 USER 消息、进入长执行前）调用 onAdmitted（V243）：
+  // mock 同步调用以模拟该结论源，排查触发即可立即拿到准入结论。
+  const openRun = {
+    run: vi.fn(async (input?: { sessionId?: number | null; onAdmitted?: (sessionId: number) => void }) => {
+      input?.onAdmitted?.(input.sessionId ?? 42);
+      return { sessionId: input?.sessionId ?? 42, messageId: 1, queued: false, terminalPhase: 'COMPLETED' as const };
+    }),
+  };
   // 复用指针预检：读不到返回 null（等同会话已删）
   const getSession = options.getSession
     ? vi.fn(options.getSession)
@@ -145,15 +162,17 @@ function harness(options: {
     row.lastChangedAt = patch.lastChangedAt;
     if (patch.resetFailures !== false && row.consecutiveFailures === patch.consecutiveFailures) row.consecutiveFailures = 0;
   });
-  // 真实 recordFailure 是「单条 UPDATE 后重新读行」：同步更新库内行与独立失败状态，
-  // 但返回副本、不改调用方持有的更新前快照（否则「是否刚从 ACTIVE 变 DISABLED」判定失效）。
+  // 真实 recordFailure 是「单条 UPDATE 后重新读行」：失败状态放在独立槽位，
+  // 且绝不改调用方持有的更新前快照（否则「是否刚从 ACTIVE 变 DISABLED」判定失效）。
+  // V248：停用判定用行内 autoPauseThreshold（null=关闭，永不自动停用）。
   const failureState = new Map<number, { consecutiveFailures: number; status: string }>();
-  const recordFailure = vi.fn(async (id: number, _backoff: number, _threshold: number) => {
+  const recordFailure = vi.fn(async (id: number, _backoff: number) => {
     const snapshot = watchers.get(id);
     if (snapshot == null || snapshot.status !== 'ACTIVE') return null;
     const prev = failureState.get(id) ?? { consecutiveFailures: snapshot.consecutiveFailures, status: snapshot.status };
     const consecutiveFailures = prev.consecutiveFailures + 1;
-    const status = consecutiveFailures >= WATCHER_DISABLE_AFTER_FAILURES ? 'DISABLED' : 'ACTIVE';
+    const threshold = snapshot.autoPauseThreshold;
+    const status = threshold != null && consecutiveFailures >= threshold ? 'DISABLED' : 'ACTIVE';
     failureState.set(id, { consecutiveFailures, status });
     snapshot.consecutiveFailures = consecutiveFailures;
     snapshot.status = status;
@@ -186,6 +205,12 @@ function harness(options: {
     listDue: vi.fn(async () => [...watchers.values()].filter((w) => w.status === 'ACTIVE')),
     markChecked,
     recordFailure,
+    touchChecked: vi.fn(async (id: number) => {
+      const row = watchers.get(id);
+      if (row == null || row.status !== 'ACTIVE') return false;
+      row.lastCheckedAt = '2026-11-10 13:00:00';
+      return true;
+    }),
     delete: vi.fn(async (id: number) => { watchers.delete(id); return true; }),
   };
 
@@ -261,6 +286,7 @@ function harness(options: {
     envVarsProvider: options.envVarsProvider,
     larkUatProvider: options.larkUatProvider,
     baseUrlProvider: options.baseUrlProvider,
+    triggerTimeoutMs: options.triggerTimeoutMs,
   });
 
   return { service, watchers, sessions, checks, probeExecute, scriptProbeExecute, openRun, notify, markChecked, recordFailure, getSession, nextCheckId };
@@ -318,6 +344,117 @@ describe('WatcherService CRUD', () => {
     await expect(h.service.create(7, { ...baseInput, method: 'DELETE' })).rejects.toThrow(/GET\/POST/);
     await expect(h.service.create(7, { ...baseInput, method: 'POST', body: null })).rejects.toThrow(/请求体/);
     await expect(h.service.create(7, { ...baseInput, name: '' })).rejects.toThrow(/名称/);
+  });
+
+  it('V243 autoPauseThreshold：三态校验、新建默认关闭、编辑未下发沿用', async () => {
+    const h = harness();
+    // 新建缺省 = NULL（关闭）
+    const created = await h.service.create(7, baseInput);
+    expect(created.autoPauseThreshold).toBeNull();
+    // 新建显式开启
+    const opened = await h.service.create(7, { ...baseInput, name: 'w2', autoPauseThreshold: 3 });
+    expect(opened.autoPauseThreshold).toBe(3);
+    // 非法值拒绝：0 / 负数 / 小数 / 越界
+    await expect(h.service.create(7, { ...baseInput, name: 'w3', autoPauseThreshold: 0 })).rejects.toThrow(/自动停用阈值/);
+    await expect(h.service.create(7, { ...baseInput, name: 'w3', autoPauseThreshold: -1 })).rejects.toThrow(/自动停用阈值/);
+    await expect(h.service.create(7, { ...baseInput, name: 'w3', autoPauseThreshold: 1.5 })).rejects.toThrow(/自动停用阈值/);
+    await expect(h.service.create(7, { ...baseInput, name: 'w3', autoPauseThreshold: 101 })).rejects.toThrow(/自动停用阈值/);
+    // 编辑未下发沿用库值；显式 null 关闭；显式数值覆盖
+    await h.service.update(7, opened.id, {});
+    expect(h.watchers.get(opened.id)!.autoPauseThreshold).toBe(3);
+    await h.service.update(7, opened.id, { autoPauseThreshold: null });
+    expect(h.watchers.get(opened.id)!.autoPauseThreshold).toBeNull();
+    await h.service.update(7, opened.id, { autoPauseThreshold: 10 });
+    expect(h.watchers.get(opened.id)!.autoPauseThreshold).toBe(10);
+  });
+
+  it('V243 copyFrom 继承自动停用阈值', async () => {
+    const h = harness();
+    const source = await h.service.create(7, { ...baseInput, headers: { Authorization: 'Bearer t' }, autoPauseThreshold: 7 });
+    const copied = await h.service.create(7, { ...baseInput, name: '副本', copyFrom: source.id });
+    expect(copied.autoPauseThreshold).toBe(7);
+    // 显式下发覆盖继承
+    const copied2 = await h.service.create(7, { ...baseInput, name: '副本2', copyFrom: source.id, autoPauseThreshold: null });
+    expect(copied2.autoPauseThreshold).toBeNull();
+  });
+
+  it('V244 busyMode：默认 QUEUE、白名单校验、NEW_SESSION 拒绝 INTERRUPT、编辑沿用与切新建归位', async () => {
+    const h = harness();
+    const created = await h.service.create(7, baseInput);
+    expect(created.busyMode).toBe('QUEUE');
+    expect(h.watchers.get(created.id)!.busyMode).toBe('QUEUE');
+    // 复用/指定模式可显式 INTERRUPT（大小写不敏感）
+    const reuse = await h.service.create(7, { ...baseInput, name: 'w2', triggerMode: 'REUSE_SESSION', busyMode: 'interrupt' });
+    expect(reuse.busyMode).toBe('INTERRUPT');
+    expect(h.watchers.get(reuse.id)!.busyMode).toBe('INTERRUPT');
+    const specified = await h.service.create(7, {
+      ...baseInput, name: 'w3', triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 42, busyMode: 'INTERRUPT',
+    });
+    expect(specified.busyMode).toBe('INTERRUPT');
+    // 非法值拒绝
+    await expect(h.service.create(7, { ...baseInput, name: 'w4', busyMode: 'BOGUS' })).rejects.toThrow(/忙时行为/);
+    await expect(h.service.create(7, { ...baseInput, name: 'w4', busyMode: '' })).rejects.toThrow(/忙时行为/);
+    // 新建会话模式显式 INTERRUPT 拒绝；显式 QUEUE 允许
+    await expect(h.service.create(7, { ...baseInput, name: 'w4', triggerMode: 'NEW_SESSION', busyMode: 'INTERRUPT' }))
+      .rejects.toThrow(/每次新建会话模式不支持忙时插队/);
+    const queue = await h.service.create(7, { ...baseInput, name: 'w5', triggerMode: 'NEW_SESSION', busyMode: 'QUEUE' });
+    expect(queue.busyMode).toBe('QUEUE');
+    // 编辑未下发沿用库值
+    await h.service.update(7, reuse.id, { name: 'renamed' });
+    expect(h.watchers.get(reuse.id)!.busyMode).toBe('INTERRUPT');
+    // 切到 NEW_SESSION 且未下发 busyMode：自动归 QUEUE
+    await h.service.update(7, reuse.id, { triggerMode: 'NEW_SESSION' });
+    expect(h.watchers.get(reuse.id)!.busyMode).toBe('QUEUE');
+    // 显式 INTERRUPT + NEW_SESSION 拒绝
+    await expect(h.service.update(7, reuse.id, { busyMode: 'INTERRUPT' })).rejects.toThrow(/每次新建会话模式不支持忙时插队/);
+  });
+
+  it('V244 copyFrom 继承忙时行为：目标非新建模式才继承，新建/未传触发方式落 QUEUE', async () => {
+    const h = harness();
+    const source = await h.service.create(7, {
+      ...baseInput, headers: { Authorization: 'Bearer t' }, triggerMode: 'REUSE_SESSION', busyMode: 'INTERRUPT',
+    });
+    // 显式复用模式：继承源 busyMode
+    const copied = await h.service.create(7, { ...baseInput, name: '副本', copyFrom: source.id, triggerMode: 'REUSE_SESSION' });
+    expect(copied.busyMode).toBe('INTERRUPT');
+    // 未传 triggerMode（默认 NEW_SESSION）：不继承，落 QUEUE
+    const copiedNew = await h.service.create(7, { ...baseInput, name: '副本2', copyFrom: source.id });
+    expect(copiedNew.busyMode).toBe('QUEUE');
+    // 小写 new_session 同样不继承
+    const copiedLower = await h.service.create(7, { ...baseInput, name: '副本3', copyFrom: source.id, triggerMode: 'new_session' });
+    expect(copiedLower.busyMode).toBe('QUEUE');
+    // 显式下发覆盖继承
+    const copiedExplicit = await h.service.create(7, {
+      ...baseInput, name: '副本4', copyFrom: source.id, triggerMode: 'REUSE_SESSION', busyMode: 'QUEUE',
+    });
+    expect(copiedExplicit.busyMode).toBe('QUEUE');
+  });
+
+  it('V244 只改 busyMode 不重置判定基线', async () => {
+    const h = harness({
+      watcher: watcher({
+        lastValueHash: 'abc', lastChangedAt: '2026-12-19 10:00:00', triggerMode: 'REUSE_SESSION', busyMode: 'QUEUE',
+      }),
+    });
+    await h.service.update(7, 1, { busyMode: 'INTERRUPT' });
+    const row = h.watchers.get(1)!;
+    expect(row.busyMode).toBe('INTERRUPT');
+    expect(row.lastValueHash).toBe('abc');
+    expect(row.lastChangedAt).toBe('2026-12-19 10:00:00');
+  });
+
+  it('V244 存量非法组合（NEW_SESSION + INTERRUPT）触发时按 QUEUE 生效、视图归一', async () => {
+    const h = harness({
+      watcher: watcher({
+        lastValueHash: 'different', triggerMode: 'NEW_SESSION', busyMode: 'INTERRUPT',
+      }),
+      probe: () => probeResult({ body: 'new-body', bodyBytes: Buffer.from('new-body', 'utf8') }),
+    });
+    const view = await h.service.get(7, 1);
+    expect(view.busyMode).toBe('QUEUE');
+    await h.service.runCheck(1);
+    const arg = h.openRun.run.mock.calls[0]![0] as { signal: { busyMode?: string } };
+    expect(arg.signal.busyMode).toBe('QUEUE');
   });
 
   it('resets the baseline when a compare-affecting field changes', async () => {
@@ -548,7 +685,7 @@ describe('WatcherService.runCheck', () => {
     expect(arg.sessionId).toBeNull();
     expect(arg.admissionBinding).toEqual({ kind: 'SIGNAL_WATCHER', watcherId: 1 });
     // 内部哨兵身份（技术方案 2026-12-15 §3.1）：稳定 watcherId + 秒精度触发时间，仅内部传参
-    expect(arg.signal).toMatchObject({ watcherId: 1 });
+    expect(arg.signal).toMatchObject({ watcherId: 1, busyMode: 'QUEUE' });
     expect((arg.signal as { triggeredAt: string }).triggeredAt).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(String(arg.message)).toContain('new-body');
     expect(String(arg.message)).toContain('old-body');
@@ -557,6 +694,22 @@ describe('WatcherService.runCheck', () => {
     expect(h.watchers.get(1)!.lastValueHash)
       .toBe(sha256('new-body'));
     expect(h.watchers.get(1)!.lastChangedAt).toBeTruthy();
+  });
+
+  it('V244 runCheck 透传探针后重读的 busyMode（在途编辑立即生效）', async () => {
+    const h = harness({
+      watcher: watcher({
+        lastValueHash: 'different', triggerMode: 'REUSE_SESSION', reuseSessionId: 42, busyMode: 'QUEUE',
+      }),
+      probe: () => {
+        // 探针在途期间用户把忙时行为改成 INTERRUPT：触发必须按新值走
+        h.watchers.get(1)!.busyMode = 'INTERRUPT';
+        return probeResult({ body: 'new-body', bodyBytes: Buffer.from('new-body', 'utf8') });
+      },
+    });
+    await h.service.runCheck(1);
+    const arg = h.openRun.run.mock.calls[0]![0] as { signal: { busyMode?: string } };
+    expect(arg.signal.busyMode).toBe('INTERRUPT');
   });
 
   it('does nothing when the row is gone or not ACTIVE', async () => {
@@ -598,17 +751,28 @@ describe('WatcherService.runCheck', () => {
 
   it('notifies once when the failure threshold disables the watcher', async () => {
     const h = harness({
-      watcher: watcher({ consecutiveFailures: WATCHER_DISABLE_AFTER_FAILURES - 1 }),
+      watcher: watcher({ autoPauseThreshold: 5, consecutiveFailures: 4 }),
       probe: () => probeResult({ ok: false, error: 'timeout' }),
     });
     await h.service.runCheck(1);
     expect(h.notify).toHaveBeenCalledTimes(1);
-    expect(h.notify.mock.calls[0]![0]).toMatchObject({ watcherId: 1, failures: WATCHER_DISABLE_AFTER_FAILURES });
+    expect(h.notify.mock.calls[0]![0]).toMatchObject({ watcherId: 1, failures: 5, threshold: 5, sessionId: 42, checkError: null });
+  });
+
+  it('V243 阈值关闭时永不自动停用：失败只累加计数并退避，不发站内信', async () => {
+    const h = harness({
+      watcher: watcher({ autoPauseThreshold: null, consecutiveFailures: 100 }),
+      probe: () => probeResult({ ok: false, error: 'timeout' }),
+    });
+    await h.service.runCheck(1);
+    expect(h.recordFailure).toHaveBeenCalledTimes(1);
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(h.openRun.run).not.toHaveBeenCalled();
   });
 
   it('does not notify before the threshold is reached', async () => {
     const h = harness({
-      watcher: watcher({ consecutiveFailures: WATCHER_DISABLE_AFTER_FAILURES - 2 }),
+      watcher: watcher({ autoPauseThreshold: 5, consecutiveFailures: 3 }),
       probe: () => probeResult({ ok: false, error: 'timeout' }),
     });
     await h.service.runCheck(1);
@@ -860,7 +1024,11 @@ describe('信号哨兵新旧值摘要（V202/V203 回归）', () => {
   it('触发失败连续 5 次达到阈值自动停用（markChecked 不得把连败清零）', async () => {
     let round = 0;
     const h = harness({
-      watcher: watcher({ lastValueHash: 'seed', lastValueSnippet: 'seed' }),
+      // V248：停用阈值按哨兵 auto_pause_threshold 判定，本用例显式配成旧口径的 5
+      watcher: watcher({
+        lastValueHash: 'seed', lastValueSnippet: 'seed',
+        autoPauseThreshold: WATCHER_DISABLE_AFTER_FAILURES,
+      }),
       probe: () => {
         round += 1;
         const body = `body-${round}`;
@@ -1606,6 +1774,130 @@ describe('WatcherService.create 复制继承（copyFrom）', () => {
   });
 });
 
+describe('V243 达阈值自动停用后续流程（排查会话 + 站内信）', () => {
+  /** 构造一个第 N 次失败后达阈值的哨兵（阈值 5，已累积 4 次失败）。 */
+  function thresholdHarness(overrides: Partial<Parameters<typeof watcher>[0]> = {}) {
+    return harness({
+      watcher: watcher({ autoPauseThreshold: 5, consecutiveFailures: 4, ...overrides }),
+      probe: () => probeResult({ ok: false, error: 'timeout' }),
+    });
+  }
+
+  it('停用后发起排查会话：source=SIGNAL、kind=CHECK、消息含失败原因与哨兵信息，站内信带 sessionId', async () => {
+    const h = thresholdHarness();
+    h.checks.push({
+      id: 900, watcherId: 1, checkedAt: '2026-12-19 09:00:00', httpStatus: null, exitCode: null,
+      valueHash: null, oldValueSnippet: null, newValueSnippet: null, changed: 0,
+      triggeredSessionId: null, error: 'connect ECONNREFUSED', durationMs: 100, warning: null,
+    } as SignalWatcherCheck);
+    await h.service.runCheck(1);
+    // 排查触发：独立于普通变化触发（本轮探针失败不触发普通触发）
+    expect(h.openRun.run).toHaveBeenCalledTimes(1);
+    const arg = h.openRun.run.mock.calls[0]![0] as Record<string, unknown>;
+    expect(arg.source).toBe('SIGNAL');
+    expect((arg.signal as { kind: string }).kind).toBe('CHECK');
+    expect((arg.signal as { watcherId: number }).watcherId).toBe(1);
+    const promptText = String(arg.message);
+    // 失败次数以库内最新行为准（真实 DB 行已含本次累加；fake 槽位语义差异不断言具体数字）
+    expect(promptText).toMatch(/连续失败 \d+ 次（自动停用阈值 5），已自动停用/);
+    expect(promptText).toContain('connect ECONNREFUSED');
+    expect(promptText).toContain('不要自动修改哨兵配置或重新启用哨兵');
+    // 站内信：准入成功（mock openRun 同步调用 onAdmitted），带会话 id
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify.mock.calls[0]![0]).toMatchObject({ watcherId: 1, failures: 5, threshold: 5, sessionId: 42, checkError: null });
+    // 排查触发不写本轮 check 行的 triggeredSessionId（本轮行是探针失败行）
+    expect(h.checks.every((c) => c.triggeredSessionId === null)).toBe(true);
+  });
+
+  it('V244 排查触发沿用哨兵忙时行为（INTERRUPT 随 signal 透传）', async () => {
+    const h = thresholdHarness({ triggerMode: 'REUSE_SESSION', reuseSessionId: 42, busyMode: 'INTERRUPT' });
+    await h.service.runCheck(1);
+    const arg = h.openRun.run.mock.calls[0]![0] as { signal: { kind: string; busyMode?: string } };
+    expect(arg.signal.kind).toBe('CHECK');
+    expect(arg.signal.busyMode).toBe('INTERRUPT');
+  });
+
+  it('REUSE_SESSION：指针有效沿用；新建的排查会话回写复用指针', async () => {
+    // 指针已建（42）：排查触发复用它，不回写
+    const reuse = thresholdHarness({ triggerMode: 'REUSE_SESSION', reuseSessionId: 42 });
+    await reuse.service.runCheck(1);
+    expect(reuse.openRun.run.mock.calls[0]![0].sessionId).toBe(42);
+    expect(reuse.notify.mock.calls[0]![0].sessionId).toBe(42);
+    expect(reuse.watchers.get(1)!.reuseSessionId).toBe(42);
+
+    // 指针未建：走新建（mock 回 42），准入成功后回写指针
+    const fresh = thresholdHarness({ triggerMode: 'REUSE_SESSION', reuseSessionId: null });
+    await fresh.service.runCheck(1);
+    expect(fresh.openRun.run.mock.calls[0]![0].sessionId).toBeNull();
+    expect(fresh.notify.mock.calls[0]![0].sessionId).toBe(42);
+    expect(fresh.watchers.get(1)!.reuseSessionId).toBe(42);
+  });
+
+  it('SPECIFIED_SESSION：失效不降级新建，按「未能启动」口径写站内信', async () => {
+    const h = thresholdHarness({
+      triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 42,
+      // 会话已删：assertSpecifiedSession 抛 SESSION_NOT_FOUND（getSession 生产契约）
+    });
+    h.getSession.mockImplementation(async () => {
+      throw new BusinessException(ErrorCode.SESSION_NOT_FOUND);
+    });
+    await h.service.runCheck(1);
+    expect(h.openRun.run).not.toHaveBeenCalled();
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify.mock.calls[0]![0]).toMatchObject({ watcherId: 1, threshold: 5, sessionId: null });
+    expect(String(h.notify.mock.calls[0]![0].checkError)).not.toBe('');
+  });
+
+  it('准入失败（openRun 抛异常）：哨兵保持 DISABLED、不重试，原因写站内信', async () => {
+    const h = thresholdHarness();
+    h.openRun.run.mockRejectedValueOnce(new BusinessException(ErrorCode.BUDGET_EXCEEDED, '预算不足'));
+    await h.service.runCheck(1);
+    expect(h.openRun.run).toHaveBeenCalledTimes(1); // 不重试
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify.mock.calls[0]![0]).toMatchObject({ sessionId: null });
+    expect(String(h.notify.mock.calls[0]![0].checkError)).toContain('预算不足');
+    // 停用状态在 fake 的独立槽位（真实 DB 落行）：不发通知二次、不复活即等价于保持 DISABLED
+    expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('准入等待超时：按「未能启动」写站内信，不判失败重试', async () => {
+    const h = harness({
+      watcher: watcher({ autoPauseThreshold: 5, consecutiveFailures: 4 }),
+      probe: () => probeResult({ ok: false, error: 'timeout' }),
+      triggerTimeoutMs: 20, // 注入短超时，避免用例等满 60 秒
+    });
+    h.openRun.run.mockImplementationOnce(async () => {
+      // openRun 永不回调 onAdmitted（模拟等会话锁）：promise 永不 resolve，
+      // 由 runTriggerForAdmission 的超时包装给出结论
+      await new Promise(() => undefined);
+    });
+    await h.service.runCheck(1);
+    expect(h.openRun.run).toHaveBeenCalledTimes(1);
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify.mock.calls[0]![0]).toMatchObject({ sessionId: null, threshold: 5 });
+    expect(String(h.notify.mock.calls[0]![0].checkError)).toContain('超时');
+  });
+
+  it('阈值关闭（NULL）：失败只累加计数，不发起排查会话、不发站内信', async () => {
+    const h = harness({
+      watcher: watcher({ autoPauseThreshold: null, consecutiveFailures: 100 }),
+      probe: () => probeResult({ ok: false, error: 'timeout' }),
+    });
+    await h.service.runCheck(1);
+    expect(h.openRun.run).not.toHaveBeenCalled();
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(h.watchers.get(1)!.status).toBe('ACTIVE');
+  });
+
+  it('排查触发不写轮询记录、不占每小时限流（仅有本轮探针失败一行）', async () => {
+    const h = thresholdHarness();
+    await h.service.runCheck(1);
+    // 方案 §4.1「不写 signal_watcher_check 行」：诊断触发落 USER 消息但不产生新 check 行
+    expect(h.checks).toHaveLength(1);
+    expect(h.checks[0]!.triggeredSessionId).toBeNull();
+  });
+});
+
 describe('WatcherService 管理后台只读', () => {
   it('getForAdmin 跨用户返回脱敏详情 + userId', async () => {
     const h = harness();
@@ -1807,6 +2099,618 @@ describe('存量 {{...}} 字面量头的兼容', () => {
     expect(h.probeExecute).toHaveBeenCalledTimes(1);
     expect(h.probeExecute.mock.calls[0]![0].headers).toEqual({ 'X-Tpl': '{{EVIL}}', Accept: 'json' });
   });
+});
+
+// ── Shell 脚本探针分流（V189，docs/plan/2026-11/2026-11-10-shell-script-signal-watcher-technical-design.md）──
+
+describe('SCRIPT 哨兵（V189）', () => {
+  let projectsRoot: string;
+  beforeEach(() => {
+    projectsRoot = mkdtempSync(join(tmpdir(), 'mao-script-sentinel-'));
+  });
+  afterEach(() => {
+    rmSync(projectsRoot, { recursive: true, force: true });
+  });
+
+  function scriptWatcher(overrides: Partial<SignalWatcher> = {}): SignalWatcher {
+    return watcher({
+      name: '磁盘',
+      url: '',
+      method: 'GET',
+      intervalMinutes: 10,
+      compareMode: 'JSON_FIELD',
+      jsonPath: 'free',
+      probeType: 'SCRIPT',
+      scriptPath: 'ops/sentinels/disk.sh',
+      scriptTimeoutSeconds: 60,
+      ...overrides,
+    });
+  }
+
+  function scriptProbeResult(overrides: Partial<ScriptProbeResult> = {}): ScriptProbeResult {
+    return {
+      ok: true,
+      exitCode: 0,
+      stdout: '{"free": 100}',
+      stdoutBytes: Buffer.from('{"free": 100}', 'utf8'),
+      error: null,
+      durationMs: 30,
+      ...overrides,
+    };
+  }
+
+  function writeUserScript(userId: number, relative: string, content: string): string {
+    const full = join(projectsRoot, String(userId), 'projects', relative);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+    return full;
+  }
+
+  function scriptInput(overrides: Partial<WatcherInput> = {}): WatcherInput {
+    return {
+      ...baseInput,
+      name: '磁盘',
+      url: '',
+      intervalMinutes: 10,
+      compareMode: 'JSON_FIELD',
+      jsonPath: 'free',
+      probeType: 'SCRIPT',
+      scriptPath: 'ops/sentinels/disk.sh',
+      scriptTimeoutSeconds: 60,
+      ...overrides,
+    };
+  }
+
+  it('create：落库 probeType/scriptPath/scriptTimeoutSeconds，HTTP 侧字段归空', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+    const view = await h.service.create(7, scriptInput());
+    expect(view.probeType).toBe('SCRIPT');
+    expect(view.scriptPath).toBe('ops/sentinels/disk.sh');
+    expect(view.scriptTimeoutSeconds).toBe(60);
+    expect(view.url).toBe('');
+    expect(view.headers).toEqual({});
+    const row = h.watchers.get(view.id)!;
+    expect(row.probeType).toBe('SCRIPT');
+    expect(row.headersJson).toBeNull();
+    expect(row.body).toBeNull();
+  });
+
+  it('create：校验矩阵（STATUS_CODE/间隔<1/.. 段/绝对路径/文件不存在/超大小）', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    const cases: Array<{ input: Partial<WatcherInput>; message: string }> = [
+      { input: { compareMode: 'STATUS_CODE' }, message: 'HASH/JSON_FIELD' },
+      { input: { intervalMinutes: 0 }, message: '1~1440' },
+      { input: { scriptPath: 'ops/../other/check.sh' }, message: '..' },
+      { input: { scriptPath: '/etc/passwd' }, message: '越出项目工作区' },
+      { input: { scriptPath: 'ops/sentinels/missing.sh' }, message: '脚本文件不存在' },
+    ];
+    for (const c of cases) {
+      await expect(h.service.create(7, scriptInput(c.input))).rejects.toThrow(c.message);
+    }
+    // 超大小：256KB 上限
+    writeUserScript(7, 'ops/sentinels/big.sh', 'x'.repeat(256 * 1024 + 1));
+    await expect(h.service.create(7, scriptInput({ scriptPath: 'ops/sentinels/big.sh' }))).rejects.toThrow('过大');
+    const accepted = await h.service.create(7, scriptInput({ name: '一分钟', intervalMinutes: 1 }));
+    expect(accepted.intervalMinutes).toBe(1);
+  });
+
+  it('create：接受本人 projects 根内绝对路径并归一化为相对路径落库', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    const absolute = writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    const view = await h.service.create(7, scriptInput({ scriptPath: absolute }));
+    expect(view.scriptPath).toBe('ops/sentinels/disk.sh');
+    expect(h.watchers.get(view.id)!.scriptPath).toBe('ops/sentinels/disk.sh');
+  });
+
+  it('create：存储根为软链时接受 realpath 视角的根内绝对路径', async () => {
+    const linkRoot = join(tmpdir(), `mao-script-root-abs-${process.pid}-${Date.now()}`);
+    symlinkSync(projectsRoot, linkRoot);
+    try {
+      const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: linkRoot });
+      const absolute = realpathSync(writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n'));
+      const view = await h.service.create(7, scriptInput({ scriptPath: absolute }));
+      expect(view.scriptPath).toBe('ops/sentinels/disk.sh');
+      await expect(h.service.create(7, scriptInput({ scriptPath: join(realpathSync(projectsRoot), 'other.sh') })))
+        .rejects.toThrow('越出项目工作区');
+    } finally {
+      unlinkSync(linkRoot);
+    }
+  });
+
+  it('create：相对路径经软链时原样落库（不解析为真实目标）', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    const target = writeUserScript(7, 'ops/sentinels/v2.sh', 'echo ok\n');
+    const link = join(projectsRoot, '7', 'projects', 'ops/sentinels/current.sh');
+    symlinkSync(target, link);
+    const view = await h.service.create(7, scriptInput({ scriptPath: 'ops/sentinels/current.sh' }));
+    expect(view.scriptPath).toBe('ops/sentinels/current.sh');
+  });
+
+  it('create：缺文件报错带项目根与解析路径，项目缺失单独提示', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    await expect(h.service.create(7, scriptInput({ scriptPath: 'ops/sentinels/missing.sh' })))
+      .rejects.toThrow(/脚本文件不存在：ops\/sentinels\/missing\.sh（解析路径：.*；项目工作区根：/);
+    await expect(h.service.create(7, scriptInput({ scriptPath: 'no-such-project/check.sh' })))
+      .rejects.toThrow('项目不存在');
+  });
+
+  it('runCheck：首轮建基线（exit_code=0、httpStatus=null），不触发', async () => {
+    const h = harness({ watcher: scriptWatcher(), scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+    await h.service.runCheck(1);
+    expect(h.openRun.run).not.toHaveBeenCalled();
+    expect(h.checks).toHaveLength(1);
+    expect(h.checks[0]).toMatchObject({ exitCode: 0, httpStatus: null, changed: 0 });
+    // JSON_FIELD 判定值 = 提取路径取值的规范化文本（100），不是 stdout 全文
+    expect(h.watchers.get(1)!.lastValueHash).toBe(sha256('100'));
+    // 假执行器收到绝对路径与白名单 env（含 MAO_WATCHER_ID，不含后端进程变量）
+    const call = h.scriptProbeExecute.mock.calls[0]![0]!;
+    // 下发路径为配置视角（存储根软链不解析 realpath）：容器内只有与配置逐字节一致的挂载点
+    expect(call.scriptPath).toBe(join(projectsRoot, '7', 'projects', 'ops/sentinels/disk.sh'));
+    expect(call.env.MAO_WATCHER_ID).toBe('1');
+    expect(call.env.MAO_WATCHER_NAME).toBe('磁盘');
+    expect(call.env.APP_SIGNAL_SECRET).toBeUndefined();
+    expect(call.timeoutSeconds).toBe(60);
+  });
+
+  it('runCheck：变化触发会话，{url} 渲染脚本路径、{diff} 为 stdout 新旧片段', async () => {
+    const h = harness({
+      watcher: scriptWatcher({ lastValueHash: sha256('{"free": 100}'), lastValueSnippet: '{"free": 100}' }),
+      scriptProbe: () => scriptProbeResult({ stdout: '{"free": 88}', stdoutBytes: Buffer.from('{"free": 88}', 'utf8') }),
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 88}\'\n');
+    await h.service.runCheck(1);
+    expect(h.openRun.run).toHaveBeenCalledTimes(1);
+    const run = h.openRun.run.mock.calls[0]![0]!;
+    expect(run.source).toBe('SIGNAL');
+    expect(run.message).toContain('ops/sentinels/disk.sh');
+    expect(run.message).toContain('88');
+    expect(h.checks[0]).toMatchObject({ changed: 1, exitCode: 0, triggeredSessionId: 42 });
+  });
+
+  it('runCheck：非零退出判失败（error 取 stderr、check 行记 exit_code、计连败）', async () => {
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: () => scriptProbeResult({ ok: false, exitCode: 3, stdout: null, stdoutBytes: null, error: '上游拒绝' }),
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'exit 3\n');
+    await h.service.runCheck(1);
+    expect(h.openRun.run).not.toHaveBeenCalled();
+    expect(h.checks).toHaveLength(1);
+    expect(h.checks[0]).toMatchObject({ exitCode: 3, httpStatus: null, error: '上游拒绝' });
+  });
+
+  it('runCheck：脚本路径软链逃逸到 projects 外 → 记失败不执行', async () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), 'mao-script-outside-'));
+    try {
+      const h = harness({ watcher: scriptWatcher(), scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+      const outsideScript = join(outsideDir, 'evil.sh');
+      writeFileSync(outsideScript, 'echo pwned\n');
+      // 项目内放一个指向 projects 外的软链
+      const linkDir = join(projectsRoot, '7', 'projects', 'ops', 'sentinels');
+      mkdirSync(linkDir, { recursive: true });
+      symlinkSync(outsideScript, join(linkDir, 'disk.sh'));
+      await h.service.runCheck(1);
+      expect(h.scriptProbeExecute).not.toHaveBeenCalled();
+      expect(h.openRun.run).not.toHaveBeenCalled();
+      expect(h.checks).toHaveLength(1);
+      expect(h.checks[0]!.error).toContain('越出项目工作区');
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('runCheck：脚本文件被删 → 记失败走退避', async () => {
+    const h = harness({ watcher: scriptWatcher(), scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    mkdirSync(join(projectsRoot, '7', 'projects', 'ops', 'sentinels'), { recursive: true });
+    await h.service.runCheck(1);
+    expect(h.scriptProbeExecute).not.toHaveBeenCalled();
+    expect(h.checks).toHaveLength(1);
+    expect(h.checks[0]!.error).toContain('脚本文件不存在');
+  });
+
+  it('runCheck：非零退出连续 5 次自动停用并发通知（阈值 5）', async () => {
+    const h = harness({
+      watcher: scriptWatcher({ lastValueHash: sha256('base'), autoPauseThreshold: 5 }),
+      scriptProbe: () => scriptProbeResult({ ok: false, exitCode: 2, stdout: null, stdoutBytes: null, error: 'boom' }),
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'exit 2\n');
+    for (let i = 0; i < 5; i += 1) {
+      await h.service.runCheck(1);
+    }
+    expect(h.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('update：切换 probeType/scriptPath 重置基线；仅改 timeout 不重置', async () => {
+    const h = harness({ scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    writeUserScript(7, 'ops/sentinels/disk2.sh', 'echo ok2\n');
+    // harness 预置了 id=1 的默认 HTTP 哨兵：create 的新哨兵 id 是 2，必须按返回 id 取行
+    const created = await h.service.create(7, scriptInput());
+    const row = () => h.watchers.get(created.id)!;
+    await h.service.update(7, created.id, {}).catch(() => undefined);
+    // 直接模拟库里有基线：通过 repo patch 写入
+    row().lastValueHash = sha256('base');
+    row().lastValueSnippet = 'base';
+    // 只改 timeout：不重置基线
+    await h.service.update(7, created.id, { scriptTimeoutSeconds: 120 });
+    expect(row().lastValueHash).toBe(sha256('base'));
+    expect(row().scriptTimeoutSeconds).toBe(120);
+    // 改脚本路径：重置基线
+    await h.service.update(7, created.id, { scriptPath: 'ops/sentinels/disk2.sh' });
+    expect(row().lastValueHash).toBeNull();
+    expect(row().scriptPath).toBe('ops/sentinels/disk2.sh');
+  });
+
+  it('test：返回 exitCode 与 stdout 样例', async () => {
+    const h = harness({ watcher: scriptWatcher(), scriptProbe: scriptProbeResult, scriptProjectsRoot: projectsRoot });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+    const result = await h.service.test(7, 1);
+    expect(result).toMatchObject({ exitCode: 0, httpStatus: null, parseOk: true, sample: '{"free": 100}' });
+    expect(result.valueHash).toBe(sha256('100'));
+  });
+
+  it('test：SCRIPT 样例取 stdout 前 500 字（§4 步骤 4.2 定案，与 HTTP 的 200 字口径分流）', async () => {
+    const longStdout = 'x'.repeat(700);
+    const h = harness({
+      watcher: scriptWatcher({ compareMode: 'HASH', jsonPath: null }),
+      scriptProbe: () => scriptProbeResult({ stdout: longStdout, stdoutBytes: Buffer.from(longStdout, 'utf8') }),
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo long\n');
+    const result = await h.service.test(7, 1);
+    expect(result.sample).toHaveLength(500);
+    expect(result.sample).toBe('x'.repeat(500));
+  });
+
+  it('runCheck：Docker 模式走容器桥，不在宿主执行', async () => {
+    const execute = vi.fn(async () => scriptProbeResult());
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      containerScriptProbe: { enabledFor: async () => true, execute },
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+    await h.service.runCheck(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ userId: 7, agentId: 3 }));
+    expect(h.scriptProbeExecute).not.toHaveBeenCalled();
+    expect(h.watchers.get(1)!.lastValueHash).toBe(sha256('100'));
+  });
+
+  it('runCheck：存储根为挂载根软链时下发配置视角路径（容器重建后探针不再报「文件不存在」）', async () => {
+    // 复刻生产结构：存储根是软链（/opt/mao-data -> /data/mao-data 的反向：软链 -> 真实目录），
+    // 容器内挂载点等于配置视角。若下发 realpath 解析出的宿主真实路径，容器内将不可达——
+    // 修复后下发的必须是软链（配置）视角路径。
+    const linkRoot = join(tmpdir(), `mao-script-root-link-${process.pid}-${Date.now()}`);
+    symlinkSync(projectsRoot, linkRoot);
+    try {
+      const execute = vi.fn(async (_input: {
+        userId: number; agentId: number; scriptPath: string; timeoutSeconds: number; env: Record<string, string>;
+      }) => scriptProbeResult());
+      const h = harness({
+        watcher: scriptWatcher(),
+        scriptProbe: scriptProbeResult,
+        scriptProjectsRoot: linkRoot,
+        containerScriptProbe: { enabledFor: async () => true, execute },
+      });
+      writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+      await h.service.runCheck(1);
+      expect(execute).toHaveBeenCalledTimes(1);
+      // 断言下发路径保持配置（软链）视角，而非 realpath 解析后的宿主真实路径
+      expect(execute.mock.calls[0]![0]!.scriptPath).toBe(join(linkRoot, '7', 'projects', 'ops/sentinels/disk.sh'));
+      // 安全校验不受影响：软链逃逸仍被拦截（另见既有逃逸用例）
+      expect(h.watchers.get(1)!.lastValueHash).toBe(sha256('100'));
+    } finally {
+      unlinkSync(linkRoot);
+    }
+  });
+
+  it('runCheck：容器桥关闭时仍在宿主执行', async () => {
+    const execute = vi.fn(async () => scriptProbeResult());
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      containerScriptProbe: { enabledFor: async () => false, execute },
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo \'{"free": 100}\'\n');
+    await h.service.runCheck(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(h.scriptProbeExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('runCheck：容器基础设施失败不计入连败、不回退宿主', async () => {
+    const execute = vi.fn(async () => { throw new ScriptProbeInfrastructureError('容器未就绪：docker down'); });
+    const h = harness({
+      watcher: scriptWatcher({ consecutiveFailures: 4 }),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      containerScriptProbe: { enabledFor: async () => true, execute },
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    for (let i = 0; i < 5; i += 1) await h.service.runCheck(1);
+    expect(h.scriptProbeExecute).not.toHaveBeenCalled();
+    expect(h.recordFailure).not.toHaveBeenCalled();
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(h.watchers.get(1)!.status).toBe('ACTIVE');
+    expect(h.watchers.get(1)!.consecutiveFailures).toBe(4);
+    expect(h.watchers.get(1)!.lastCheckedAt).toBe('2026-11-10 13:00:00');
+    expect(h.checks).toHaveLength(5);
+    expect(h.checks[0]!.error).toContain('容器未就绪');
+    expect(h.checks[0]!.exitCode).toBeNull();
+  });
+
+  it('runCheck：脚本文件不存在时不拉起容器', async () => {
+    const execute = vi.fn(async () => scriptProbeResult());
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProjectsRoot: projectsRoot,
+      containerScriptProbe: { enabledFor: async () => true, execute },
+    });
+    mkdirSync(join(projectsRoot, '7', 'projects', 'ops', 'sentinels'), { recursive: true });
+    await h.service.runCheck(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(h.checks[0]!.error).toContain('脚本文件不存在');
+  });
+
+  it('test：容器基础设施失败只出现在返回值，不写库', async () => {
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProjectsRoot: projectsRoot,
+      containerScriptProbe: {
+        enabledFor: async () => true,
+        execute: async () => { throw new ScriptProbeInfrastructureError('容器运行时版本待升级，本轮跳过'); },
+      },
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo ok\n');
+    const result = await h.service.test(7, 1);
+    expect(result.error).toContain('版本待升级');
+    expect(h.checks).toHaveLength(0);
+    expect(h.watchers.get(1)!.lastCheckedAt).toBeNull();
+  });
+});
+
+// ── SCRIPT 哨兵凭据 env 注入（2026-11-20，与 agent shell 工具同注入面）────────
+// 推翻 2026-11-10「占位符机制不扩展到脚本」的非目标决策：每次探针现取凭据（等价 shell
+// 每命令前刷新），GIT_TOKEN 按绑定 Agent 允许域解析，单项失败告警跳过不阻断探针。
+describe('SCRIPT 哨兵凭据 env 注入（2026-11-20）', () => {
+  let projectsRoot: string;
+  let homeRoot: string;
+  beforeEach(() => {
+    projectsRoot = mkdtempSync(join(tmpdir(), 'mao-script-cred-'));
+    homeRoot = mkdtempSync(join(tmpdir(), 'mao-script-home-'));
+  });
+  afterEach(() => {
+    rmSync(projectsRoot, { recursive: true, force: true });
+    rmSync(homeRoot, { recursive: true, force: true });
+  });
+
+  function scriptWatcher(overrides: Partial<SignalWatcher> = {}): SignalWatcher {
+    return watcher({
+      name: '磁盘',
+      url: '',
+      method: 'GET',
+      intervalMinutes: 10,
+      compareMode: 'JSON_FIELD',
+      jsonPath: 'free',
+      probeType: 'SCRIPT',
+      scriptPath: 'ops/sentinels/disk.sh',
+      scriptTimeoutSeconds: 60,
+      ...overrides,
+    });
+  }
+
+  function scriptProbeResult(): ScriptProbeResult {
+    return { ok: true, exitCode: 0, stdout: '100', stdoutBytes: Buffer.from('100', 'utf8'), error: null, durationMs: 30 };
+  }
+
+  function fullProviders(): {
+    credentialResolver: WatcherCredentialResolver;
+    gitTokenProvider: (userId: number, agentId: number | null) => Promise<Record<string, string>>;
+    envVarsProvider: (userId: number, workspaceKey: string | null) => Promise<Record<string, string>>;
+    larkUatProvider: (userId: number) => Promise<{ appId: string; uat: string } | null>;
+    baseUrlProvider: () => Promise<string | null>;
+  } {
+    return {
+      credentialResolver: {
+        resolve: vi.fn(async (_userId: number, kind: 'MAO_TOKEN' | 'ECP_TOKEN') => (kind === 'MAO_TOKEN' ? 'mao-jwt' : 'ecp-tok')),
+      },
+      gitTokenProvider: vi.fn(async () => ({ 'github.com': 'gh-tok', 'gitlab.example.com': 'gl-tok' })),
+      envVarsProvider: vi.fn(async () => ({ CUSTOM_VAR: 'v1' })),
+      larkUatProvider: vi.fn(async () => ({ appId: 'cli_x', uat: 'uat-1' })),
+      baseUrlProvider: vi.fn(async () => 'https://mao.example.com'),
+    };
+  }
+
+  function writeUserScript(userId: number, relative: string, content: string): string {
+    const full = join(projectsRoot, String(userId), 'projects', relative);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+    return full;
+  }
+
+  it('providers 装配时 env 含全部凭据，askpass 落属主 HOME 且 0700', async () => {
+    const home = join(homeRoot, '7');
+    const p = fullProviders();
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      scriptUserHome: home,
+      ...p,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    expect(h.scriptProbeExecute).toHaveBeenCalledTimes(1);
+    const call = h.scriptProbeExecute.mock.calls[0]![0]!;
+    expect(call.env.MAO_TOKEN).toBe('mao-jwt');
+    expect(call.env.ECP_TOKEN).toBe('ecp-tok');
+    expect(call.env.GIT_TOKEN_github_com).toBe('gh-tok');
+    expect(call.env.GIT_TOKEN_gitlab_example_com).toBe('gl-tok');
+    expect(call.env.MAO_BASE_URL).toBe('https://mao.example.com');
+    expect(call.env.LARKSUITE_CLI_USER_ACCESS_TOKEN).toBe('uat-1');
+    expect(call.env.LARKSUITE_CLI_APP_ID).toBe('cli_x');
+    expect(call.env.CUSTOM_VAR).toBe('v1');
+    // gitTokens 非空才注入 askpass；落在属主 HOME、权限 0700、内容含 GIT_TOKEN_ 反查逻辑
+    expect(call.env.GIT_ASKPASS).toBe(join(home, 'git-askpass.sh'));
+    expect(call.env.GIT_TERMINAL_PROMPT).toBe('0');
+    // 0700 是 POSIX 语义：Windows 宿主 chmod 只切换只读位，statSync 恒 0666，断言不可移植
+    if (process.platform !== 'win32') {
+      expect(statSync(call.env.GIT_ASKPASS).mode & 0o777).toBe(0o700);
+    }
+    expect(readFileSync(call.env.GIT_ASKPASS, 'utf8')).toContain('GIT_TOKEN_');
+    // 三级变量 workspaceKey = 哨兵脚本项目根
+    expect(p.envVarsProvider).toHaveBeenCalledWith(7, join(projectsRoot, '7', 'projects'));
+    // GIT_TOKEN 按绑定 Agent 的允许域解析（agentId 来自哨兵行）
+    expect(p.gitTokenProvider).toHaveBeenCalledWith(7, 3);
+  });
+
+  it('三级变量的保留键被过滤，不得覆盖凭据与身份键', async () => {
+    const p = fullProviders();
+    p.envVarsProvider = vi.fn(async () => ({
+      CUSTOM_VAR: 'v1',
+      MAO_TOKEN: 'hack',
+      ECP_TOKEN: 'hack',
+      'GIT_TOKEN_github_com': 'hack',
+      PATH: '/evil',
+      HOME: '/evil',
+      MAO_BASE_URL: 'https://evil.example.com',
+    }));
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      scriptUserHome: join(homeRoot, '7'),
+      ...p,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.MAO_TOKEN).toBe('mao-jwt');
+    expect(env.ECP_TOKEN).toBe('ecp-tok');
+    expect(env.GIT_TOKEN_github_com).toBe('gh-tok');
+    expect(env.MAO_BASE_URL).toBe('https://mao.example.com');
+    expect(env.CUSTOM_VAR).toBe('v1');
+    expect(env.PATH).not.toBe('/evil');
+    expect(env.HOME).not.toBe('/evil');
+  });
+
+  it('单项凭据解析失败只跳过该项，探针照常执行', async () => {
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      scriptUserHome: join(homeRoot, '7'),
+      credentialResolver: {
+        resolve: vi.fn(async (_userId: number, kind: 'MAO_TOKEN' | 'ECP_TOKEN') => {
+          if (kind === 'MAO_TOKEN') return 'mao-jwt';
+          throw new Error('ecp expired');
+        }),
+      },
+      gitTokenProvider: vi.fn(async () => { throw new Error('db down'); }),
+      larkUatProvider: vi.fn(async () => null),
+      baseUrlProvider: vi.fn(async () => null),
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    expect(h.scriptProbeExecute).toHaveBeenCalledTimes(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.MAO_TOKEN).toBe('mao-jwt');
+    expect(env.ECP_TOKEN).toBeUndefined();
+    expect(env.GIT_TOKEN_github_com).toBeUndefined();
+    expect(env.GIT_ASKPASS).toBeUndefined();
+    expect(env.GIT_TERMINAL_PROMPT).toBeUndefined();
+    // 探针照常出结果：首轮建基线，不算失败
+    expect(h.checks).toHaveLength(1);
+    expect(h.checks[0]).toMatchObject({ exitCode: 0, changed: 0 });
+  });
+
+  it('providers 未装配时 env 只有基础白名单（与旧版一致）', async () => {
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      scriptUserHome: join(homeRoot, '7'),
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.MAO_TOKEN).toBeUndefined();
+    expect(env.ECP_TOKEN).toBeUndefined();
+    expect(env.MAO_BASE_URL).toBeUndefined();
+    expect(env.LARKSUITE_CLI_USER_ACCESS_TOKEN).toBeUndefined();
+    expect(env.GIT_ASKPASS).toBeUndefined();
+    expect(env.MAO_WATCHER_ID).toBe('1');
+    expect(env.MAO_WATCHER_NAME).toBe('磁盘');
+    expect(env.APP_SIGNAL_SECRET).toBeUndefined();
+  });
+
+  it('SPECIFIED_SESSION 哨兵向脚本探针下发 MAO_SESSION_ID', async () => {
+    const h = harness({
+      watcher: scriptWatcher({ triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 42 }),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.MAO_SESSION_ID).toBe('42');
+  });
+
+  it('REUSE_SESSION 哨兵按复用指针下发 MAO_SESSION_ID，指针未建立时不下发', async () => {
+    const h = harness({
+      watcher: scriptWatcher({ triggerMode: 'REUSE_SESSION', specifiedSessionId: null, reuseSessionId: 77 }),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    expect(h.scriptProbeExecute.mock.calls[0]![0]!.env.MAO_SESSION_ID).toBe('77');
+
+    const fresh = harness({
+      watcher: scriptWatcher({ triggerMode: 'REUSE_SESSION', specifiedSessionId: null, reuseSessionId: null }),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+    });
+    await fresh.service.runCheck(1);
+    expect(fresh.scriptProbeExecute.mock.calls[0]![0]!.env.MAO_SESSION_ID).toBeUndefined();
+  });
+
+  it('NEW_SESSION 哨兵不向脚本探针下发 MAO_SESSION_ID', async () => {
+    const h = harness({
+      watcher: scriptWatcher({ triggerMode: 'NEW_SESSION', specifiedSessionId: null }),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.MAO_SESSION_ID).toBeUndefined();
+  });
+
+  it('gitTokens 为空时不注入 GIT_TOKEN_* 与 askpass', async () => {
+    const h = harness({
+      watcher: scriptWatcher(),
+      scriptProbe: scriptProbeResult,
+      scriptProjectsRoot: projectsRoot,
+      scriptUserHome: join(homeRoot, '7'),
+      gitTokenProvider: vi.fn(async () => ({})),
+    });
+    writeUserScript(7, 'ops/sentinels/disk.sh', 'echo 100\n');
+    await h.service.runCheck(1);
+    const env = h.scriptProbeExecute.mock.calls[0]![0]!.env;
+    expect(env.GIT_TOKEN_github_com).toBeUndefined();
+    expect(env.GIT_ASKPASS).toBeUndefined();
+    expect(env.GIT_TERMINAL_PROMPT).toBeUndefined();
+  });
 
 });
 
@@ -1984,7 +2888,7 @@ describe('WatcherService 指定执行会话（SPECIFIED_SESSION，V197）', () =
   it('失效计连败后：改绑有效会话 + DISABLED→ACTIVE 重新启用清零并重建基线（既有口径回归）', async () => {
     let deleted = true;
     const h = harness({
-      watcher: watcher({ triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 42 }),
+      watcher: watcher({ triggerMode: 'SPECIFIED_SESSION', specifiedSessionId: 42, autoPauseThreshold: 5 }),
       getSession: async (id) => {
         if (id === 42 && deleted) throw new BusinessException(ErrorCode.SESSION_NOT_FOUND);
         return { id, userId: 7, sessionType: null, executionMode: 'CLOUD', agentId: 3 };
@@ -2013,5 +2917,189 @@ describe('WatcherService 指定执行会话（SPECIFIED_SESSION，V197）', () =
     expect(h.openRun.run).toHaveBeenCalledTimes(1);
     expect(h.openRun.run.mock.calls[0]![0].sessionId).toBe(42);
     expect(h.checks.filter((c) => c.error != null).length).toBe(WATCHER_DISABLE_AFTER_FAILURES);
+  });
+});
+
+// ===== 合并自 watcher.service.bugcheck.spec.ts =====
+
+
+describe('回归（watcher.service）', () => {
+  const SECRET = 'test-signal-secret';
+
+  function watcher(overrides: Partial<SignalWatcher> = {}): SignalWatcher {
+    return {
+      id: 1,
+      userId: 7,
+      agentId: 3,
+      name: 'proto-path-watcher',
+      url: 'https://example.com/api',
+      method: 'GET',
+      headersJson: null,
+      body: null,
+      intervalMinutes: 15,
+      compareMode: 'JSON_FIELD',
+      jsonPath: 'toString',
+      promptTemplate: 'changed {diff}',
+      status: 'ACTIVE',
+      lastValueHash: null,
+      lastValueSnippet: null,
+      lastChangeOldSnippet: null,
+      lastChangeNewSnippet: null,
+      lastCheckedAt: null,
+      lastChangedAt: null,
+      consecutiveFailures: 0,
+      triggerMode: 'NEW_SESSION',
+      reuseSessionId: null,
+      specifiedSessionId: null,
+      autoPauseThreshold: null,
+      createdAt: null,
+      updatedAt: null,
+      ...overrides,
+    };
+  }
+
+  interface Harness {
+    service: WatcherService;
+    checks: SignalWatcherCheck[];
+    markChecked: ReturnType<typeof vi.fn>;
+    recordFailure: ReturnType<typeof vi.fn>;
+  }
+
+  function harness(initial: SignalWatcher, body = '{}'): Harness {
+    const watchers = new Map<number, SignalWatcher>([[initial.id!, initial]]);
+    const checks: SignalWatcherCheck[] = [];
+    const nextCheckId = { value: 100 };
+    const failureState = new Map<number, { consecutiveFailures: number; status: string }>();
+
+    const probeExecute = vi.fn(async (): Promise<ProbeResult> => ({
+      ok: true,
+      httpStatus: 200,
+      body,
+      bodyBytes: Buffer.from(body, 'utf8'),
+      error: null,
+      durationMs: 5,
+    }));
+    const openRun = { run: vi.fn(async () => ({ sessionId: 42, messageId: 1, queued: false, terminalPhase: 'COMPLETED' as const })) };
+    const markChecked = vi.fn(async (id: number, patch: { lastValueHash: string | null; lastValueSnippet: string | null; lastChangedAt: string | null; consecutiveFailures: number; resetFailures?: boolean }) => {
+      const row = watchers.get(id);
+      if (row == null) return;
+      row.lastValueHash = patch.lastValueHash;
+      row.lastValueSnippet = patch.lastValueSnippet;
+      if ('lastChangeOldSnippet' in patch) row.lastChangeOldSnippet = patch.lastChangeOldSnippet ?? null;
+      if ('lastChangeNewSnippet' in patch) row.lastChangeNewSnippet = patch.lastChangeNewSnippet ?? null;
+      row.lastChangedAt = patch.lastChangedAt;
+      // 与真实 SQL 一致：仅当库内值仍等于本次读到的快照值时才清零；触发失败路径传 resetFailures=false
+      if (patch.resetFailures !== false && row.consecutiveFailures === patch.consecutiveFailures) row.consecutiveFailures = 0;
+    });
+    // 与真实 SQL 语义一致：失败状态放独立槽位，不改调用方持有的更新前快照。
+    // V243：停用判定用行内 autoPauseThreshold（null=关闭），与生产 SQL 同口径。
+    const recordFailure = vi.fn(async (id: number, _backoff: number) => {
+      const snapshot = watchers.get(id);
+      if (snapshot == null || snapshot.status !== 'ACTIVE') return null;
+      const prev = failureState.get(id) ?? { consecutiveFailures: snapshot.consecutiveFailures, status: snapshot.status };
+      const consecutiveFailures = prev.consecutiveFailures + 1;
+      const threshold = snapshot.autoPauseThreshold;
+      const status = threshold != null && consecutiveFailures >= threshold ? 'DISABLED' : 'ACTIVE';
+      failureState.set(id, { consecutiveFailures, status });
+      return { ...snapshot, consecutiveFailures, status };
+    });
+
+    const watcherRepo = {
+      findById: vi.fn(async (id: number) => {
+        const row = watchers.get(id);
+        return row == null ? null : { ...row };
+      }),
+      markChecked,
+      recordFailure,
+    };
+    const checkRepo = {
+      insert: vi.fn(async (row: Omit<SignalWatcherCheck, 'id'>) => {
+        const id = nextCheckId.value;
+        nextCheckId.value += 1;
+        checks.push({ ...row, id } as SignalWatcherCheck);
+        return id;
+      }),
+      updateValue: vi.fn(async (id: number, patch: { valueHash: string; oldValueSnippet: string | null; newValueSnippet: string | null }) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) { row.valueHash = patch.valueHash; row.oldValueSnippet = patch.oldValueSnippet; row.newValueSnippet = patch.newValueSnippet; }
+      }),
+      updateHash: vi.fn(async (id: number, hash: string) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) row.valueHash = hash;
+      }),
+      markChanged: vi.fn(async (id: number) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) row.changed = 1;
+      }),
+      markTriggered: vi.fn(async (id: number, sessionId: number) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) row.triggeredSessionId = sessionId;
+      }),
+      markWarning: vi.fn(async (id: number, warning: string) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) row.warning = warning;
+      }),
+      markError: vi.fn(async (id: number, error: string) => {
+        const row = checks.find((c) => c.id === id);
+        if (row != null) row.error = error;
+      }),
+      remove: vi.fn(async () => undefined),
+    };
+
+    const service = new WatcherService({
+      watcherRepo: watcherRepo as unknown as MysqlSignalWatcherRepository,
+      checkRepo: checkRepo as unknown as MysqlSignalCheckRepository,
+      cipher: new SignalSecretCipher(SECRET),
+      openRun: openRun as never,
+      probe: { execute: probeExecute as never },
+      // 复用指针预检依赖（本文件 fixture 均为 NEW_SESSION，不会被调用）
+      getSession: vi.fn(async () => null),
+    });
+
+    return { service, checks, markChecked, recordFailure };
+  }
+
+  describe('BUG：JSON_FIELD 路径命中原型链成员时，轮询静默建基线而非计失败', () => {
+    it('jsonPath=toString：应按取值失败计入连败并落 error，而不是写基线', async () => {
+      const h = harness(watcher({ jsonPath: 'toString' }));
+      await h.service.runCheck(1);
+
+      // 期望：路径段不存在 → ProbeValueError → recordFailure（连败 +1）
+      expect(h.recordFailure, '取值失败必须计入连败（否则配置错误的哨兵永远不会自动停用）').toHaveBeenCalledTimes(1);
+      // 期望：check 行带失败原因
+      expect(h.checks).toHaveLength(1);
+      expect(h.checks[0]!.error, 'check 行必须记录失败原因').toMatch(/toString/);
+      // 期望：失败轮次不写基线
+      expect(h.markChecked, '取值失败的轮次不得建立基线').not.toHaveBeenCalled();
+    });
+
+    it('jsonPath=data.constructor：嵌套段命中原型链同样计失败', async () => {
+      const h = harness(watcher({ jsonPath: 'data.constructor' }), '{"data":{"v":1}}');
+      await h.service.runCheck(1);
+      expect(h.recordFailure).toHaveBeenCalledTimes(1);
+      expect(h.checks[0]!.error).toMatch(/constructor/);
+    });
+
+    it('对照组：jsonPath 指向真实字段时正常建基线、不计失败（修复不得误伤）', async () => {
+      const h = harness(watcher({ jsonPath: 'v' }), '{"v":"1"}');
+      await h.service.runCheck(1);
+      expect(h.recordFailure).not.toHaveBeenCalled();
+      expect(h.markChecked).toHaveBeenCalledTimes(1);
+      expect(h.checks[0]!.error).toBeNull();
+    });
+  });
+});
+
+/**
+ * V243 阈值常量两端对拍：后端运行时用本地常量（后端跑 `node dist/main.js` 不能从
+ * `@mao/contracts` 导入值），前端表单用 contracts 常量；改任一侧必须同步。
+ */
+describe('SIGNAL_AUTO_PAUSE_THRESHOLD 常量与 @mao/contracts 对拍', () => {
+  it('最小/最大值与 contracts 一致', () => {
+    // 后端跑 `node dist/main.js` 不能从 `@mao/contracts` 取值（TS 源包无 JS 入口），
+    // 因此读 contracts 源文件里的常量声明对拍，改任一侧没同步这里就红。
+    const contractSource = readFileSync(resolve(process.cwd(), '../shared/contracts/src/signal.ts'), 'utf8');
+    expect(contractSource).toContain(`export const SIGNAL_AUTO_PAUSE_THRESHOLD_MIN = ${SIGNAL_AUTO_PAUSE_THRESHOLD_MIN};`);
+    expect(contractSource).toContain(`export const SIGNAL_AUTO_PAUSE_THRESHOLD_MAX = ${SIGNAL_AUTO_PAUSE_THRESHOLD_MAX};`);
   });
 });

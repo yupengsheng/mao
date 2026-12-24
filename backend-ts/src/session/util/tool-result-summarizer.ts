@@ -15,6 +15,14 @@ function asObj(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+/** 宽松解析 JSON 对象：解析失败 / 结果不是对象时返回 null。 */
+function parseJsonObjectSafe(json: string | null | undefined): Record<string, unknown> | null {
+  return asObj(parseJson(json ?? null));
+}
+
+/** 取值为对象时的别名（与上游摘要实现命名保持一致）。 */
+const asRecord = asObj;
+
 function extractJsonString(json: string | null | undefined, field: string): string | null {
   const node = asObj(parseJson(json ?? null));
   if (!node || !(field in node) || node[field] == null) {
@@ -118,6 +126,18 @@ function failureSuffix(node: Record<string, unknown> | null): string {
   return ` (失败: ${truncate(error, 40)})`;
 }
 
+/**
+ * 工具分发器/权限守卫的异常结果不是 JSON，而是 `Tool execution failed: ...` 纯文本。
+ * 返回 null 表示不是这类失败；返回字符串（可能为空）表示识别到纯文本工具失败。
+ */
+function extractPlainToolFailure(result: string | null | undefined): string | null {
+  if (result == null) return null;
+  const text = result.trim();
+  const prefix = 'Tool execution failed:';
+  if (!text.startsWith(prefix)) return null;
+  return text.slice(prefix.length).trim();
+}
+
 export function summarize(toolName: string | null | undefined, argumentsJson: string | null | undefined, result: string | null | undefined): string | null {
   if (toolName == null) {
     return null;
@@ -205,6 +225,8 @@ export function summarize(toolName: string | null | undefined, argumentsJson: st
       return summarizeDeleteScheduledTask(result);
     case 'list_scheduled_tasks':
       return summarizeListScheduledTasks(result);
+    case 'get_scheduled_task':
+      return summarizeGetScheduledTask(result);
     case 'page_inspect':
     case 'page_observe':
     case 'page_screenshot':
@@ -581,9 +603,19 @@ function summarizeSendMedia(label: string, argumentsJson: string | null | undefi
     return argName != null && argName !== '' ? `${label}: ${truncateFilename(argName)}` : label;
   }
   const node = asObj(parseJson(result));
+  const name = extractJsonString(result, 'filename') || argName || '';
+  if (node == null) {
+    const plainFailure = extractPlainToolFailure(result);
+    if (plainFailure !== null) {
+      return plainFailure
+        ? `${label}: ${name} (失败: ${truncate(plainFailure, 40)})`
+        : `${label}: ${name} (失败)`;
+    }
+    // 非 JSON 且不是已知失败文本时也不能误报成功；只保留名称/参数名。
+    return name ? `${label}: ${name}` : label;
+  }
   const hasError = has(node, 'error');
   const failed = node?.success === false || (!has(node, 'success') && hasError);
-  const name = extractJsonString(result, 'filename') || argName || '';
   if (failed) {
     const reason = hasError && node != null ? String(node.error) : '';
     return reason ? `${label}: ${name} (失败: ${reason})` : `${label}: ${name} (失败)`;
@@ -672,6 +704,18 @@ function summarizeDeleteScheduledTask(result: string | null | undefined): string
   if (failure) return `删除定时任务${failure}`;
   if (has(node, 'message')) return String(node.message);
   return '删除定时任务';
+}
+
+/** get_scheduled_task 结果形如 { task: { id, name, prompt, ... } }，摘要取任务名。 */
+function summarizeGetScheduledTask(result: string | null | undefined): string {
+  if (result == null) return '查询定时任务详情';
+  const node = parseJsonObjectSafe(result);
+  if (!node) return '查询定时任务详情';
+  const failure = failureSuffix(node);
+  if (failure) return `查询定时任务详情${failure}`;
+  const task = asRecord(node.task);
+  if (task && has(task, 'name')) return `查询定时任务详情 ${truncate(String(task.name), 20)}`;
+  return '查询定时任务详情';
 }
 
 function summarizeListScheduledTasks(result: string | null | undefined): string {

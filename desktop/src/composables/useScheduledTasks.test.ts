@@ -12,9 +12,12 @@ vi.mock('../api', () => ({
     put: vi.fn(async () => ({ code: 0, data: {} })),
     delete: vi.fn(async () => ({ code: 0, data: {} })),
   },
+  createScheduledTask: vi.fn(async () => {
+    throw new Error('createScheduledTask mock 未在本用例设置')
+  }),
 }))
 
-import { api } from '../api'
+import { api, createScheduledTask } from '../api'
 import {
   reactivationFeedback,
   scheduledTaskBucket,
@@ -255,5 +258,74 @@ describe('useScheduledTasks.updateTask / fetchTaskDetail', () => {
 
     vi.mocked(api.get).mockRejectedValueOnce(new Error('详情获取失败'))
     expect(await fetchTaskDetail(1)).toBeNull()
+  })
+})
+
+// 手动「立即执行」（docs/plan/2026-11/2026-11-03-scheduled-task-run-now-technical-design.md §7.2）：
+// 锁 runningIds 防重入 + 成功/失败返回值 + 请求路径正确。
+describe('useScheduledTasks.runNow', () => {
+  it('成功返回 true 且请求 POST /scheduled-tasks/:id/run，结束后清 runningIds', async () => {
+    vi.mocked(api.post).mockResolvedValueOnce({ code: 0, data: {} } as never)
+    const { runNow, runningIds } = useScheduledTasks()
+    await expect(runNow(BASE_TASK)).resolves.toBe(true)
+    expect(api.post).toHaveBeenCalledWith('/scheduled-tasks/1/run')
+    expect(runningIds.value.has(1)).toBe(false)
+  })
+
+  it('失败返回 false（拦截器已 toast，不再重复提示）', async () => {
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('该定时任务正在执行中，请稍后再试'))
+    const { runNow, runningIds } = useScheduledTasks()
+    await expect(runNow(BASE_TASK)).resolves.toBe(false)
+    expect(runningIds.value.has(1)).toBe(false)
+  })
+
+  it('同一任务进行中重复调用直接返回 false，不发第二次请求', async () => {
+    vi.mocked(api.post).mockClear()
+    let release!: () => void
+    const hang = new Promise<void>((resolve) => { release = resolve })
+    vi.mocked(api.post).mockReturnValueOnce(hang as never)
+    const { runNow, runningIds } = useScheduledTasks()
+    const first = runNow(BASE_TASK)
+    expect(await runNow(BASE_TASK)).toBe(false)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(runningIds.value.has(1)).toBe(true)
+    release()
+    await expect(first).resolves.toBe(true)
+    expect(runningIds.value.has(1)).toBe(false)
+  })
+})
+
+describe('useScheduledTasks.createTask', () => {
+  it('创建成功后返回任务并插入共享列表顶部（去重同 id）', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({ code: 0, data: [BASE_TASK, OTHER_TASK] } as never)
+    const created: ScheduledTask = { ...BASE_TASK, id: 3, name: '新任务', status: 'ACTIVE', finished: 0 }
+    vi.mocked(createScheduledTask).mockResolvedValueOnce(created as never)
+    const { fetchTasks, createTask, tasks } = useScheduledTasks()
+    await fetchTasks()
+
+    const payload = {
+      sessionId: 3, name: '新任务', prompt: '任务本体', cronExpression: '0 0 9 * * ?',
+      once: false, retryMax: 2, retryIntervalMinutes: 5, missedPolicy: 'RUN_ONCE' as const,
+    }
+    const result = await createTask(payload)
+
+    expect(result).toEqual(created)
+    expect(createScheduledTask).toHaveBeenCalledWith(payload)
+    expect(tasks.value.map((t) => t.id)).toEqual([3, 1, 2])
+  })
+
+  it('创建失败返回 null 且不改动列表', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({ code: 0, data: [BASE_TASK, OTHER_TASK] } as never)
+    vi.mocked(createScheduledTask).mockRejectedValueOnce(new Error('创建失败'))
+    const { fetchTasks, createTask, tasks } = useScheduledTasks()
+    await fetchTasks()
+    const before = tasks.value
+
+    const result = await createTask({
+      sessionId: 3, name: '新任务', prompt: '任务本体', cronExpression: '0 0 9 * * ?',
+    })
+
+    expect(result).toBeNull()
+    expect(tasks.value).toBe(before)
   })
 })

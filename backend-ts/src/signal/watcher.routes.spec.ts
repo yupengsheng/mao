@@ -177,6 +177,27 @@ describe('toInput 键存在性判定', () => {
     expect(() => toInput({ specifiedSessionId: 1.5 })).toThrow(/specifiedSessionId 必须为正整数或 null/);
     expect(() => toInput({ specifiedSessionId: 'abc' as unknown })).toThrow(/specifiedSessionId 必须为正整数或 null/);
   });
+
+  it('autoPauseThreshold 三态：未下发 undefined / null 关闭 / 数值开启（V243）', () => {
+    expect(toInput({}).autoPauseThreshold).toBeUndefined();
+    expect(toInput({ autoPauseThreshold: null }).autoPauseThreshold).toBeNull();
+    expect(toInput({ autoPauseThreshold: 5 }).autoPauseThreshold).toBe(5);
+    expect(toInput({ autoPauseThreshold: '7' }).autoPauseThreshold).toBe(7);
+  });
+
+  it('autoPauseThreshold 非数字垃圾值拒绝（范围校验在 service 层）', () => {
+    expect(() => toInput({ autoPauseThreshold: 'abc' })).toThrow(/autoPauseThreshold 必须为/);
+  });
+
+  it('busyMode 三态与类型校验（V244）：缺省/null 未下发、字符串透传、其它类型拒绝', () => {
+    expect(toInput({}).busyMode).toBeUndefined();
+    expect(toInput({ busyMode: null }).busyMode).toBeUndefined();
+    expect(toInput({ busyMode: 'QUEUE' }).busyMode).toBe('QUEUE');
+    expect(toInput({ busyMode: 'interrupt' }).busyMode).toBe('interrupt');
+    expect(() => toInput({ busyMode: 123 })).toThrow(/忙时行为仅支持 QUEUE\/INTERRUPT/);
+    expect(() => toInput({ busyMode: true })).toThrow(/忙时行为仅支持 QUEUE\/INTERRUPT/);
+    expect(() => toInput({ busyMode: { mode: 'QUEUE' } })).toThrow(/忙时行为仅支持 QUEUE\/INTERRUPT/);
+  });
 });
 
 /** 仓库约定：业务失败返回 HTTP 200，错误码/原因在响应体上。 */

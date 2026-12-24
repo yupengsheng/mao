@@ -400,19 +400,34 @@ export function mapCompactionEvents(raw: Array<Record<string, unknown>> | undefi
     durationMs: Number(e.durationMs ?? 0),
     compactModel: e.compactModel != null ? String(e.compactModel) : undefined,
     createdAt: e.createdAt != null ? String(e.createdAt) : undefined,
+    // 执行中气泡没有落库 id，实时分隔线靠它认领（后端随 marker 帧下发，REST 历史不带）
+    toolCallId: e.toolCallId != null ? String(e.toolCallId) : undefined,
   })).filter(e => e.id && e.boundaryMsgId)
+}
+
+/** 工具结果不单独成气泡，但其消息 id 是压缩分隔线的常见锚点，要记在所属助手上。 */
+function rememberAbsorbedToolMessage(message: ChatMessage, toolMsgId: string | undefined) {
+  if (!toolMsgId) return
+  if (message.absorbedToolMsgIds?.includes(toolMsgId)) return
+  message.absorbedToolMsgIds = [...(message.absorbedToolMsgIds ?? []), toolMsgId]
+}
+
+function toolMessageId(raw: Record<string, unknown>): string | undefined {
+  if (raw.id == null || raw.id === '') return undefined
+  return String(raw.id)
 }
 
 /** 将 API 原始消息列表转为聊天 UI 消息（合并 TOOL 结果、过滤 tool 气泡） */
 export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>): ChatMessage[] {
   const result: ChatMessage[] = []
   /** 第一轮未匹配的 TOOL 消息，留到第二轮处理 */
-  const pendingToolResults: Array<{ toolCallId: string; content: string; preview?: ToolCall['preview']; approvalMark?: ToolCall['approvalMark']; resultTruncated?: boolean }> = []
+  const pendingToolResults: Array<{ toolMsgId?: string; toolCallId: string; content: string; preview?: ToolCall['preview']; approvalMark?: ToolCall['approvalMark']; resultTruncated?: boolean }> = []
 
   for (const m of raw) {
     const roleRaw = String(m.role ?? 'assistant').toLowerCase()
 
     if (roleRaw === 'tool' || roleRaw === 'function') {
+      const toolMsgId = toolMessageId(m)
       const toolCallId = m.toolCallId != null ? String(m.toolCallId) : ''
       const content = String(m.content ?? '')
       const preview = extractToolPreviewFromMetadata(m.metadata)
@@ -431,12 +446,13 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>): ChatM
           if (preview) call.preview = preview
           if (approvalMark) call.approvalMark = approvalMark
           if (resultTruncated) call.resultTruncated = true
+          rememberAbsorbedToolMessage(prev, toolMsgId)
           matched = true
           break
         }
       }
       if (!matched) {
-        pendingToolResults.push({ toolCallId, content, preview, approvalMark, resultTruncated })
+        pendingToolResults.push({ toolMsgId, toolCallId, content, preview, approvalMark, resultTruncated })
       }
       continue
     }
@@ -466,7 +482,11 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>): ChatM
       images = m.images as string[]
     }
 
-    const toolCalls = filterTaskTools(normalizeToolCallsList(m.toolCalls))
+    const rawToolCalls = normalizeToolCallsList(m.toolCalls)
+    const toolCalls = filterTaskTools(rawToolCalls)
+    // 正文若伴随过被隐藏的内部工具（task_*/report_issue），过滤后只剩正文、末尾是 text，
+    // 会被轮次分段误判成「最终答复」而错误封段；记下「原本带隐藏工具」供分段判定（仅展示期）。
+    const hadHiddenToolCalls = rawToolCalls.length !== toolCalls.length
 
     // Skip assistant messages that are empty (e.g. task_* tool-only messages)
     if (role === 'assistant' && !content.trim() && toolCalls.length === 0) continue
@@ -487,13 +507,14 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>): ChatM
       images: images.length > 0 ? images : undefined,
       toolCalls,
       segments,
+      hadHiddenToolCalls: hadHiddenToolCalls || undefined,
       metadata: parseMessageMetadata(m.metadata)
     })
   }
 
   // 第二轮：匹配第一轮因顺序问题未关联的 TOOL 消息
   if (pendingToolResults.length > 0) {
-    for (const { toolCallId, content, preview, approvalMark, resultTruncated } of pendingToolResults) {
+    for (const { toolMsgId, toolCallId, content, preview, approvalMark, resultTruncated } of pendingToolResults) {
       // 云端审批拒绝：第二轮补挂同样脱敏
       const displayContent = maskCloudApprovalDenial(content)
       for (const msg of result) {
@@ -505,6 +526,7 @@ export function mapApiMessagesToChat(raw: Array<Record<string, unknown>>): ChatM
           if (preview) call.preview = preview
           if (approvalMark) call.approvalMark = approvalMark
           if (resultTruncated) call.resultTruncated = true
+          rememberAbsorbedToolMessage(msg, toolMsgId)
           break
         }
       }

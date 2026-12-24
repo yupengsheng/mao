@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { useTmpDir } from '../testing/tmp-dir.js';
 import { describe, expect, it, vi } from 'vitest';
 import { BusinessException } from '../common/business-exception.js';
+import { ErrorCode } from '../common/error-code.js';
 import { SessionService } from './session.service.js';
 import { SessionGroupKey } from './util/session-group-key.js';
 import { SessionActivityHeartbeat } from './session-activity-heartbeat.js';
@@ -32,6 +33,12 @@ function makeService() {
     selectMessageSearchCandidates: vi.fn(async () => []),
     selectMatchingSessions: vi.fn(async () => [{ sessionId: 11, hitCount: 1, maxScore: 1 }]),
     countMatchingSessions: vi.fn(async () => 1),
+    selectUserSearchCandidates: vi.fn(async () => ({ ids: [11], limitReached: false })),
+    selectContentMatchedSessions: vi.fn(async () => ([{
+      sessionId: 11, title: 't', sessionType: 'NORMAL', parentSessionId: null,
+      updatedAt: '2026-01-02 10:00:00', phase: 'IDLE', status: 'ACTIVE', agentId: 9,
+    }])),
+    selectContentMatchesWithSnippet: vi.fn(async () => []),
     selectByIds: vi.fn(async () => [{ id: 11, title: 't', sessionType: 'NORMAL', agentId: 9, updatedAt: '2026-01-01 00:00:00' }]),
     selectUserSearchSessions: vi.fn(async () => ({
       sessions: [{ sessionId: 11, title: 't', sessionType: 'NORMAL', parentSessionId: null, updatedAt: '2026-01-01 00:00:00', phase: 'IDLE', status: 'ACTIVE', agentId: 9 }],
@@ -65,6 +72,7 @@ function makeService() {
     selectLastUserMessage: vi.fn(async () => null),
     selectFirstUserStamp: vi.fn(async () => null),
     selectPreviousUserStamp: vi.fn(async () => null),
+    selectRecentMessagesForTailCleanup: vi.fn(async () => []),
   };
   const fileChangeRepo = {
     listBySession: vi.fn(async () => []),
@@ -279,9 +287,18 @@ describe('SessionService extra', () => {
     );
     await service.listSessionsForAdmin(1, 10, null, null, null, 'IDLE', null, null);
 
-    const hits = await service.searchMessages(7, 'keyword', { dateFrom: '2026-01-01', dateTo: '2026-01-07' });
+    const range = { dateFrom: '2026-01-01', dateTo: '2026-01-07' };
+    const hits = await service.searchMessages(7, 'keyword', range);
     expect(hits.items[0].hits[0].snippet).toBeTruthy();
+    expect(sessionRepo.selectContentMatchedSessions).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 7, escapedKeyword: 'keyword', createdFrom: '2026-01-01 00:00:00', createdToExclusive: '2026-01-08 00:00:00',
+    }));
+    expect(messageRepo.selectUserSearchHits).toHaveBeenCalledWith(
+      [11], 'keyword', '2026-01-01 00:00:00', '2026-01-08 00:00:00', expect.any(Number),
+    );
     await expect(service.searchMessages(7, '')).rejects.toBeInstanceOf(BusinessException);
+    await expect(service.searchMessages(7, '', range)).rejects.toBeInstanceOf(BusinessException);
+    await expect(service.searchMessages(7, 'keyword')).rejects.toMatchObject({ code: ErrorCode.PARAM_MISSING.code });
     expect(service.extractVisibleText(null)).toBeNull();
     expect(service.extractVisibleText('plain')).toBe('plain');
     expect(service.extractVisibleText(JSON.stringify([{ type: 'text', text: 'hi' }, { type: 'image_url' }]))).toBe('hi');
@@ -361,14 +378,33 @@ describe('SessionService extra', () => {
 
     messageRepo.listBySession.mockResolvedValue([
       { id: 1, role: 'USER', content: 'q' },
-      { id: 2, role: 'ASSISTANT', content: 'a', toolCalls: JSON.stringify([{ id: 'tc1' }, { id: 'tc2' }]) },
+      { id: 2, role: 'ASSISTANT', content: 'a', toolCalls: JSON.stringify([
+        { id: 'tc1', function: { name: 'shell' } }, { id: 'tc2', function: { name: 'read_file' } },
+      ]) },
       { id: 3, role: 'TOOL', content: 'ok', toolCallId: 'tc1' },
       { id: 4, role: 'USER', content: 'continue' },
     ]);
+    // cleanupIncompleteTail 只取尾部轻列（不倒全量 listBySession）
+    messageRepo.listBySession.mockClear();
+    messageRepo.selectRecentMessagesForTailCleanup.mockResolvedValue([
+      { id: 1, role: 'USER' },
+      { id: 2, role: 'ASSISTANT', toolCalls: JSON.stringify([
+        { id: 'tc1', function: { name: 'shell' } }, { id: 'tc2', function: { name: 'read_file' } },
+      ]) },
+      { id: 3, role: 'TOOL', toolCallId: 'tc1' },
+      { id: 4, role: 'USER' },
+    ]);
     expect(await service.cleanupIncompleteTail(11)).toBeGreaterThan(0);
+    expect(messageRepo.selectRecentMessagesForTailCleanup).toHaveBeenCalledWith(11, 200);
+    expect(messageRepo.listBySession).not.toHaveBeenCalled();
     expect(messageRepo.insert).toHaveBeenCalledWith(expect.objectContaining({
       role: 'TOOL', toolCallId: 'tc2',
     }));
+    // 占位带工具名（技术方案 2026-12-19 §3.2.3）：toolCalls JSON 内含 function.name
+    const inserted = messageRepo.insert.mock.calls.map((c) => c[0] as { toolCallId?: string; content?: string });
+    const tc2 = inserted.find((m) => m.toolCallId === 'tc2');
+    expect(tc2?.content).toContain('工具 ');
+    expect(tc2?.content).toContain('没有对应输出');
     expect(messageRepo.logicalDeleteById).not.toHaveBeenCalled();
     messageRepo.selectMessagesAfterId.mockResolvedValue([]);
     expect(await service.cleanupIncompleteTailAfterId(11, 0)).toBe(0);

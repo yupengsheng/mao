@@ -437,6 +437,9 @@ describe('ScheduledTaskService', () => {
     expect(live).toHaveBeenCalledWith(
       expect.objectContaining({ id: 11 }), 7, expect.any(String), expect.objectContaining({ id: 88 }),
       expect.any(Number), 1, 'SCHEDULED', null, null,
+      // 第 8~10 参：外部事件固定 null、执行租约（本用例未注入门禁 → null）、
+      // 触发进度卡元数据（SCHEDULED refId=任务 id）。
+      { kind: 'SCHEDULED', refId: 1 },
     );
     expect(harness.executeFromEvent).not.toHaveBeenCalled();
     expect(terminal.finishExecution).not.toHaveBeenCalled();
@@ -736,6 +739,9 @@ describe('ScheduledTaskService', () => {
     expect(oneShot.valid).toBe(true);
     expect(oneShot.oneShot).toBe(true);
     expect(oneShot.nextFireTimes[0]).toMatch(/^\d{4}-08-15 08:00:00$/);
+    // 一次性形态只返回 1 个触发点：开关开启时任务触发一次即完结，后续年份对任务永不发生
+    expect(oneShot.nextFireTimes).toHaveLength(1);
+    expect(service.previewCron('0 30 10 29 12 *').nextFireTimes).toHaveLength(1);
   });
 
   it('treats restricted day-of-month and day-of-week as an intersection (Spring semantics)', () => {

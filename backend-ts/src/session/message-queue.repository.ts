@@ -118,6 +118,7 @@ export class MessageQueueRepository {
         externalEventScope: item.externalEventScope ?? null,
         signalWatcherId: item.signalWatcherId ?? null,
         signalSingleTriggeredAt: item.signalSingleTriggeredAt ?? null,
+        signalInterrupt: item.signalInterrupt ?? 0,
         deleted: 0,
     });
     item.id = id;
@@ -139,7 +140,7 @@ export class MessageQueueRepository {
     const result = await this.db.execute(
       `UPDATE message_queue SET content = ?, signal_single_triggered_at = ?
         WHERE id = ? AND session_id = ? AND user_id <=> ? AND source_type = 'SIGNAL'
-          AND signal_watcher_id = ? AND status = 'PENDING' AND ${notDeleted()}`,
+          AND signal_watcher_id = ? AND status = 'PENDING' AND signal_interrupt = 0 AND ${notDeleted()}`,
       [content, signalSingleTriggeredAt, id, sessionId, userId, watcherId],
     );
     return result.affectedRows;

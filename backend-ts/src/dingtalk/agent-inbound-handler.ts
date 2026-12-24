@@ -2,6 +2,7 @@ import { ImDispatch, canRelayImQueue, continuesImQueue, type ImSettlePhase } fro
 import { isDeployResumingPhase } from '../harness/core/deploy-interrupt.js';
 import { sessionDispatch } from '../session/session-dispatch-coordinator.js';
 import { randomUUID } from 'node:crypto';
+import { errorText } from '../common/errors.js';
 import { FeishuCardProgressListener, countCompletedAgentRounds, type FeishuCardProgress } from '../feishu/card-progress-listener.js';
 import { CompositeAgentEventListener } from '../harness/core/composite-agent-event-listener.js';
 import { NoopAgentEventListener } from '../harness/core/agent-event-listener.js';
@@ -125,6 +126,11 @@ export class AgentDingtalkInboundHandler implements DingtalkInboundHandler {
     p2pSessionControl?: DingtalkP2pSessionControl;
     onReply?: (context: DingtalkInboundContext, text: string, sessionId?: number) => Promise<void>;
     noteReplyFailure?: (sessionId: number, reason: string) => Promise<void>;
+    /**
+     * 待绑定补投的用户消息落库后登记幂等标记（消息 id 记到待绑定行），恢复巡检据此跳过重复执行。
+     * 未配置时跳过；内部吞错，不阻断本轮执行。
+     */
+    markPendingBindingReplayed?: (state: string, messageId: number) => Promise<void>;
   }) {}
 
   interrupt(sessionId: number): boolean {
@@ -384,6 +390,13 @@ export class AgentDingtalkInboundHandler implements DingtalkInboundHandler {
         throw error;
       }
       savedId = typeof saved === 'number' ? saved : null;
+      if (context.pendingBindingState != null && context.pendingBindingState !== '' && savedId != null) {
+        try {
+          await this.options.markPendingBindingReplayed?.(context.pendingBindingState, savedId);
+        } catch (error) {
+          console.warn(`钉钉记录待绑定补投幂等标记失败, sessionId=${sessionId}: ${errorText(error)}`);
+        }
+      }
       this.echoUserMessageSaved(sessionId, executionUserId, built.persisted);
       if (swap && savedId != null) await this.options.sessionService.replaceMessageContent?.(savedId, built.forModel);
       await this.broadcastRunning(sessionId, executionId, executionUserId);

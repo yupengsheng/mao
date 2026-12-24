@@ -835,9 +835,11 @@ export class CrashRecoveryRunner {
       this.notifyClient(userId, sessionId, 'RUNNING', executionId);
       const executionListener = extra == null ? listener as never : CompositeAgentEventListener.of(listener, extra);
       // 恢复的是同一次执行（技术方案 2026-11-04 §5.8）：按持久化的运行身份续跑，缺失回落 owner。
+      // resumedAfterInterrupt（技术方案 2026-12-19 §4.2-5）：崩溃恢复 / 批量失败恢复 / 子代理
+      // 父会话恢复三场景全部经 runRecovery 收口，首轮请求统一注入中断告知。
       await this.harnessService.execute(
         sessionId, null, executionListener as never, cancelFlag,
-        session.lastRuntimeUserId ?? null, lease,
+        session.lastRuntimeUserId ?? null, lease, { resumedAfterInterrupt: true },
       );
       if (cancelFlag.get()) {
         deployResume = await isDeployResumingPhase(
@@ -924,10 +926,9 @@ export class CrashRecoveryRunner {
   }
 
   private async latestAssistantReply(sessionId: number): Promise<string> {
-    const messages = await this.sessionService.getMessages?.(sessionId) ?? [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i];
-      if (message.role !== 'ASSISTANT') continue;
+    // 只取最近 20 条 ASSISTANT（新→旧）：长会话上万条时不再全量加载，找最后一条有可见正文的回复。
+    const messages = await this.sessionService.getLatestAssistantMessages?.(sessionId, 20) ?? [];
+    for (const message of messages) {
       const text = this.sessionService.extractVisibleText?.(message.content ?? null) ?? message.content;
       if (text != null && text.trim() !== '') {
         // 渠道卡片不渲染来源区，[^n^] 标记原样露出会像没渲染干净的模板变量（与正常终态的

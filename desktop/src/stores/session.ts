@@ -43,6 +43,7 @@ export const useSessionStore = defineStore('session', () => {
   const messageRuntime = createMessageRuntimeModule({
     getActiveSessionId: () => list.activeSessionId.value,
     syncSideTaskPendingCount: sideTask.syncSideTaskPendingCount,
+    syncSessionPendingCount: list.syncSessionPendingCount,
   })
 
   function reset() {

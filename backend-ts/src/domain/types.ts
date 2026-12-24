@@ -27,6 +27,8 @@ export interface Session {
   targetDeviceName?: string | null;
   /** 会话来源（web / embed / desktop / cli / android / 系统来源），派生会话继承父会话。 */
   source?: string | null;
+  /** 运行期状态快照 JSON（executionError / failedKind / compacting / llmRetry 等）。 */
+  runtimeStatusJson?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
 }
@@ -39,6 +41,7 @@ export interface Message {
   toolCalls?: string | null;
   tokenCount?: number | null;
   modelId?: number | null;
+  metadata?: string | null;
   createdAt?: string | null;
 }
 
@@ -65,6 +68,8 @@ export interface MessageQueueItem {
   signalWatcherId?: number | null;
   /** 尚未合并的单条哨兵消息的触发时间（首次合并写入正文头部后清空） */
   signalSingleTriggeredAt?: string | null;
+  /** 插队哨兵消息标记（V244）：1=队首插队、不参与同源合并；回补必须原样保留 */
+  signalInterrupt?: number | null;
   createdAt?: string | Date | null;
 }
 

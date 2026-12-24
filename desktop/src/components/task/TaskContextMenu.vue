@@ -24,6 +24,12 @@
           :title="selectMode ? '多选模式下请使用底部批量归档' : ''"
           @click="!selectMode && menuArchive()"
         >归档</div>
+        <!-- 头部对勾入口已移除：从会话右键菜单进入多选归档（聚焦 / 过滤结果 / 已在多选中不传） -->
+        <div
+          v-if="menuSelectMultiple && !selectMode"
+          class="context-menu-item"
+          @click="menuSelectMultiple()"
+        >多选归档</div>
         <div class="context-menu-item danger" @click="menuDelete">删除</div>
       </template>
     </div>
@@ -60,6 +66,8 @@ defineProps<{
   }
   /** 多选选择模式：单条「归档」入口禁用，避免与批量操作条混用 */
   selectMode?: boolean
+  /** 工作区会话列表才传入：进入多选归档。聚焦 / 过滤 / 已在多选中不传 */
+  menuSelectMultiple?: () => void
   menuArchive: () => void
   menuUnarchive: () => void
   menuEditTitle: () => void

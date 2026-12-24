@@ -384,7 +384,7 @@ function lease(overrides: Partial<LeaseHandle> = {}): LeaseHandle {
   };
 }
 
-/** forkParentMessages 用的假事务：按 SQL 关键字返回行，并记录全部 insert。 */
+/** forkParentMessages 用的假事务：按 SQL 关键字返回行，并记录 insert / 批量复制调用。 */
 function fakeTx(rows: {
   messages?: Array<Record<string, unknown>>;
   fileChanges?: unknown[];
@@ -392,27 +392,48 @@ function fakeTx(rows: {
   events?: unknown[];
 }) {
   const inserts: Array<{ table: string; values: Record<string, unknown> }> = [];
+  const messageCopies: Array<{ sql: string; params: unknown[] }> = [];
   let nextId = 500;
+  let copiedMessageIds: number[] = [];
   const tx = {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('session_compaction_event')) return rows.events ?? [];
       if (sql.includes('message_file_change')) return rows.fileChanges ?? [];
       if (sql.includes('FROM `message`')) {
+        if (sql.includes('id > ?') && sql.includes('ORDER BY id ASC')) {
+          return copiedMessageIds.map((id) => ({ id }));
+        }
         const cut = params.length > 1 ? Number(params[1]) : null;
-        return cut == null ? rows.messages ?? [] : (rows.messages ?? []).filter((m) => Number(m.id) <= cut);
+        return (rows.messages ?? [])
+          .filter((m) => cut == null || Number(m.id) <= cut)
+          .map((m) => ({ id: Number(m.id) }));
       }
       return [];
     }),
     queryOne: vi.fn(async (sql: string) => {
       if (sql.includes('FROM session_compaction')) return rows.compaction ?? null;
+      if (sql.includes('MAX(id)')) return { maxId: 0 };
       return null;
+    }),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('INSERT INTO `message`')) {
+        messageCopies.push({ sql, params });
+        const cut = sql.includes('id <= ?') ? Number(params[3]) : null;
+        const source = (rows.messages ?? []).filter((m) => cut == null || Number(m.id) <= cut);
+        copiedMessageIds = source.map(() => nextId++);
+        return { affectedRows: source.length };
+      }
+      return { affectedRows: 1 };
     }),
     insert: vi.fn(async (table: string, values: Record<string, unknown>) => {
       inserts.push({ table, values });
       return nextId++;
     }),
+    insertMany: vi.fn(async (table: string, valuesList: Array<Record<string, unknown>>) => {
+      for (const values of valuesList) inserts.push({ table, values });
+    }),
   };
-  return { tx, inserts };
+  return { tx, inserts, messageCopies };
 }
 
 describe('HarnessService.buildContext and execute', () => {
@@ -1363,7 +1384,7 @@ describe('HarnessService.forkParentMessages', () => {
   }
 
   it('copiesEverythingWhenNoCutPoint', async () => {
-    const { tx, inserts } = fakeTx({
+    const { tx, inserts, messageCopies } = fakeTx({
       messages: messagesWith([1, 2, 3, 4]),
       fileChanges: [{ id: 1, messageId: 2, sessionId: 1, path: 'a.ts', type: 'CREATED' }],
       compaction: { id: 1, sessionId: 1, summaryText: 'sum', lastCompactedMsgId: 2, compactCount: 1 },
@@ -1375,8 +1396,12 @@ describe('HarnessService.forkParentMessages', () => {
     await service.forkParentMessages(1, 10, null);
 
     expect(tx.query.mock.calls[0][0]).not.toContain('id <= ?');
-    expect(inserts.filter((i) => i.table === 'message')).toHaveLength(4);
-    expect(inserts.filter((i) => i.table === 'message').every((i) => i.values.sourceSessionId === 1)).toBe(true);
+    // 消息走服务端 INSERT ... SELECT 批量复制，不再逐条 INSERT
+    expect(messageCopies).toHaveLength(1);
+    expect(messageCopies[0].sql).toContain('INSERT INTO `message`');
+    expect(messageCopies[0].sql).toContain('source_session_id');
+    expect(messageCopies[0].params).toEqual([10, 1, 1]);
+    expect(inserts.filter((i) => i.table === 'message')).toHaveLength(0);
     expect(inserts.filter((i) => i.table === 'message_file_change')).toHaveLength(1);
     // file_change 的 messageId 被重映射到新 ID
     expect(inserts.find((i) => i.table === 'message_file_change')!.values.messageId).not.toBe(2);
@@ -1390,7 +1415,7 @@ describe('HarnessService.forkParentMessages', () => {
   });
 
   it('truncatesAndRemapsCompactionWhenCutPastBoundary', async () => {
-    const { tx, inserts } = fakeTx({
+    const { tx, inserts, messageCopies } = fakeTx({
       messages: messagesWith([1, 2, 3, 4, 5]),
       compaction: { id: 1, sessionId: 1, summaryText: 'sum', lastCompactedMsgId: 2, compactCount: 3 },
       events: [
@@ -1404,8 +1429,9 @@ describe('HarnessService.forkParentMessages', () => {
 
     expect(tx.query.mock.calls[0][0]).toContain('id <= ?');
     expect(tx.query.mock.calls[0][1]).toEqual([1, 4]);
-    expect(inserts.filter((i) => i.table === 'message')).toHaveLength(4);
-    expect(inserts.filter((i) => i.table === 'message').map((i) => i.values.content)).toEqual(['m1', 'm2', 'm3', 'm4']);
+    expect(messageCopies).toHaveLength(1);
+    expect(messageCopies[0].sql).toContain('id <= ?');
+    expect(messageCopies[0].params).toEqual([10, 1, 1, 4]);
     // 压缩记录仍在（边界 2 被复制过来了）；事件只保留 boundary <= 切点 的行，5 被跳过
     expect(inserts.filter((i) => i.table === 'session_compaction')).toHaveLength(1);
     const events = inserts.filter((i) => i.table === 'session_compaction_event');
@@ -1415,7 +1441,7 @@ describe('HarnessService.forkParentMessages', () => {
   });
 
   it('skipsCompactionWhenCutBeforeBoundary', async () => {
-    const { tx, inserts } = fakeTx({
+    const { tx, inserts, messageCopies } = fakeTx({
       messages: messagesWith([1, 2, 3, 4, 5]),
       compaction: { id: 1, sessionId: 1, summaryText: 'sum', lastCompactedMsgId: 3, compactCount: 2 },
       events: [
@@ -1425,16 +1451,17 @@ describe('HarnessService.forkParentMessages', () => {
     const { service } = makeHarness({ db: { transaction: vi.fn(async (fn: (t: unknown) => unknown) => fn(tx)) } });
     await service.forkParentMessages(1, 10, 2);
 
-    expect(inserts.filter((i) => i.table === 'message')).toHaveLength(2);
+    expect(messageCopies).toHaveLength(1);
+    expect(messageCopies[0].params).toEqual([10, 1, 1, 2]);
     expect(inserts.filter((i) => i.table === 'session_compaction')).toHaveLength(0);
     expect(inserts.filter((i) => i.table === 'session_compaction_event')).toHaveLength(0);
   });
 
   it('keepsRawHistoryWhenNoCompactionRecord', async () => {
-    const { tx, inserts } = fakeTx({ messages: messagesWith([1, 2]) });
+    const { tx, inserts, messageCopies } = fakeTx({ messages: messagesWith([1, 2]) });
     const { service } = makeHarness({ db: { transaction: vi.fn(async (fn: (t: unknown) => unknown) => fn(tx)) } });
     await service.forkParentMessages(1, 10, null);
-    expect(inserts.filter((i) => i.table === 'message')).toHaveLength(2);
+    expect(messageCopies).toHaveLength(1);
     expect(inserts.filter((i) => i.table === 'session_compaction')).toHaveLength(0);
   });
 });
@@ -1540,5 +1567,103 @@ describe('HarnessService 自定义 HTTP 工具装配（技术方案 2026-10-19 �
     });
     const ctx = await service.buildContext(10);
     expect(ctx.customHttpTools).toBeNull();
+  });
+});
+
+describe('HarnessService 两段式落库与取消占位（技术方案 2026-12-19）', () => {
+  function makePersistHarness(db: unknown) {
+    const h = makeHarness({ db });
+    h.sessionService.saveAssistantRound = vi.fn(async () => 101);
+    h.sessionService.updateAssistantToolCalls = vi.fn(async () => undefined);
+    h.sessionService.upsertToolResult = vi.fn(async () => 55);
+    h.sessionService.saveCancelPlaceholders = vi.fn(async () => undefined);
+    return h;
+  }
+
+  const toolCalls = [{ id: 'call-1', type: 'function', function: { name: 'shell', arguments: '{}' } }];
+  const toolSaves = [{ toolCallId: 'call-1', content: '{"ok":true}', metadataJson: null }];
+
+  it('createPersistenceCallback 装配两段式回调（db 存在时）', () => {
+    const h = makePersistHarness({ transaction: vi.fn() });
+    const cb = h.service.createPersistenceCallback(10, new AgentExecutionContext());
+    expect(cb.onSaveAssistantRound).toBeTypeOf('function');
+    expect(cb.onSaveToolResults).toBeTypeOf('function');
+    expect(cb.onSaveCancelPlaceholders).toBeTypeOf('function');
+    expect(cb.onSaveToolRound).toBeTypeOf('function');
+  });
+
+  it('事务①落 ASSISTANT 行：content/thinking/toolCalls/tokenCount/modelId', async () => {
+    const h = makePersistHarness({ transaction: vi.fn() });
+    const ctx = new AgentExecutionContext();
+    ctx.modelConfig = { id: 3 } as never;
+    const cb = h.service.createPersistenceCallback(10, ctx);
+    await cb.onSaveAssistantRound!('hi', 'think', toolCalls as never, { totalTokens: 88 } as never);
+    expect(h.sessionService.saveAssistantRound).toHaveBeenCalledWith(10, 'hi', 'think', JSON.stringify(toolCalls), 88, 3);
+  });
+
+  it('事务②：回写带 summary 的 toolCalls + 幂等 upsert TOOL + DELIVERED + file changes', async () => {
+    const execute = vi.fn(async () => ({ affectedRows: 1 }));
+    const h = makePersistHarness({
+      query: vi.fn(async () => [{ id: 9, parentToolCallId: 'call-1' }]),
+      execute,
+    });
+    h.service['saveFileChanges'] = vi.fn(async () => undefined);
+    const ctx = new AgentExecutionContext();
+    const cb = h.service.createPersistenceCallback(10, ctx);
+    const withSummary = [{ ...toolCalls[0], summary: '执行 pwd' }];
+    await cb.onSaveToolResults!(101, withSummary as never, toolSaves as never, { 'call-1': '{"ok":true}' }, new Set());
+
+    expect(h.sessionService.updateAssistantToolCalls).toHaveBeenCalledWith(10, 101, JSON.stringify(withSummary));
+    expect(h.sessionService.upsertToolResult).toHaveBeenCalledWith(10, 'call-1', '{"ok":true}', null);
+    // subagent DELIVERED：查 PENDING 行后置 DELIVERED
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('delivery_status = \'DELIVERED\''), expect.anything());
+    expect(h.service['saveFileChanges']).toHaveBeenCalledWith(101, 10, withSummary, { 'call-1': '{"ok":true}' });
+  });
+
+  it('事务②私有子代理调用：TOOL content 与 metadata 覆写为 PRIVATE_SUBAGENT_RESULT', async () => {
+    const h = makePersistHarness({ query: vi.fn(async () => []), execute: vi.fn(async () => ({ affectedRows: 0 })) });
+    const ctx = new AgentExecutionContext();
+    const cb = h.service.createPersistenceCallback(10, ctx);
+    const privateCalls = [{ id: 'call-1', type: 'function', function: { name: 'wait_subagents', arguments: '{}' } }];
+    await cb.onSaveToolResults!(101, privateCalls as never, toolSaves as never, {}, new Set(['call-1']));
+    const arg = h.sessionService.upsertToolResult.mock.calls[0];
+    expect(arg[2]).toContain('后台子代理查询记录');
+    expect(arg[3]).toBeNull();
+  });
+
+  it('取消占位：文案按 stoppedByUser 两档 + 只带工具名', async () => {
+    // db 需 truthy：onSaveCancelPlaceholders 与另外两个回调一样带 this.db 门控（无 db 时
+    // 事务①不可能成功、assistantRoundId 恒 null，loop 不会调到占位回调）。占位落库走
+    // sessionService.saveCancelPlaceholders mock，不直接使用 db 连接。
+    const h = makePersistHarness({});
+    const ctx = new AgentExecutionContext();
+    const cb = h.service.createPersistenceCallback(10, ctx);
+    expect(cb.onSaveCancelPlaceholders).toBeTypeOf('function');
+    await cb.onSaveCancelPlaceholders!([{ toolCallId: 'call-1', toolName: 'shell' }], true);
+    const [session, ids, stopped, textOf] = h.sessionService.saveCancelPlaceholders.mock.calls[0];
+    expect(session).toBe(10);
+    expect(ids).toEqual(['call-1']);
+    expect(stopped).toBe(true);
+    expect(textOf('call-1')).toContain('已被用户主动停止');
+    expect(textOf('call-1')).toContain('shell');
+    expect(textOf('call-1')).not.toContain('{"command"');
+
+    await cb.onSaveCancelPlaceholders!([{ toolCallId: 'call-2', toolName: null }], false);
+    expect(h.sessionService.saveCancelPlaceholders.mock.calls[1][2]).toBe(false);
+    expect(h.sessionService.saveCancelPlaceholders.mock.calls[1][3]('call-2')).toContain('没有对应输出');
+    expect(h.sessionService.saveCancelPlaceholders.mock.calls[1][3]('call-2')).not.toContain('已被用户');
+  });
+
+  it('execute 带 resumedAfterInterrupt 时 context.interruptionNotice 置为中断告知', async () => {
+    const h = makePersistHarness(null);
+    await h.service.execute(10, null, {} as never, new AtomicBoolean(), null, null, { resumedAfterInterrupt: true });
+    const ctx = h.agentLoop.execute.mock.calls[0][0] as AgentExecutionContext;
+    expect(ctx.interruptionNotice).toContain('恢复续跑');
+    expect(ctx.interruptionNotice).toContain('非幂等');
+    expect(ctx.interruptionNotice).not.toContain('本次执行是服务中断后的恢复续跑');
+
+    await h.service.execute(10, null, {} as never, new AtomicBoolean());
+    const ctx2 = h.agentLoop.execute.mock.calls[1][0] as AgentExecutionContext;
+    expect(ctx2.interruptionNotice).toBeNull();
   });
 });

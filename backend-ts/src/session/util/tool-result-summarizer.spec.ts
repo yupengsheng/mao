@@ -130,6 +130,35 @@ describe('tool-result-summarizer failure suffix (B 类: 裸 (失败) → 带原�
       .toBe('发送钉钉图片 (失败)');
   });
 
+  it('send_image / send_file 四态：成功 / 部分成功 / 失败 / 执行中（result=null 不提前写成功）', () => {
+    expect(ToolResultSummarizer.summarize('send_image', JSON.stringify({ image: 'images/photo.png' }), JSON.stringify({ success: true, filename: 'photo.png' })))
+      .toBe('发送图片: photo.png (成功)');
+    expect(ToolResultSummarizer.summarize('send_image', JSON.stringify({ image: 'images/photo.png' }), JSON.stringify({ success: true, filename: 'photo.png', error: '已放入当前对话，飞书发送失败：图片超过 10MB 上限' })))
+      .toBe('发送图片: photo.png (部分成功: 已放入当前对话，飞书发送失败：图片超过 10MB 上限)');
+    expect(ToolResultSummarizer.summarize('send_file', JSON.stringify({ file: '/tmp/report.pdf' }), JSON.stringify({ success: false, filename: 'report.pdf', error: '文件过大' })))
+      .toBe('发送文件: report.pdf (失败: 文件过大)');
+    expect(ToolResultSummarizer.summarize('send_file', JSON.stringify({ file: '/tmp/report.pdf' }), JSON.stringify({ error: '文件不存在：/tmp/report.pdf' })))
+      .toBe('发送文件: /tmp/report.pdf (失败: 文件不存在：/tmp/report.pdf)');
+    // 工具执行中：进度卡传 result=null，只显示名称，不能写「成功」
+    expect(ToolResultSummarizer.summarize('send_image', JSON.stringify({ image: 'images/photo.png' }), null))
+      .toBe('发送图片: images/photo.png');
+    expect(ToolResultSummarizer.summarize('send_file', null, null)).toBe('发送文件');
+  });
+
+  it('send_image / send_file 非 JSON 工具异常文本按失败处理，不误报成功', () => {
+    expect(ToolResultSummarizer.summarize(
+      'send_file',
+      JSON.stringify({ file: '/tmp/report.pdf' }),
+      'Tool execution failed: boom',
+    )).toBe('发送文件: /tmp/report.pdf (失败: boom)');
+
+    expect(ToolResultSummarizer.summarize(
+      'send_image',
+      JSON.stringify({ image: 'images/a.png' }),
+      "Tool execution failed: 工具 'send_image' 不在当前允许的工具集内",
+    )).toBe("发送图片: images/a.png (失败: 工具 'send_image' 不在当前允许的工具集内)");
+  });
+
   it('feishu 三工具失败带原因；success=false 无 error 兜底裸 (失败)', () => {
     for (const toolName of ['feishu_download_file', 'feishu_send_image', 'feishu_send_file'] as const) {
       const labels: Record<string, string> = {
@@ -210,6 +239,11 @@ describe('tool-result-summarizer success paths unchanged', () => {
     expect(ToolResultSummarizer.summarize('list_scheduled_tasks', null, JSON.stringify({ total: 3 }))).toBe('定时任务列表 (3 个)');
     expect(ToolResultSummarizer.summarize('list_scheduled_tasks', null, JSON.stringify({ tasks: [{}, {}] }))).toBe('定时任务列表 (2 个)');
     expect(ToolResultSummarizer.summarize('list_scheduled_tasks', null, null)).toBe('查询定时任务');
+    // get_scheduled_task：取 task.name；无 name / 失败走各自回落
+    expect(ToolResultSummarizer.summarize('get_scheduled_task', null, JSON.stringify({ task: { id: 3, name: '日报生成' } }))).toBe('查询定时任务详情 日报生成');
+    expect(ToolResultSummarizer.summarize('get_scheduled_task', null, JSON.stringify({ task: { id: 3 } }))).toBe('查询定时任务详情');
+    expect(ToolResultSummarizer.summarize('get_scheduled_task', null, JSON.stringify({ error: '定时任务不存在' }))).toBe('查询定时任务详情 (失败: 定时任务不存在)');
+    expect(ToolResultSummarizer.summarize('get_scheduled_task', null, null)).toBe('查询定时任务详情');
   });
 
   it('图片两工具: N 张/空 images/无 prompt', () => {

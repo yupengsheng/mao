@@ -207,14 +207,9 @@ let browserLiveWatchRelayRegistered = false
 let browserLiveWebWatchRegistered = false
 
 /** skill_sync_done payloads waiting for WS to become OPEN (reconnect during sync). */
-const pendingSkillSyncDones = new Map<number, {
-  sessionId: number
-  success: boolean
-  error?: string
-  syncId?: string
-  /** 执行端实际技能目录（主进程给的 `~` 展示路径）：服务端据此拼提示词 SKILL.md 路径。 */
-  localSkillsDir?: string
-}>()
+import { createSkillSyncRunner, type SkillSyncDonePayload } from '../utils/skillSyncRunner'
+
+const pendingSkillSyncDones = new Map<number, SkillSyncDonePayload>()
 
 /**
  * skill_sync_required 下发的轮次 ID：主进程的完成回调只带 sessionId，
@@ -222,17 +217,57 @@ const pendingSkillSyncDones = new Map<number, {
  */
 const activeSkillSyncIds = new Map<number, string>()
 
-function sendOrQueueSkillSyncDone(data: { sessionId: number; success: boolean; error?: string; localSkillsDir?: string }) {
-  const payload = { ...data, syncId: activeSkillSyncIds.get(data.sessionId) }
-  if (ws?.readyState === WebSocket.OPEN && connected.value) {
-    ws.send(JSON.stringify({
-      type: 'skill_sync_done',
-      sessionId: payload.sessionId,
-      success: payload.success,
-      error: payload.error,
-      syncId: payload.syncId ?? null,
-      localSkillsDir: payload.localSkillsDir ?? null
-    }))
+/** 已完成同步的可重放结果缓存（重连补发同 syncId 时直接回报，不重复下载解压）。 */
+const completedSkillSyncResults = new Map<number, SkillSyncDonePayload & { completedAt: number }>()
+/** 缓存 TTL / 上限：结果只用于重连窗口重放，过期即清，防跨会话累积。 */
+const COMPLETED_SKILL_SYNC_TTL_MS = 5 * 60_000
+const COMPLETED_SKILL_SYNC_MAX = 50
+
+function rememberCompletedSkillSync(payload: SkillSyncDonePayload) {
+  completedSkillSyncResults.set(payload.sessionId, { ...payload, completedAt: Date.now() })
+  if (completedSkillSyncResults.size > COMPLETED_SKILL_SYNC_MAX) {
+    let oldestKey: number | null = null
+    let oldestAt = Infinity
+    for (const [k, v] of completedSkillSyncResults) {
+      if (v.completedAt < oldestAt) { oldestAt = v.completedAt; oldestKey = k }
+    }
+    if (oldestKey != null) completedSkillSyncResults.delete(oldestKey)
+  }
+}
+
+function takeCompletedSkillSync(sessionId: number): SkillSyncDonePayload | null {
+  const hit = completedSkillSyncResults.get(sessionId)
+  if (!hit) return null
+  if (Date.now() - hit.completedAt > COMPLETED_SKILL_SYNC_TTL_MS) {
+    completedSkillSyncResults.delete(sessionId)
+    return null
+  }
+  return { ...hit }
+}
+
+function buildSkillSyncDoneFrame(payload: SkillSyncDonePayload) {
+  return {
+    type: 'skill_sync_done',
+    sessionId: payload.sessionId,
+    success: payload.success,
+    error: payload.error,
+    syncId: payload.syncId ?? null,
+    localSkillsDir: payload.localSkillsDir ?? null,
+    durationMs: payload.durationMs ?? null,
+    stage: payload.stage ?? null
+  }
+}
+
+function sendSkillSyncDoneNow(payload: SkillSyncDonePayload): boolean {
+  if (ws?.readyState !== WebSocket.OPEN || !connected.value) return false
+  ws.send(JSON.stringify(buildSkillSyncDoneFrame(payload)))
+  return true
+}
+
+function sendOrQueueSkillSyncDone(data: SkillSyncDonePayload) {
+  const payload: SkillSyncDonePayload = { ...data, syncId: data.syncId ?? activeSkillSyncIds.get(data.sessionId) ?? null }
+  if (sendSkillSyncDoneNow(payload)) {
+    rememberCompletedSkillSync(payload)
     pendingSkillSyncDones.delete(payload.sessionId)
     activeSkillSyncIds.delete(payload.sessionId)
     return
@@ -249,17 +284,41 @@ function flushPendingSkillSyncDones() {
   const pending = Array.from(pendingSkillSyncDones.values())
   pendingSkillSyncDones.clear()
   for (const data of pending) {
-    ws.send(JSON.stringify({
-      type: 'skill_sync_done',
-      sessionId: data.sessionId,
-      success: data.success,
-      error: data.error,
-      syncId: data.syncId ?? null,
-      localSkillsDir: data.localSkillsDir ?? null
-    }))
+    ws.send(JSON.stringify(buildSkillSyncDoneFrame(data)))
+    rememberCompletedSkillSync(data)
     activeSkillSyncIds.delete(data.sessionId)
   }
   console.info(`[skill-sync] flushed ${pending.length} pending skill_sync_done after reconnect`)
+}
+
+/** 登录过期等可读失败文案来自 skillSyncRunner（可读、不塞原始 401 JSON）。 */
+
+/**
+ * 技能同步执行编排（useStreamWS 侧）：completed 缓存与活跃 syncId 校验依赖本模块的
+ * WS 状态，run 的换票 / 401 重试 / 在途去重在 skillSyncRunner（依赖注入、可单测）。
+ */
+const skillSyncRunner = createSkillSyncRunner({
+  skillSync: (sessionId, syncUrl, token, workspace, apiBase) => {
+    const invoke = window.electronAPI?.skillSync
+    return invoke ? invoke(sessionId, syncUrl, token, workspace, apiBase) : Promise.resolve(undefined)
+  },
+  report: (payload) => sendOrQueueSkillSyncDone(payload),
+})
+
+/** 收到 skill_sync_required 的执行入口：旧轮次 / 已完成 / 在途在进入 runner 前先拦。 */
+function startSkillSync(sessionId: number, syncUrl: string, workspace: string, syncId: string | null) {
+  const receivedAt = Date.now()
+  // 重连补发的旧轮次（当前活跃 syncId 已更新）忽略，避免对已无 pending 的轮次重复下载
+  if (syncId && activeSkillSyncIds.get(sessionId) !== syncId) return
+  // 已完成同 syncId（重连补发场景）：直接重放缓存结果
+  const completed = takeCompletedSkillSync(sessionId)
+  if (syncId && completed?.syncId === syncId) {
+    sendOrQueueSkillSyncDone({ ...completed })
+    return
+  }
+  // 正在同步同 syncId：忽略重发
+  if (syncId && skillSyncRunner.isInFlight(sessionId, syncId)) return
+  void skillSyncRunner.run({ sessionId, syncUrl, workspace, syncId, receivedAt })
 }
 
 export function useStreamWS() {
@@ -272,7 +331,7 @@ export function useStreamWS() {
   // Listen for skill sync completion from main process (register once)
   if (!skillSyncListenerRegistered && isElectronClient()) {
     skillSyncListenerRegistered = true
-    ;(window as any).electronAPI.onSkillSyncComplete?.((data: { sessionId: number; success: boolean; error?: string }) => {
+    ;window.electronAPI?.onSkillSyncComplete?.((data: SkillSyncDonePayload) => {
       sendOrQueueSkillSyncDone(data)
     })
   }
@@ -556,6 +615,8 @@ export function useStreamWS() {
     suppressedStreamSessions.clear()
     messageSavedCallbacks.clear()
     pendingSkillSyncDones.clear()
+    skillSyncRunner.clear()
+    completedSkillSyncResults.clear()
     // 关闭已订阅会话在桌面端的 MCP 连接（stdio 子进程 / HTTP 会话）
     const mcpSessionIds = Array.from(subscribedSessionIds)
     subscribedSessionIds.clear()
@@ -1133,6 +1194,8 @@ export function useStreamWS() {
               // 会复用上一执行的气泡，旧播报的高轮次会把新轮次持续压在它上面。
               sessionStore.markMessageComplete(sessionId, {})
             }
+            // 正常终态清掉 message_end 暂存的气泡登记，避免下一次执行误把它当刚中断的气泡。
+            sessionStore.clearFinishedStreamingMessage(sessionId)
             sessionStore.setStreaming(sessionId, false)
             sessionStore.setThinking(sessionId, false)
             sessionStore.setCompacting(sessionId, false)
@@ -1348,14 +1411,17 @@ export function useStreamWS() {
               callback(sid, remoteMsgId, true)
             })
           } else if (hasRemoteEcho) {
-            // 远端消息（无本端乐观消息可匹配）：追加回显并占位流式 assistant 消息。
+            // 远端消息（无本端乐观消息可匹配）：按内容回显新消息并占位流式 assistant 消息。
+            // beforeLiveStream：这条消息在本端可能已由广播 delta 先建出本轮流式气泡，
+            // 追加会把提问排到回复下面；插到气泡之前，随后的 ensureStreamingAssistantMessage
+            // 才能认出尾部就是本轮气泡、继续往里追加。
             sessionStore.addUserMessage(sid, {
               id: remoteMsgId ?? `msg_${Date.now()}_user`,
               role: 'user',
               content,
               createdAt: nowDateTime(),
               images
-            })
+            }, { beforeLiveStream: true })
             sessionStore.ensureStreamingAssistantMessage(sid)
           }
         }
@@ -1363,25 +1429,41 @@ export function useStreamWS() {
       }
 
       case 'assistant_message_saved': {
-        // 后台子代理完成通知：消息由服务端直接落库（不经本端发送链路），
-        // 若不实时插入，用户盯屏期间看不到卡片，只有刷新后 REST 历史才补出来。
+        // 后台子代理完成通知与子代理唤醒主代理回复：消息由服务端直接落库（不经本端发送链路），
+        // 若不实时插入，用户盯屏期间看不到卡片/回复，只有刷新后 REST 历史才补出来。
         // messageId 为空（极端失败）时不插入：无 id 的气泡会在下次 fetchMessages 时变成
         // 无法去重的重复条目；此时靠会话终态的重拉兜底。
         if (sessionId && data?.messageId != null) {
           const noticeId = String(data.messageId)
           const metadata = parseNoticeMetadata(data.metadata)
-          // 子代理完成卡与主代理异步汇报都是服务端直接落库的消息。
-          if ((metadata?.backgroundSubagentCompletion != null || metadata?.backgroundReviewRunId != null)
+          const isWakeupReply = metadata?.triggerSource != null || metadata?.backgroundReviewRunId != null
+          // 子代理完成卡与主代理异步唤醒回复都是服务端直接落库的消息。
+          if ((metadata?.backgroundSubagentCompletion != null || isWakeupReply)
             && !sessionStore.getMessages(sessionId).some(m => String(m.id) === noticeId)) {
-            // 插在流式气泡之前：通知到达时主线往往还在流式输出，append 到尾部会让
-            // 下一个 delta 新建空气泡，把同一轮回复劈成两段。
+            const content = typeof data.content === 'string' ? data.content : ''
+            const thinkingContent = typeof data.thinkingContent === 'string' && data.thinkingContent
+              ? data.thinkingContent
+              : undefined
+            // 插在本轮提问之后、流式气泡之前：通知到达时主线往往还在流式输出，append 到
+            // 尾部会让下一个 delta 新建空气泡，把同一轮回复劈成两段；提问还没落地时
+            // （广播不按 subscribe 过滤，进行中会话被打开就会这样）store 会先暂存，
+            // 否则卡片会顶到时间线最前面。
             sessionStore.insertPersistedAssistantMessage(sessionId, {
               id: noticeId,
               role: 'assistant',
-              content: typeof data.content === 'string' ? data.content : '',
+              content,
+              ...(thinkingContent ? { thinkingContent } : {}),
               createdAt: nowDateTime(),
               metadata
             })
+            if (isWakeupReply) {
+              sessionStore.clearExecutionError(sessionId)
+              if (data.hasToolRounds === true && typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('mao:background-review-saved', {
+                  detail: { sessionId, messageId: noticeId, hasToolRounds: true },
+                }))
+              }
+            }
           }
         }
         break
@@ -1416,6 +1498,7 @@ export function useStreamWS() {
                 phase === 'CANCELLED' ? '执行已被中止' : '执行失败中断'
               )
             }
+            sessionStore.clearFinishedStreamingMessage(sessionId)
             sessionStore.setStreaming(sessionId, false)
             sessionStore.setThinking(sessionId, false)
             sessionStore.setCompacting(sessionId, false)
@@ -1512,14 +1595,12 @@ export function useStreamWS() {
         // Server requests skill sync — trigger main process to download & extract zip
         const syncUrl = data?.syncUrl
         const workspace = data?.workspace
-        if (sessionId && typeof data?.syncId === 'string') {
-          activeSkillSyncIds.set(Number(sessionId), data.syncId)
+        const syncId = typeof data?.syncId === 'string' ? data.syncId : null
+        if (sessionId && syncId) {
+          activeSkillSyncIds.set(Number(sessionId), syncId)
         }
         if (sessionId && syncUrl && isElectronClient()) {
-          const token = getToken() || ''
-          const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:9080/api/v1')
-            .replace(/\/v1\/?$/, '')
-          ;(window as any).electronAPI.skillSync?.(Number(sessionId), syncUrl, token, workspace || '', apiBase)
+          void startSkillSync(Number(sessionId), syncUrl, workspace || '', syncId)
         } else {
           console.warn('[skill-sync] cannot sync:', { sessionId, syncUrl, hasElectronAPI: isElectronClient() })
         }

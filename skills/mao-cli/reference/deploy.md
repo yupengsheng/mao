@@ -513,7 +513,7 @@ ss -tlnp | grep 9080
 
 ## 全文检索索引（V146）
 
-> 当前会话搜索已改为「默认最近 7 天、可改选任意历史区间且单次最多 7 个自然日 + 最多 100 个候选会话 + 有界 LIKE」，不再执行 FULLTEXT，也不再因全文失败降级重扫。V146 索引作为历史迁移保留，不在运行时删除；`SEARCH_FULLTEXT_ENABLED` 已不影响会话搜索。
+> 当前会话搜索已改为「默认最近 7 天、可改选任意历史区间 + 有界 LIKE」，不再执行 FULLTEXT，也不再因全文失败降级重扫。单次跨度上限、正文扫描的候选会话数、查询超时与并发数都是系统设置「会话搜索」（`session.search*`，缺省 90 个自然日 / 500 个候选会话 / 1500ms / 每人 3 / 全局 5；迁移 V245 写入缺省值），管理后台「系统设置 → 模型任务 → 会话搜索」改完即时生效，见 [settings.md](settings.md#会话搜索阈值sessionsearch2026-12-20-起)。V146 索引已由 V249 下线（`DROP INDEX ft_message_content`，回收约 12GB FTS 辅助表；运行时代码无任何 `MATCH(...) AGAINST(...)` 查询）；`SEARCH_FULLTEXT_ENABLED` 已不影响会话搜索。V241 起新增覆盖索引 `idx_message_session_deleted_role_created (session_id, deleted, role, created_at)`，让时间窗与「只 USER」真正落到索引上；该索引在约 200 万行 / 9GB 的 `message` 表上做在线 DDL（`ALGORITHM=INPLACE, LOCK=NONE`，不阻塞读写），首次包含 V241 的发版会在启动迁移中建索引，健康检查等待时长需相应放宽。
 
 首次包含 V146 的后端发版会在启动迁移里给 `message.content` 建 ngram 全文索引。MySQL 建这个索引时会挡住整表写入（读不受影响），而且新进程要等索引建完才开始监听端口。
 
@@ -527,7 +527,7 @@ FROM message WHERE deleted = 0;
 
 `ngram_token_size` 必须是 2。耗时大约按 30MB 正文一分钟估算，数据目录空闲空间不小于 `message` 表的 `data_length`。把 `MAO_BLUE_GREEN_HEALTH_RETRIES` 设成大于预估秒数（间隔 1 秒），再跑 `bash scripts/restart-backend.sh`。健康检查默认只等 60 秒，超时会杀掉正在建索引的新进程，索引会回滚，重跑会再来一次，不会跳过。
 
-只有日志出现 `Flyway migrated V146__message_content_fulltext.sql` 才算迁移完成。切流后按当前口径抽查：确认默认最近 7 天可搜索用户消息，改选任意历史 1～7 个自然日后可搜索并点开命中定位，确认 8 天范围被拒绝；无需再通过 `SEARCH_FULLTEXT_ENABLED` 切换搜索路径，也不要删除现有索引。
+只有日志出现 `Flyway migrated V146__message_content_fulltext.sql` 才算迁移完成。切流后按当前口径抽查：确认默认最近 7 天可搜索用户消息，改选任意历史区间（跨度不超过系统设置「会话搜索 → 时间范围上限」，缺省 90 个自然日）后可搜索并点开命中定位，确认超出上限的区间被拒绝；无需再通过 `SEARCH_FULLTEXT_ENABLED` 切换搜索路径。全文索引已由 V249 下线（V146 建、V249 删，空库重放全部迁移结果一致）；删除前确认无外部 `MATCH(...) AGAINST(...)` 依赖，`DROP INDEX` 是 `message` 大表 DDL，仍需低峰执行。
 
 ## 容器隔离运行时（V0.0.295）
 
@@ -598,7 +598,7 @@ bash scripts/migrate-share-per-agent.sh verify --post-phase3 # 旧残留计 FAIL
 | `MAO_CLOUD_RUNTIME` | `host` | 部署缺省值：`docker` 为容器模式。管理后台「系统设置 → 运行环境 → 用户运行时模式」优先，后台未配置 / 值非法时回落此值 |
 | `MAO_CONTAINER_IDLE_MINUTES` | `60` | 空闲回收阈值。**必须大于管理后台「系统设置」的 shell 会话空闲超时（默认 30）**：容器先停会把容器内全部 shell 会话与后台任务杀掉 |
 | `MAO_CONTAINER_MAX_LIFETIME_HOURS` | `72` | 强制重建阈值 |
-| `MAO_CONTAINER_MEMORY_MB` / `MAO_CONTAINER_CPUS` / `MAO_CONTAINER_PIDS_LIMIT` | 2048 / 2 / 512 | 单容器资源上限 |
+| `MAO_CONTAINER_MEMORY_MB` / `MAO_CONTAINER_CPUS` / `MAO_CONTAINER_PIDS_LIMIT` | 2048 / 2 / 512 | 单容器资源上限。容器内 `NODE_OPTIONS=--max-old-space-size` 自动设为内存上限的 3/4（如 8192→6144），并统一 `--ulimit core=0` 禁写 core dump（避免 V8 OOM abort 时 apport 把 2~3.5GB core 写进宿主系统盘） |
 | `MAO_CONTAINER_IMAGE` | `mao-runtime:latest` | 运行时镜像 |
 | `MAO_CONTAINER_DIST_DIR` | `/opt/mao/backend-ts/dist` | 当前后端构建产物绝对路径；`align-runtime-image.sh` 用它做部署前冒烟 |
 | `MAO_RUNTIME_ALIGN_KEEP` | `2` | `align-runtime-image.sh` 保留的 dated tag 数量 |

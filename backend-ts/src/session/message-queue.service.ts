@@ -18,6 +18,12 @@ export interface SignalQueueInput {
   watcherId: number;
   /** 本次触发时间（上海时间、秒精度），仅在合并时作为正文时间头 */
   triggeredAt: string;
+  /**
+   * 触发种类（V243）：缺省/'CHANGE'=普通变化触发（可合并）；'CHECK'=自动停用排查触发，
+   * 恒独立成条（kind 不落库，独立成条靠插入分支不写 signal_watcher_id 合并身份保证：
+   * 合并判定要求双方都有身份，身份缺失的行双向不可合并，恢复回补也保持 null）。
+   */
+  kind?: 'CHANGE' | 'CHECK';
 }
 
 /** 合并后的段首时间头：单条排队保持原文，第一次合并才把两段时间都写进正文。 */
@@ -33,7 +39,11 @@ function isMergeableSignalTail(tail: MessageQueue, input: SignalQueueInput): boo
     && tail.signalWatcherId === input.watcherId
     && tail.userId != null
     && tail.userId === input.userId
-    && (tail.images == null || tail.images === '');
+    && (tail.images == null || tail.images === '')
+    // 插队行（V244）永不被合并：独立成条，也不与排队的变化触发拼接
+    && (tail.signalInterrupt ?? 0) === 0
+    // 排查触发（CHECK，V243）不参与合并：独立成条，也不与排队的变化触发拼接
+    && input.kind !== 'CHECK';
 }
 
 /**
@@ -113,6 +123,9 @@ export class MessageQueueService {
         return 'miss';
       }
       // 队列仍按 max(sort_order)+1 追加，与通用 enqueue 同口径。
+      // CHECK 排查触发（V243）不写 signal_watcher_id 合并身份：排队中或恢复回补后
+      // 都不可被后续变化触发合并、也不会吞并别条（合并判定要求双方身份相同且非空）。
+      const isCheck = input.kind === 'CHECK';
       await tx.insert({
         sessionId: input.sessionId,
         userId: input.userId,
@@ -124,11 +137,68 @@ export class MessageQueueService {
         sourceType: 'SIGNAL',
         openTriggerId: null,
         openCallLogId: null,
-        signalWatcherId: input.watcherId,
-        signalSingleTriggeredAt: input.triggeredAt,
+        signalWatcherId: isCheck ? null : input.watcherId,
+        signalSingleTriggeredAt: isCheck ? null : input.triggeredAt,
       });
       await tx.bumpRevision(input.sessionId);
       return 'inserted';
+    });
+  }
+
+  /**
+   * 哨兵插队消息入队（V244）：插到「已有插队带（signal_interrupt=1）末尾之后、第一条普通
+   * 消息之前」，并把全部待处理行 sort_order 重排为 1..n。全量行锁与 moveToIndex 同口径，
+   * 死锁有限重试；不参与合并，也不修改任何已有行的正文/来源/标记。
+   * CHECK 排查触发不写合并身份（与 enqueueSignal 同口径），回补后也不会变成可合并项。
+   */
+  async enqueueSignalInterrupt(input: SignalQueueInput): Promise<{ queueId: number }> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.enqueueSignalInterruptOnce(input);
+      } catch (e) {
+        if (attempt < 2 && isLockConflictError(e)) continue;
+        throw e;
+      }
+    }
+  }
+
+  private async enqueueSignalInterruptOnce(input: SignalQueueInput): Promise<{ queueId: number }> {
+    return this.repo.transaction(async (tx) => {
+      if (!await tx.lockSession(input.sessionId)) throw new Error('会话不存在');
+      const items = await tx.listPendingForUpdate(input.sessionId);
+      // 插队带 = 队首连续 signalInterrupt=1 的行：新项插到带末尾、第一条普通消息之前。
+      // 用户拖动可能把普通行排到插队行前面；此时按「队首连续段」口径插到最前，不排到普通消息之后。
+      let insertIndex = 0;
+      while (insertIndex < items.length && (items[insertIndex].signalInterrupt ?? 0) !== 0) {
+        insertIndex += 1;
+      }
+      const isCheck = input.kind === 'CHECK';
+      const newItem: MessageQueue = {
+        sessionId: input.sessionId,
+        userId: input.userId,
+        content: input.content,
+        images: null,
+        sortOrder: insertIndex + 1,
+        status: 'PENDING',
+        scheduledTaskId: null,
+        sourceType: 'SIGNAL',
+        openTriggerId: null,
+        openCallLogId: null,
+        signalWatcherId: isCheck ? null : input.watcherId,
+        signalSingleTriggeredAt: isCheck ? null : input.triggeredAt,
+        signalInterrupt: 1,
+      };
+      const queueId = await tx.insert(newItem);
+      const ordered = items.slice();
+      ordered.splice(insertIndex, 0, newItem);
+      for (let i = 0; i < ordered.length; i++) {
+        if (ordered[i].sortOrder !== i + 1) {
+          ordered[i].sortOrder = i + 1;
+          await tx.updateById(ordered[i]);
+        }
+      }
+      await tx.bumpRevision(input.sessionId);
+      return { queueId };
     });
   }
 
@@ -147,6 +217,8 @@ export class MessageQueueService {
     // 哨兵身份与单条时间原样回补（技术方案 2026-12-15 §4.2）：回补不重新合并、不重算触发。
     signalWatcherId?: number | null,
     signalSingleTriggeredAt?: string | null,
+    // 插队标记原样回补（V244）：回补后的插队项仍不参与合并。
+    signalInterrupt?: number | null,
   ): Promise<void> {
     return this.repo.transaction(async (tx) => {
       if (!await tx.lockSession(sessionId)) throw new Error('会话不存在');
@@ -168,6 +240,7 @@ export class MessageQueueService {
         externalEventScope: externalEventScope ?? null,
         signalWatcherId: signalWatcherId ?? null,
         signalSingleTriggeredAt: signalSingleTriggeredAt ?? null,
+        signalInterrupt: signalInterrupt ?? 0,
       });
     });
   }

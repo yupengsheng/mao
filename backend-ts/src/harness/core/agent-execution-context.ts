@@ -16,8 +16,15 @@ import { AtomicBoolean } from '../atomic-boolean.js';
 export class AgentExecutionContext {
   /** 仅由外层 RESULT_WAKE 设置；真实输入顺带接收后台结果时保持关闭。 */
   backgroundReview?: boolean;
-  /** undefined = 尚无有效决定；null = 静默；非空字符串 = 由外层持久化并发送。 */
-  backgroundReviewReply?: string | null;
+  /**
+   * 后台唤醒最终自然语言回复（非空字符串），由外层在事务内连同触发来源元数据、
+   * IM 待投递记录与 session_activity 原子落库。已移除 null 静默成功路径。
+   */
+  backgroundReviewReply?: string;
+  /** 后台唤醒最终回复对应的思考内容（可选）。 */
+  backgroundReviewThinking?: string | null;
+  /** 后台唤醒期间是否已落库过中间工具轮（供外层通知前端按需补拉折叠步骤）。 */
+  backgroundReviewHasToolRounds?: boolean;
   sessionId?: number | null;
   userId?: number | null;
   /** 本次外部消息触发者；群聊会话的 userId 仍保留为 owner。 */
@@ -135,6 +142,12 @@ export class AgentExecutionContext {
   } | null;
   /** 当前任务台账的请求期 notice；null 表示没有可注入的待办状态，不落库。 */
   todoStateNotice: string | null = null;
+  /**
+   * 恢复续跑中断告知（技术方案 2026-12-19 §4）：恢复执行（崩溃恢复/批量失败恢复/子代理父会话
+   * 恢复）首次 LLM 请求注入一次的 notice，解释历史中「没有对应输出」占位的含义并约束非幂等
+   * 操作先核实再重试。只注入请求副本、不落库、不进压缩边界判定；消费即清（buildRequest）。
+   */
+  interruptionNotice?: string | null = null;
   agentsMdContent?: string | null;
   /**
    * 云端审批（2026-12-16）：本次执行内已被拒绝的 (toolName, argumentsJson) 精确键。

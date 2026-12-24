@@ -150,8 +150,8 @@ describe('html 属性应用与持久化', () => {
 })
 
 describe('style.css 令牌守卫', () => {
-  it('14 处派生透明色统一引用强调色三元组', () => {
-    expect(css.match(/rgba\(var\(--aw-accent-rgb\)/g)?.length).toBe(14)
+  it('19 处派生透明色统一引用强调色三元组', () => {
+    expect(css.match(/rgba\(var\(--aw-accent-rgb\)/g)?.length).toBe(19)
   })
 
   it('Element Plus 主色派生保留默认值并仅剩 4 处蓝色透明值', () => {

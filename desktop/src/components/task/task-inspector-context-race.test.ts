@@ -550,6 +550,15 @@ describe('TaskInspector 上下文入口：徽标开抽屉，无顶层页签（0.
     expect(m.pageText()).not.toContain('1.2k')
   })
 
+  // 回归 0.0.546：徽标百分比与环改用同一后端权威分母（上下文清单 estimatedWindowTokens），
+  // 不再另发 GET /models/:id。修复前无模型窗口时这里会退化为 formatTokenCompact(100)="100"。
+  it('主会话徽标：有上下文清单时按清单窗口显示百分比，不退化成 token 数', async () => {
+    const m = mountInspector([])
+    await flush()
+    const label = subtreeText(m.contextBadgeEls()[0]!)
+    expect(label.trim()).toBe('0%')
+  })
+
   it('切换会话后抽屉自动关闭，必须重新点击徽标才会再展示', async () => {
     const m = mountInspector([])
     m.clickContextBadge()
@@ -896,5 +905,13 @@ describe('TaskInspector 关联定时任务与信号哨兵专区', () => {
     await flush()
     expect(sub.pageText()).not.toContain('定时任务')
     expect(sub.pageText()).not.toContain('信号哨兵')
+  })
+})
+
+describe('TaskInspector Git 页签', () => {
+  it('只显示 Git 文字，不带变更数量徽标', () => {
+    const src = readFileSync(new URL('./TaskInspector.vue', import.meta.url), 'utf8')
+    expect(src).not.toContain('gitTabBadgeCount')
+    expect(src).not.toContain('class="tab-badge"')
   })
 })

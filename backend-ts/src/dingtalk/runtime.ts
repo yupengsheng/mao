@@ -21,7 +21,6 @@ import type { DingtalkMediaSendSupport, DingtalkSendTarget } from '../harness/to
 import { isDingtalkChannelSession } from '../harness/tool/dingtalk-channel-tool.js';
 import type { SessionService } from '../session/session.service.js';
 import { toStoredContentJson } from '../session/session-vo.js';
-import { channelAssistantReply } from '../session/util/citation-markers.js';
 import { WsStreamingEventListener } from '../session/ws/ws-streaming-event-listener.js';
 import { registerDingtalkBotRoutes } from './admin.routes.js';
 import { AgentDingtalkInboundHandler } from './agent-inbound-handler.js';
@@ -44,6 +43,8 @@ import { exchangeUserAccessToken, fetchUnionId, fetchUseridByUnionId, oauthConfi
 import { MysqlDingtalkPendingBindingRepository, type DingtalkPendingBindingMessage } from './pending-binding.repository.js';
 import { DINGTALK_DISLIKE_SOURCE } from '../feedback/feedback.repository.js';
 import { MysqlDingtalkProgressCardRepository } from './progress-card.repository.js';
+import { DingtalkRunProgressAdapter } from './run-progress-adapter.js';
+import { deliverScheduledDingtalkReply } from './scheduled-result.js';
 import { bindingCardParam, fileMessageParam, imageMessageParam, sendDingtalkMarkdown, sendDingtalkMessage, type DingtalkSendTarget as OutboundTarget } from './send.service.js';
 import { DingtalkTokenCache } from './token.js';
 import { PASSWORD_BIND_LINK_TTL_MS } from '../channel-bind/bind-flow.js';
@@ -51,7 +52,6 @@ import { PendingBindingRecoveryService } from '../channel-bind/pending-binding-r
 import { PENDING_BINDING_STATE_METADATA_KEY } from '../channel-bind/pending-binding-policy.js';
 import type { DingtalkBot, DingtalkInboundContext, DingtalkNormalizedMessage } from './types.js';
 import { groupProjectKey, privateProjectKey, resolveDingtalkWorkspace } from './workspace.js';
-import { deliverScheduledDingtalkReply } from './scheduled-result.js';
 import type { LeaseHandle } from '../task/execution-lease.service.js';
 
 export interface DingtalkRuntimeConfig extends DingtalkMonitorConfig {
@@ -83,6 +83,8 @@ export interface DingtalkRuntime {
   recoverPendingBindings(): Promise<void>;
   /** 定时任务终态：把最终回复推回原钉钉会话。非钉钉会话直接返回。 */
   pushScheduledResult(sessionId: number, text: string): Promise<void>;
+  /** 触发进度卡钉钉适配器工厂（方案 2026-12-19）：复用运行时内部凭据/模板/映射依赖。 */
+  createRunProgressAdapter(db: Db): DingtalkRunProgressAdapter;
 }
 
 type StreamCtor = new (options: { clientId: string; clientSecret: string; keepAlive?: boolean }) => DingtalkStreamClient;
@@ -281,6 +283,10 @@ export function createDingtalkRuntime(deps: {
   const handlerBox: { current: AgentDingtalkInboundHandler | null } = { current: null };
   const handler = new AgentDingtalkInboundHandler({
     registry: deps.wsRegistry as never,
+    isSessionExecuting: deps.isSessionExecuting,
+    onQueuesDrained: deps.onQueuesDrained,
+    // 待绑定补投的用户消息落库后登记幂等标记，恢复巡检据此跳过重复执行。
+    markPendingBindingReplayed: (state: string, messageId: number) => pending.markReplayed(state, messageId),
     applyBotConfig: (sessionId: number, botId: number, executionUserId: number | null) =>
       applyBotConfig(sessionId, botId, executionUserId),
     applyUserModelPreference: (sessionId: number, executionUserId: number | null) =>
@@ -309,11 +315,9 @@ export function createDingtalkRuntime(deps: {
       // 不在此吞错：读取异常交给 runRetry 的 catch 记录并回落 owner，避免「身份漂移」静默复现。
       getLastRuntimeUserId: async (sessionId) =>
         (await deps.sessionService.getSession(sessionId))?.lastRuntimeUserId ?? null,
-      getLatestAssistantReply: async (sessionId) => {
-        const rows = await deps.sessionService.getMessages(sessionId);
-        // 渠道不发桌面来源区，[^n^] 标记原样露出会像没渲染干净的模板变量，统一剥掉
-        return channelAssistantReply(rows, '抱歉，暂时无法生成回复。');
-      },
+      // 渠道不发桌面来源区，[^n^] 标记在 getLatestAssistantReply 内统一剥掉；单条查询，不加载整个会话
+      getLatestAssistantReply: (sessionId) =>
+        deps.sessionService.getLatestAssistantReply(sessionId, '抱歉，暂时无法生成回复。'),
       getMessages: (sessionId) => deps.sessionService.getMessages(sessionId),
     },
     p2pSessionControl: {
@@ -430,8 +434,6 @@ export function createDingtalkRuntime(deps: {
       });
       await updateCard(fetchImpl, await tokens.getAccessToken(cred.bot.clientId, cred.secret), row.outTrackId, params);
     },
-    isSessionExecuting: deps.isSessionExecuting,
-    onQueuesDrained: deps.onQueuesDrained,
   });
 
   handlerBox.current = handler;
@@ -617,6 +619,16 @@ export function createDingtalkRuntime(deps: {
     pushScheduledResult,
     drainNextIfPending: (sessionId) => handler.drainNextIfPending(sessionId),
     hasRunningSession: (sessionId) => handler.hasRunningSession(sessionId),
+    /** 触发进度卡钉钉适配器工厂（方案 2026-12-19 §6.3）：内部凭据/模板/映射复用，装配层直接拿成品。 */
+    createRunProgressAdapter: (db: Db) => new DingtalkRunProgressAdapter({
+      db,
+      fetchImpl,
+      credentialsOf,
+      tokenOf: (bot, secret) => tokens.getAccessToken(bot.clientId, secret),
+      templateOf,
+      upsertProgressCard: (row) => progressRepo.upsert(row),
+      sessionDetailUrl: (sessionId) => sessionDetailUrl(sessionId),
+    }),
     registerRoutes(app) {
       registerDingtalkBotRoutes(app, {
         repository: bots,

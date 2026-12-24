@@ -18,8 +18,9 @@
 | 提示词模板 | 支持 `{name}` `{url}` `{diff}` 占位；`{diff}` 为旧 / 新值各截断 500 字的文本对比（不做行级 diff） |
 | 触发方式 | `NEW_SESSION`（默认）每次触发**新建会话**；`REUSE_SESSION` **复用自己的会话**——首次触发自动建一个专属会话，之后每次变化都接着聊（上下文持续累积）。复用的会话 id 由服务端维护，前端只选模式、不选会话 |
 | 排队合并 | 触发时会话正忙（或目标会话队尾已有同源触发在等、且该队列接下来会被自动消费）：**同一哨兵的相邻排队消息合并成一条**交给 Agent 一次处理。正文按 `--- 哨兵触发 YYYY-MM-DD HH:mm:ss ---` 分段保留每次的完整提示词与触发时间；按事务提交先后追加，不重排、不去重。合并后仍是一条队列项（沿用首条位置，可整条删除 / 拖动 / 立即发送），单条上限 32000 字（含时间头），超长则另排一条。不同哨兵、不同用户、用户消息、带图消息不合并；每次触发仍各记一条轮询记录（超频只打 `TRIGGER_RATE_LIMITED` warning，仍照常触发） |
+| 忙时行为 | 默认 `QUEUE`（排队等待，保持现状）。设为 `INTERRUPT`（插队纠偏）时，目标会话正忙则把本次触发插到队首并打断当前主执行，立即作为下一轮运行；原队列顺序不动、被打断的原任务不自动续跑，取消占位用通用中断文案。插队触发不参与同源合并、各自独立成条；等待交还超过 30 秒则留在队首转按普通队列消费，不丢消息、不记失败。仅 `REUSE_SESSION` / `SPECIFIED_SESSION` 可配，`NEW_SESSION` 恒为 `QUEUE`；排查会话（自动停用触发）沿用同一忙时配置 |
 | 频次上限 | 同一哨兵每小时最多 4 次触发；**超出仍照常触发**，仅在轮询记录上打 `TRIGGER_RATE_LIMITED` warning，不计失败（决策 7） |
-| 自动停用 | 连续失败 5 次自动停用（`DISABLED`），并在收件箱推送「哨兵已停用」；停用后只能用户手动重新启用。探针失败、判定失败、凭据解密失败，以及变化已发生但触发 Agent 失败（预算拦截、Agent 停用、会话创建失败）都计入连续失败 |
+| 自动停用 | 默认关闭：无论连续失败多少次都继续轮询（不自动停用）。通过 `--auto-pause-threshold <1-100>` 开启后，连续失败达阈值自动停用（`DISABLED`）：沿用该哨兵的会话目标发起一次排查会话（不占触发限流、不写轮询记录），并在收件箱推送「哨兵已自动暂停」（含排查会话链接；排查会话启动失败时附原因兜底）。停用后只能用户手动重新启用。探针失败、判定失败、凭据解密失败，以及变化已发生但触发 Agent 失败（预算拦截、Agent 停用、会话创建失败）都计入连续失败 |
 | 失败退避 | `间隔 × min(2^连续失败次数, 32)` 分钟，任一次成功后清零 |
 | 数量 / 间隔 | 每用户哨兵数量**无上限**（0.0.361 取消原 20 个限制）；间隔 1~1440 分钟（整数），HTTP 与脚本哨兵下限都是 1 分钟 |
 | 基线重置 | 编辑 url / method / headers / body / compareMode / jsonPath / probeType / scriptPath 会重置基线（下次轮询只建基线不触发）并清空 `lastCheckedAt`，下一轮扫描即可重建基线；改名称、间隔、提示词、脚本超时不影响基线 |
@@ -35,7 +36,7 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/v1/signal-watchers` | 我的哨兵列表（脱敏）；支持可选 `?sessionId=<id>` 过滤指定会话关联的哨兵（包含指定该会话、复用到该会话或历史上触发过该会话的哨兵） |
-| POST | `/v1/signal-watchers` | 新建；body 支持 `triggerMode`（`NEW_SESSION` 默认 / `REUSE_SESSION` / `SPECIFIED_SESSION`）、`specifiedSessionId`（指定模式必填，服务端校验归属）与 `copyFrom`（源哨兵 id，敏感请求头与请求体由后端从源行解密继承，前端不接触明文） |
+| POST | `/v1/signal-watchers` | 新建；body 支持 `triggerMode`（`NEW_SESSION` 默认 / `REUSE_SESSION` / `SPECIFIED_SESSION`）、`busyMode`（`QUEUE` 默认 / `INTERRUPT`，仅复用/指定模式可配）、`specifiedSessionId`（指定模式必填，服务端校验归属）与 `copyFrom`（源哨兵 id，敏感请求头与请求体由后端从源行解密继承，前端不接触明文） |
 | GET | `/v1/signal-watchers/:id` | 详情（脱敏） |
 | PUT | `/v1/signal-watchers/:id` | 编辑；命中判定字段则重置基线 |
 | DELETE | `/v1/signal-watchers/:id` | 删除（级联删轮询记录，已产生的会话不删） |
@@ -67,7 +68,7 @@
 
 `--probe-type` 选 HTTP（默认，请求接口）或 SCRIPT（执行项目工作区里的 Shell 脚本）。HTTP 必填 `--url`，SCRIPT 必填 `--script-path`；两侧字段互斥，显式传了 `--probe-type` 时非生效侧的字段在本地丢弃并打提示（不静默）。未传 `--probe-type` 时全部下发，由后端按库内类型忽略非生效侧字段。
 
-HTTP 侧可选 `--method`（默认 GET）、`--headers`（JSON 对象或 `[{key,value}]` 数组）、`--body` / `--body-file`；SCRIPT 侧可选 `--timeout-seconds`（默认 60）。共用可选 `--interval`（1~1440，默认 30）、`--compare-mode`（默认 HASH；SCRIPT 仅 HASH / JSON_FIELD）、`--json-path`、`--trigger-mode`（**create 缺省**：有 `--session-id` 或 `MAO_SESSION_ID` → SPECIFIED_SESSION，否则 NEW_SESSION）、`--session-id`（正整数或 `current`，见下文「指定执行会话」）、`--copy-from`。
+HTTP 侧可选 `--method`（默认 GET）、`--headers`（JSON 对象或 `[{key,value}]` 数组）、`--body` / `--body-file`；SCRIPT 侧可选 `--timeout-seconds`（默认 60）。共用可选 `--interval`（1~1440，默认 30）、`--compare-mode`（默认 HASH；SCRIPT 仅 HASH / JSON_FIELD）、`--json-path`、`--trigger-mode`（**create 缺省**：有 `--session-id` 或 `MAO_SESSION_ID` → SPECIFIED_SESSION，否则 NEW_SESSION）、`--busy-mode`（`QUEUE` 默认 / `INTERRUPT`，见下文「忙时行为」）、`--session-id`（正整数或 `current`，见下文「指定执行会话」）、`--copy-from`。
 
 ```bash
 # 新建 HTTP 哨兵：每 15 分钟探测库存接口，按 JSON 字段判定，变化时新建会话交给 Agent
@@ -132,10 +133,24 @@ update 为部分更新：未传的字段保持原值；`--headers '{}'`、`--bod
 | 项 | 规则 |
 |----|------|
 | 保存校验 | 会话必须存在、属于本人、为主会话、云端执行（CLOUD）、属于哨兵所选 Agent 且未归档；不满足则保存失败并给具体文案 |
-| 失效策略 | 指定会话在触发时被删/归档 → 本次触发判失败（轮询记录 error 给具体原因）并计入连续失败，**不自动降级新建**；连续 5 次失败自动停用 |
+| 失效策略 | 指定会话在触发时被删/归档 → 本次触发判失败（轮询记录 error 给具体原因）并计入连续失败，**不自动降级新建**；连续失败达自动停用阈值（`--auto-pause-threshold`，默认关闭）时自动停用 |
 | 编辑沿用 | `specifiedSessionId` 键未下发 = 沿用库值；非指定模式下服务端单侧归空（切走模式即清列） |
 | 复制继承 | CLI `--copy-from` 不继承指定会话，副本须显式 `--session-id` 重指定 |
 | Agent 工具 | 会话内通过 `create_signal_watcher` 创建时默认指定当前会话（LOCAL/边路会话回退每次新建并在结果中写明） |
+
+## 忙时行为（V244）
+
+`--busy-mode QUEUE|INTERRUPT`（默认 `QUEUE`）：控制触发时目标会话正在执行长任务怎么办。仅 `REUSE_SESSION` / `SPECIFIED_SESSION` 可配；`NEW_SESSION` 每次新建空会话，传 `INTERRUPT` 会被本地与后端同时拒绝（恒为排队）。
+
+| 项 | 规则 |
+|----|------|
+| `QUEUE`（默认） | 保持现状：会话忙则进入 `message_queue`，同一哨兵的相邻排队触发按「排队合并」规则合并 |
+| `INTERRUPT`（插队纠偏） | 会话忙则把本次触发插到队列插队带末尾（普通消息之前），打断当前主执行；主执行收尾后本次触发立即运行。原队列顺序不动、被打断的原任务不自动续跑；插队触发不参与同源合并、各自独立成条，仍可在队列面板删除 |
+| 等待与超时 | 沿用立即发送的 30 秒交还窗口；超时消息留在队首，等当前执行自然结束后按普通队列消费；触发仍记为已触发，不计连败/退避 |
+| 空闲与预约失败 | 会话空闲时直接执行（不探测同源队尾）；`tryStart` 预约被拒按忙碌走插队流程 |
+| 排查会话 | 自动停用后的排查触发沿用该哨兵的忙时配置（`INTERRUPT` 哨兵停用时会打断目标会话当前任务去跑排查） |
+| 编辑与复制 | 编辑未下发 `--busy-mode` 沿用库值；触发方式切到 `NEW_SESSION` 时自动归 `QUEUE`；`--copy-from` 在目标触发方式非新建时继承源哨兵 `busyMode` |
+| 取消文案 | 插队打断的取消原因记为 `SIGNAL`，工具占位用通用中断文案（「执行被中断或结果未保存」），不写「用户主动停止」 |
 
 ## 轮询记录字段
 
@@ -156,7 +171,7 @@ update 为部分更新：未传的字段保持原值；`--headers '{}'`、`--bod
 
 脚本哨兵的判定对象是**本人项目工作区内**的脚本文件：路径为相对路径 `<项目slug>/<子路径>`，保存与执行前都做属主校验（resolve + realpath 后必须落在本人 projects 根内，软链逃逸直接拒绝），保存时要求文件已存在且 ≤256KB。
 
-- **执行模型**：以 `bash <脚本绝对路径>` 执行（不要求可执行位）。哨兵属主的有效运行模式为 Docker 时，在该用户该 Agent 的 `mao-runtime` 容器内执行，可见范围与该容器里的 Shell 一致；为 host 时在后端宿主执行。容器起不来、运行时版本未对齐或通道断开时本轮记失败并顺延到下个轮询间隔，不回退宿主，也不计入连续五次停用。cwd 为脚本所在目录；stdin 关闭（脚本读 stdin 得 EOF）；执行「当前内容生效」，改脚本即改哨兵行为，删除脚本 → 探针失败走退避。
+- **执行模型**：以 `bash <脚本绝对路径>` 执行（不要求可执行位）。哨兵属主的有效运行模式为 Docker 时，在该用户该 Agent 的 `mao-runtime` 容器内执行，可见范围与该容器里的 Shell 一致；为 host 时在后端宿主执行。执行帧下发的绝对路径是**配置视角**（`workspaceRoot` 原样、与容器内挂载点逐字节一致），不经 realpath 解析为宿主真实路径——存储根是挂载软链（如 `/opt/mao-data -> /data/mao-data`）时，也不会把容器内不存在的路径带进去（探针报「脚本文件不存在」的已知坑）。容器起不来、运行时版本未对齐或通道断开时本轮记失败并顺延到下个轮询间隔，不回退宿主，也不计入连续失败停用。cwd 为脚本所在目录；stdin 关闭（脚本读 stdin 得 EOF）；执行「当前内容生效」，改脚本即改哨兵行为，删除脚本 → 探针失败走退避。
 - **脚本契约**：stdout 是判定值（HASH=全文哈希，JSON_FIELD=按提取路径取值）；exit code 0=成功，非 0 记一次失败（error 取 stderr 尾部 200 字符）；超时按进程组 SIGKILL 判失败（含脚本派生的全部子进程）。后台常驻子进程会在脚本退出后被整组回收，脚本不要依赖子进程存活。
 - **环境变量**：基础白名单注入 `PATH` / `HOME`（属主运行时目录）/ `TZ` / `MAO_WATCHER_ID` / `MAO_WATCHER_NAME`，**不继承后端进程全量 env**（`APP_SIGNAL_SECRET` 等对脚本不可见）。脚本探针每次运行现取并注入与 Agent Shell 同源的 `MAO_TOKEN`、`ECP_TOKEN`、`GIT_TOKEN_*` + `GIT_ASKPASS`、`MAO_BASE_URL`、Lark CLI 凭据和三级环境变量；用户环境变量不能覆盖 `PATH`、`HOME`、`MAO_*`、`GIT_TOKEN_*` 等保留键；`COMPANY_SSO_TOKEN` 不注入脚本哨兵。Docker 模式通过 `script_probe` 帧下发凭据，容器侧再次按白名单合并；旧运行时缺少凭据字段时按无凭据兼容执行。凭据单项解析失败只记录告警并跳过，不阻断探针。
 - **安全姿态**：脚本探针与同一运行模式下的云端 Agent Shell 同层级。Docker 模式的脚本只看见该容器的挂载和网络；host 模式仍在后端宿主执行，与云端 Agent Shell 一样可以访问服务器可达的网络。脚本是无人值守的定时执行。host 模式建议对 mao-backend 服务配置 ulimit 约束进程数。

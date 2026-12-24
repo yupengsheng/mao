@@ -14,6 +14,7 @@ import { splitTextForWeixin, type WeixinSendService } from '../weixin/send.servi
 import { WEIXIN_PROJECT_KEY } from '../weixin/types.js';
 import type { BackgroundReviewDeps, ReviewTarget } from './background-review-runner.js';
 import { stripCitationMarkers } from './util/citation-markers.js';
+import { errorText } from '../common/errors.js';
 
 export interface ReviewImDeps {
   db: Db;
@@ -118,7 +119,7 @@ const parentQuery = `SELECT s.user_id,s.project_key,s.task_epoch,s.phase FROM se
   WHERE s.id=? AND s.source=? AND s.last_runtime_user_id=? AND s.deleted=0 AND s.status='ACTIVE'
     AND s.dispatch_paused=0 AND s.subagent_hold_reason IS NULL AND s.phase IN ('IDLE','RUNNING','COMPLETED')`;
 
-/** 只在模型执行前固定原授权。静默决定、预算拒绝等从未入队，不参与巡检。 */
+/** 只在模型执行前固定原授权。预算拒绝等未生成回复的 run 从未入队，不参与巡检。 */
 async function authorize(tx: Db, t: ReviewTarget): Promise<boolean> {
   const { sessionId, runId, runtimeUserId, source } = t;
   const parent = await tx.queryOne<Parent>(`${parentQuery}
@@ -155,7 +156,7 @@ type Delivery = ReviewTarget & {
   contentHash: string; status: string; nextPart: number; attempts: number;
 };
 
-type ReviewIm = Pick<BackgroundReviewDeps, 'authorizeIm' | 'enqueueIm' | 'deliverIm'> & {
+type ReviewIm = Pick<BackgroundReviewDeps, 'authorizeIm' | 'enqueueIm' | 'deliverIm' | 'markDeliverySent'> & {
   retryDeliveries(): Promise<void>;
 };
 
@@ -300,6 +301,15 @@ export function createReviewIm(deps: ReviewImDeps): ReviewIm {
         try { await deliver(row, false); }
         catch { console.warn(`后台回复补投未完成, deliveryId=${row.id}`); }
       }
+    },
+    // 进度卡已呈现最终结果：待投递记录收敛为 SENT，retryDeliveries 不再扫到（评审 P0-2）。
+    // 只收敛归属同一 runId + 消息 id 的行；条件不满足（消息已换行等）保留原状态走文本兜底。
+    async markDeliverySent(reply) {
+      await db.execute(
+        `UPDATE background_review_delivery SET status='SENT', claim_token=NULL, next_attempt_at=NULL
+         WHERE session_id=? AND run_id=? AND message_id=? AND status IN ('PENDING','SENDING')`,
+        [reply.sessionId, reply.runId, reply.messageId],
+      ).catch((error) => console.warn(`后台回复投递记录收敛失败, session=${reply.sessionId} run=${reply.runId}: ${errorText(error)}`));
     },
   };
 }

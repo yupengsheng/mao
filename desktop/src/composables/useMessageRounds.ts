@@ -1,12 +1,21 @@
 import { ref, computed, type Ref } from 'vue'
-import type { DeliveryRef } from '@mao/contracts'
+import type { DeliveryRef, SubagentResultWakeupTrigger } from '@mao/contracts'
 import { normalizeMessageRole, type ChatMessage, type FileChange, type SendDelivery, type ToolCall } from '../types/chat'
+import { getBackgroundCompletion } from '../utils/backgroundNotice'
+import { getSubagentWakeupTrigger } from '../utils/messageTriggerSource'
 import { parseDateTime } from '../utils/datetime'
 import { formatRelativeTime } from './useRelativeTime'
 import { userAskExcerpt } from '../utils/selection-quote'
 
 export interface MessageRound {
+  /** 首段沿用 user id；续段以先前答复为锚，不随占位气泡被 REST 替换而变化。 */
+  id: string
+  showUser: boolean
   userMessage: ChatMessage
+  /** 子代理结果回传自动唤醒主代理时的服务端触发来源（仅来自 message.metadata.triggerSource） */
+  triggerSource?: SubagentResultWakeupTrigger | null
+  /** 段末的独立通知不是答复，也不应被收进答复之前的步骤。 */
+  trailingMessages: ChatMessage[]
   collapsedSteps: ChatMessage[]
   displaySteps: ChatMessage[]
   finalReply: ChatMessage | null
@@ -60,59 +69,117 @@ function mergeAdjacentToolMessages(
       ),
     ]
     previous.updatedAt = message.updatedAt || message.createdAt
-    // 被折叠掉的 assistant 消息 id 仍需参与进展播报锚点匹配。
+    // 被折叠掉的 assistant 消息 id 记在存活消息上（仅展示期）：执行进展播报的锚点可能是
+    // 其中某一条，历史内联要按它把播报挂到这条存活消息之后（连续纯工具轮正是播报主场景）。
+    // 压缩分隔线同理：被折叠消息吸收的工具结果 id 也要上卷，否则边界落在这些 TOOL 行上时画不出来。
     previous.mergedSourceIds = [...(previous.mergedSourceIds ?? []), String(message.id)]
+    if (message.absorbedToolMsgIds?.length) {
+      previous.absorbedToolMsgIds = [...(previous.absorbedToolMsgIds ?? []), ...message.absorbedToolMsgIds]
+    }
   }
 
   return result
 }
 
+/** REST 工具轮是「正文 + 工具」，流式气泡则可在工具之后继续写最终正文。 */
+function isCompletedReply(message: ChatMessage, isLastAssistantInTurn: boolean): boolean {
+  if (message.interrupted || message.superseded || !message.content?.trim()) return false
+  // 正文曾伴随被隐藏的内部工具（task_*/report_issue）时，过滤后只剩正文、末尾是 text，
+  // 照常封段会把一个连续任务从中间劈成两个回复块。只有它确实是本回合最后一条助手消息
+  // （真正收尾）时才允许当最终答复。
+  if (message.hadHiddenToolCalls && !isLastAssistantInTurn) return false
+  const last = message.segments?.at(-1)
+  if (last) return last.type === 'text' && !!last.content.trim()
+  return !message.toolCalls?.length
+}
+
+/** 末尾是否有尚未落库、值得展示的回复正文（区分「半段回复」与「工具轮聚合气泡」）。 */
+function hasTrailingReplyText(message: ChatMessage): boolean {
+  if (!message.content?.trim()) return false
+  const last = message.segments?.at(-1)
+  if (!last) return true
+  return last.type === 'text' && !!last.content.trim()
+}
+
+/**
+ * 单条消息代表的执行步骤数。
+ * 历史 REST 每轮一条 ASSISTANT 消息（无 round，计 1）；实时流式把整次执行合并成一条
+ * 气泡，segments 上带 round，按去重后的轮次数计，避免整段执行折叠成「1 个步骤」。
+ */
+export function stepUnitsOf(message: ChatMessage): number {
+  const rounds = new Set<number>()
+  for (const segment of message.segments ?? []) {
+    const round = Number(segment.round)
+    if (Number.isInteger(round) && round > 0) rounds.add(round)
+  }
+  return rounds.size > 0 ? rounds.size : 1
+}
+
+/**
+ * 「任务耗时 X」文本：解析失败或区间非正（同秒 / 时钟回拨）返回空，调用方直接不展示。
+ * 折叠段切分（ChatRoundList）按段首尾消息重算各段耗时，与整轮口径共用这一个实现。
+ */
+export function formatElapsedText(first: string | undefined, last: string | undefined): string {
+  if (!first || !last) return ''
+  const start = parseDateTime(first)
+  const end = parseDateTime(last)
+  if (!start || !end) return ''
+  const diff = end.getTime() - start.getTime()
+  if (diff <= 0) return ''
+  const s = Math.floor(diff / 1000)
+  if (s < 60) return `${s}秒`
+  if (s < 3600) return `${Math.floor(s / 60)}分${s % 60}秒`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return `${h}小时${m}分钟`
+}
+
+interface Execution {
+  user: ChatMessage
+  previousReplyId: string | null
+  steps: ChatMessage[]
+  reply: ChatMessage | null
+  trailingMessages: ChatMessage[]
+}
+
 function buildRound(
-  user: ChatMessage,
-  steps: ChatMessage[],
-  reply: ChatMessage | null,
+  { user, previousReplyId, steps, reply, trailingMessages }: Execution,
   preserveMessageIds: ReadonlySet<string>,
 ): MessageRound {
-  const stepCount = steps.length
+  // 缺少段顺序时，带工具的正文不能作为续跑边界；仅在段尾沿用原有正文展示。
+  const lastStep = steps.at(-1)
+  if (!reply && lastStep?.content?.trim() && !lastStep.segments?.length
+    && lastStep.toolCalls?.length && !lastStep.interrupted && !lastStep.superseded) {
+    reply = lastStep
+    steps.pop()
+  }
+  const stepCount = steps.reduce((total, step) => total + stepUnitsOf(step), 0)
   let durationText = ''
   if (stepCount > 0) {
-    // 起点：用户消息发出时刻（服务端保存用户消息的时间，早于首个工具步骤）
-    const first = user.createdAt
+    // 续跑从本段首步计时，不能把前次执行和两次之间的等待算进去。
+    const first = previousReplyId == null ? user.createdAt : steps[0].createdAt
     // 终点：任务结束时刻（任务进入终态时后端会将最后一条消息的 updatedAt 刷新为结束时间）
     const lastMsg = reply || steps[steps.length - 1]
-    const last = lastMsg.updatedAt || lastMsg.createdAt
-    if (first && last) {
-      const start = parseDateTime(first)
-      const end = parseDateTime(last)
-      if (start && end) {
-        const diff = end.getTime() - start.getTime()
-        if (diff > 0) {
-          const s = Math.floor(diff / 1000)
-          if (s < 60) {
-            durationText = `${s}秒`
-          } else if (s < 3600) {
-            durationText = `${Math.floor(s / 60)}分${s % 60}秒`
-          } else {
-            const h = Math.floor(s / 3600)
-            const m = Math.floor((s % 3600) / 60)
-            durationText = `${h}小时${m}分钟`
-          }
-        }
-      }
-    }
+    durationText = formatElapsedText(first, lastMsg.updatedAt || lastMsg.createdAt)
   }
-  const fileChanges: FileChange[] = [...steps, ...(reply ? [reply] : [])]
-    .flatMap(m => m.fileChanges || [])
-  const deliveries = collectRoundDeliveries([...steps, ...(reply ? [reply] : [])])
+  const messages = [...steps, ...(reply ? [reply] : []), ...trailingMessages]
+  const triggerSource = getSubagentWakeupTrigger(reply)
+    ?? steps.map(getSubagentWakeupTrigger).find((item): item is SubagentResultWakeupTrigger => item != null)
+    ?? trailingMessages.map(getSubagentWakeupTrigger).find((item): item is SubagentResultWakeupTrigger => item != null)
+    ?? null
   return {
+    id: previousReplyId == null ? user.id : `${user.id}:after:${previousReplyId}`,
+    showUser: previousReplyId == null,
     userMessage: user,
+    triggerSource,
+    trailingMessages,
     collapsedSteps: steps,
     displaySteps: mergeAdjacentToolMessages(steps, preserveMessageIds),
     finalReply: reply,
     stepCount,
     durationText,
-    fileChanges,
-    deliveries,
+    fileChanges: messages.flatMap(m => m.fileChanges || []),
+    deliveries: collectRoundDeliveries(messages),
   }
 }
 
@@ -190,6 +257,20 @@ function extractDelivery(call: ToolCall): SendDelivery | null {
   }
 }
 
+function isPersistedId(id: string | number | null | undefined): boolean {
+  return id != null && /^\d+$/.test(String(id))
+}
+
+/** 临时流式气泡还在这一轮里时，不能把它收成历史折叠。 */
+function roundHasLiveMessage(round: MessageRound): boolean {
+  const messages = [
+    ...round.collapsedSteps,
+    ...round.trailingMessages,
+    ...(round.finalReply ? [round.finalReply] : []),
+  ]
+  return messages.some(message => !isPersistedId(message.id))
+}
+
 export function useMessageRounds(
   messages: Ref<ChatMessage[]>,
   sending: Ref<boolean>,
@@ -201,50 +282,89 @@ export function useMessageRounds(
     const msgs = messages.value
     if (msgs.length <= 1) return []
 
-    const groups: { user: ChatMessage; assistantMsgs: ChatMessage[] }[] = []
-    let cur = -1
+    const rounds: MessageRound[] = []
+    const anchors = preserveMessageIds?.value ?? new Set<string>()
+    // 每个回合（相邻两条 user 之间）最后一条「真正助手」消息的 id：仅它才可能在带隐藏
+    // 工具（task_*/report_issue）时被判为最终答复，避免连续任务被从中间劈开。
+    const lastAssistantInTurn = new Set<string>()
+    {
+      let candidate: ChatMessage | null = null
+      for (const m of msgs) {
+        const role = normalizeMessageRole(m.role)
+        if (role === 'user') {
+          if (candidate) lastAssistantInTurn.add(String(candidate.id))
+          candidate = null
+        } else if (role === 'assistant' && !getBackgroundCompletion(m)) {
+          candidate = m
+        }
+      }
+      if (candidate) lastAssistantInTurn.add(String(candidate.id))
+    }
+    let current: Execution | undefined
     for (const m of msgs) {
-      if (normalizeMessageRole(m.role) === 'user') {
-        groups.push({ user: m, assistantMsgs: [] })
-        cur++
-      } else if (cur >= 0) {
-        groups[cur].assistantMsgs.push(m)
+      const role = normalizeMessageRole(m.role)
+      if (role === 'user') {
+        if (current) rounds.push(buildRound(current, anchors))
+        current = { user: m, previousReplyId: null, steps: [], reply: null, trailingMessages: [] }
+        continue
+      }
+      if (!current) continue
+
+      // 通知/系统行没有执行语义：在步骤间按原顺序折叠，跟在答复后则原位保留。
+      if (role !== 'assistant' || getBackgroundCompletion(m)) {
+        current.trailingMessages.push(m)
+        continue
+      }
+      // 已有答复后，下一条普通助手消息（包括实时空占位）才开启续段。
+      if (current.reply) {
+        rounds.push(buildRound(current, anchors))
+        current = { user: current.user, previousReplyId: current.reply.id, steps: [], reply: null, trailingMessages: [] }
+      }
+      if (current.trailingMessages.length) {
+        current.steps.push(...current.trailingMessages)
+        current.trailingMessages = []
+      }
+      if (isCompletedReply(m, lastAssistantInTurn.has(String(m.id)))) {
+        current.reply = m
+      } else if ((m.toolCalls?.length && (!m.interrupted || !hasTrailingReplyText(m)))
+        || (m.hadHiddenToolCalls && !!m.content?.trim())) {
+        // 带过隐藏内部工具、过滤后只剩正文的中间消息按步骤折叠，不能当答复劈段。
+        // 被中止的工具聚合气泡（末尾不是未落库正文）同样按步骤折叠，不整条平铺。
+        current.steps.push(m)
+      } else {
+        // 流式占位、思考或中断的唯一副本仍可展示，但不能成为分叉切点。
+        current.trailingMessages.push(m)
       }
     }
-
-    const rounds: MessageRound[] = []
-    for (const g of groups) {
-      const lastIdx = g.assistantMsgs.length - 1
-      const last = lastIdx >= 0 ? g.assistantMsgs[lastIdx] : null
-      // 末尾纯工具消息不是最终回复：它仍属于执行步骤。若误当成 finalReply，
-      // 锚在该消息上的进展播报会被渲染到折叠区外，刷新后一直停在底部。
-      const reply = last != null && !isToolOnlyMessage(last) ? last : null
-      const steps = reply != null ? g.assistantMsgs.slice(0, lastIdx) : g.assistantMsgs
-      rounds.push(buildRound(g.user, steps, reply, preserveMessageIds?.value ?? new Set()))
-    }
-
+    if (current) rounds.push(buildRound(current, anchors))
     return rounds
-  })
-
-  const historyRounds = computed(() => {
-    if (!sending.value) return messageRounds.value
-    const rounds = messageRounds.value
-    return rounds.length > 1 ? rounds.slice(0, -1) : []
   })
 
   const activeRound = computed(() => {
     if (!sending.value) return null
+    const last = messageRounds.value.at(-1)
+    if (!last) return null
+    // 主代理这一轮的最终回复已经落库，且没有仍在流式的临时气泡：执行过程要折叠。
+    // sending 在后台子代理还在跑、显式等待子代理、结果唤醒占位时仍可能为 true，
+    // 不能因此把已经写完的主代理过程继续平铺，直到子代理也结束。
+    // 本地 msg_<时间戳>_assistant 或答复之后又起了新的流式气泡，仍按执行中展示。
+    if (last.finalReply && isPersistedId(last.finalReply.id) && !roundHasLiveMessage(last)) return null
+    return last
+  })
+
+  const historyRounds = computed(() => {
     const rounds = messageRounds.value
-    return rounds.length > 0 ? rounds[rounds.length - 1] : null
+    return activeRound.value ? rounds.slice(0, -1) : rounds
   })
 
   const activeRoundMsgs = computed(() => {
     if (!activeRound.value) return [] as ChatMessage[]
     const round = activeRound.value
-    const msgs: ChatMessage[] = []
-    if (round.displaySteps.length > 0) msgs.push(...round.displaySteps)
-    if (round.finalReply) msgs.push(round.finalReply)
-    return mergeAdjacentToolMessages(msgs, preserveMessageIds?.value ?? new Set())
+    return [
+      ...round.displaySteps,
+      ...(round.finalReply ? [round.finalReply] : []),
+      ...round.trailingMessages,
+    ]
   })
 
   function toggleRound(roundId: string) {
@@ -273,6 +393,7 @@ export function resolveForkCutPoint(rounds: MessageRound[], messageId: string): 
   return round?.finalReply?.id ?? null
 }
 
+/** 命中落在折叠步骤里时展开那一轮，否则气泡不在 DOM 中，无法滚动和高亮。 */
 export interface RoundDirectoryRow {
   /** 定位目标：该轮用户消息 id */
   id: string
@@ -282,27 +403,52 @@ export interface RoundDirectoryRow {
   steps: string
 }
 
+/** 一段执行末尾消息的时间：通知 / 最终回复 / 最后一步依次取最后一条。 */
+function roundEndTime(round: MessageRound): string | undefined {
+  const last = round.trailingMessages.at(-1) ?? round.finalReply ?? round.collapsedSteps.at(-1)
+  return last ? (last.updatedAt || last.createdAt) : undefined
+}
+
 /**
  * 轮次目录行数据：目录 = 已加载窗口索引（决策 7），调用方传 historyRounds
  * （执行中轮不列）。摘要只留用户真正的问题，回复引用和行区间片段不占这 16 字。
+ *
+ * 同一提问的续段（`showUser=false`）不另起一行：步骤数并入该提问，耗时按提问到
+ * 本段末尾重算，目录行与用户提问一一对应。
  */
 export function toRoundDirectoryRows(rounds: MessageRound[]): RoundDirectoryRow[] {
-  return rounds.map((round, idx) => {
-    const summary = userAskExcerpt(round.userMessage.content ?? '').slice(0, 16)
-    const steps = round.stepCount > 0
-      ? `${round.stepCount} 步${round.durationText ? ` · ${round.durationText}` : ''}`
+  const turns: { user: ChatMessage; stepCount: number; end?: string; fallbackDuration: string }[] = []
+  for (const round of rounds) {
+    const current = turns[turns.length - 1]
+    if (!round.showUser && current) {
+      current.stepCount += round.stepCount
+      current.end = roundEndTime(round) ?? current.end
+      if (round.durationText) current.fallbackDuration = round.durationText
+      continue
+    }
+    turns.push({
+      user: round.userMessage,
+      stepCount: round.stepCount,
+      end: roundEndTime(round),
+      fallbackDuration: round.durationText,
+    })
+  }
+  return turns.map((turn, idx) => {
+    const summary = userAskExcerpt(turn.user.content ?? '').slice(0, 16)
+    const durationText = turn.end ? formatElapsedText(turn.user.createdAt, turn.end) : turn.fallbackDuration
+    const steps = turn.stepCount > 0
+      ? `${turn.stepCount} 步${durationText ? ` · ${durationText}` : ''}`
       : ''
     return {
-      id: round.userMessage.id,
+      id: turn.user.id,
       index: idx + 1,
       summary,
-      time: formatRelativeTime(round.userMessage.createdAt),
+      time: formatRelativeTime(turn.user.createdAt),
       steps,
     }
   })
 }
 
-/** 命中落在折叠步骤里时展开那一轮，否则气泡不在 DOM 中，无法滚动和高亮。 */
 export function expandRoundContainingMessage(
   rounds: MessageRound[],
   expanded: Record<string, boolean>,
@@ -312,7 +458,7 @@ export function expandRoundContainingMessage(
     const inSteps = round.collapsedSteps.some((step) => String(step.id) === messageId)
       || round.displaySteps.some((step) => String(step.id) === messageId)
     if (!inSteps) continue
-    expanded[round.userMessage.id] = true
+    expanded[round.id] = true
     return true
   }
   return false

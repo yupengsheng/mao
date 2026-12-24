@@ -261,6 +261,7 @@ import { ref, computed, inject, provide, watch, nextTick, onActivated, onDeactiv
 import { useRouter } from 'vue-router'
 import { ChatDotRound, Loading, WarningFilled } from '@element-plus/icons-vue'
 import { useChat, normalizeMessageRole, type ChatMessage, type PendingUploadFile } from '../../composables/useChat'
+import { canEditUserMessage } from '../../composables/chatSessionActions'
 import { runIndicatorStatus, shouldShowRunIndicator } from './runIndicator'
 import RunIndicator from './RunIndicator.vue'
 import { useChatScroll } from '../../composables/useChatScroll'
@@ -361,6 +362,7 @@ const {
   dispatch,
   stopTask,
   retryExecution,
+  fetchMessages,
   loadOlderMessages,
   loadNewerMessages,
   retryHistoryLoad,
@@ -609,6 +611,13 @@ function handleBudgetBlocked(e: Event) {
   budgetBlocked.value = true
 }
 
+function handleBackgroundReviewSaved(e: Event) {
+  const detail = (e as CustomEvent<{ sessionId?: number | string; hasToolRounds?: boolean }>).detail
+  if (!detail?.hasToolRounds) return
+  if (detail.sessionId == null || String(detail.sessionId) !== String(sessionId.value ?? '')) return
+  void fetchMessages()
+}
+
 watch(executionError, (v) => {
   if (!v) budgetBlocked.value = false
 })
@@ -680,6 +689,7 @@ watch(messagesContainer, (el, oldEl) => {
 onMounted(async () => {
   window.addEventListener('mao:markdown-rendered', handleMarkdownRendered)
   window.addEventListener('budget_blocked', handleBudgetBlocked)
+  window.addEventListener('mao:background-review-saved', handleBackgroundReviewSaved)
   window.addEventListener('resize', syncMobileViewport, { passive: true })
 
   // 任务执行中进入设置页再返回工作台时，TaskView/ChatPanel 整体卸载重建，
@@ -707,6 +717,7 @@ onUnmounted(() => {
   // 恢复期可能注册的渲染监听与收尾定时器一并清理
   window.removeEventListener('mao:markdown-rendered', handleMarkdownRendered)
   window.removeEventListener('budget_blocked', handleBudgetBlocked)
+  window.removeEventListener('mao:background-review-saved', handleBackgroundReviewSaved)
   window.removeEventListener('resize', syncMobileViewport)
   disposeScroll()
   restoreGeneration++
@@ -716,11 +727,7 @@ onUnmounted(() => {
 const editingMessageId = ref<string | null>(null)
 
 function canEditMessage(msg: ChatMessage): boolean {
-  if (agentRunning.value) return false
-  if (normalizeMessageRole(msg.role) !== 'user') return false
-  const msgs = messages.value
-  const lastUserMsg = [...msgs].reverse().find(m => normalizeMessageRole(m.role) === 'user')
-  return lastUserMsg?.id === msg.id
+  return canEditUserMessage(messages.value, msg, agentRunning.value)
 }
 
 function startEdit(msg: ChatMessage) {

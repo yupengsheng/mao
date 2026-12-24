@@ -13,7 +13,7 @@
         <div>
           <h2 class="card-title">哨兵列表</h2>
           <p class="card-desc">
-            连续失败 {{ DISABLE_AFTER_FAILURES }} 次会自动停用并站内通知；停用后需手动重新启用。
+            连续失败自动暂停默认关闭（每个哨兵可在表单单独开启并配置阈值）；开启后达到阈值会自动停用并发起排查会话、站内通知，停用后需手动重新启用。
             触发方式为「复用会话」时会持续累积上下文，适合需要记住上次结论的场景。
           </p>
         </div>
@@ -32,6 +32,9 @@
               <span class="badge badge-muted">{{ probeTypeLabel(watcher.probeType) }}</span>
               <span class="badge badge-muted">{{ compareModeLabel(watcher.compareMode) }}</span>
               <span class="badge badge-muted">{{ triggerModeLabel(watcher.triggerMode) }}</span>
+              <span v-if="watcher.triggerMode !== 'NEW_SESSION' && watcher.busyMode === 'INTERRUPT'" class="badge badge-muted">
+                {{ busyModeLabel(watcher.busyMode) }}
+              </span>
             </div>
             <div class="item-actions">
               <el-tooltip content="立即测试探针" :show-after="300">
@@ -77,6 +80,7 @@
               <span>上次轮询：{{ watcher.lastCheckedAt ? formatTime(watcher.lastCheckedAt) : '从未' }}</span>
               <span>上次变化：{{ watcher.lastChangedAt ? formatTime(watcher.lastChangedAt) : '从未' }}</span>
               <span v-if="watcher.consecutiveFailures > 0" class="fail-text">连续失败 {{ watcher.consecutiveFailures }} 次</span>
+              <span>{{ autoPauseText(watcher.autoPauseThreshold) }}</span>
             </div>
             <div
               v-if="watcher.lastChangeOldSnippet != null || watcher.lastChangeNewSnippet != null"
@@ -222,7 +226,7 @@
           <el-input v-model="form.jsonPath" placeholder="例如 data.list.0.price 或 $.data.price" />
         </el-form-item>
         <el-form-item label="触发方式" required>
-          <el-radio-group v-model="form.triggerMode">
+          <el-radio-group v-model="form.triggerMode" @change="onTriggerModeChange">
             <el-radio value="NEW_SESSION">每次新建会话</el-radio>
             <el-radio value="REUSE_SESSION">复用会话</el-radio>
             <el-radio value="SPECIFIED_SESSION">指定会话</el-radio>
@@ -233,10 +237,21 @@
             「指定会话」在所选会话中执行，会话被删或归档后触发会失败并计入连续失败。
           </span>
         </el-form-item>
+        <el-form-item v-if="form.triggerMode !== 'NEW_SESSION'" label="会话忙时">
+          <el-radio-group v-model="form.busyMode">
+            <el-radio value="QUEUE">排队</el-radio>
+            <el-radio value="INTERRUPT">插队纠偏</el-radio>
+          </el-radio-group>
+          <span class="field-hint">
+            目标会话正在执行任务时：排队等待当前任务结束；插队纠偏会打断当前主执行，
+            让本次触发立即作为下一轮运行（原队列顺序不变，被打断的原任务不自动续跑）。
+            开启「失败自动暂停」后，连续失败触发的排查会话也沿用此设置。
+          </span>
+        </el-form-item>
         <el-form-item v-if="form.triggerMode === 'SPECIFIED_SESSION'" label="执行会话" required>
           <!--
             会话下拉数据源 /v1/sessions/search（与 Webhook 触发器「绑定会话」同接口）：
-            日期范围默认最近 7 天，可改选任意历史区间且最多 7 个自然日（含首尾）；清空日期后不发请求并清空候选。
+            日期范围默认最近 7 天，可改选任意历史区间，跨度上限取系统设置「会话搜索」（含首尾）；清空日期后不发请求并清空候选。
             keyword 必填（空关键词后端直接报错）；agentId 过滤保证候选会话属于当前所选 Agent。
             LOCAL/归档会话漏选由服务端保存校验拦截。
           -->
@@ -265,6 +280,31 @@
             <el-option v-for="s in sessionOptions" :key="s.id" :label="s.title" :value="Number(s.id)" />
           </el-select>
           <span class="field-hint">仅列出所选 Agent 在日期区间内的主会话，按用户消息搜索；触发运行在该会话内进行，飞书/钉钉通道会话的回复会推回聊天。</span>
+        </el-form-item>
+        <el-form-item label="失败自动暂停">
+          <div class="auto-pause-control">
+            <el-switch
+              v-model="autoPauseEnabled"
+              aria-label="连续失败自动暂停开关"
+              @change="onAutoPauseToggle"
+            />
+            <el-input-number
+              v-if="autoPauseEnabled"
+              v-model="autoPauseThresholdInput"
+              :min="SIGNAL_AUTO_PAUSE_THRESHOLD_MIN"
+              :max="SIGNAL_AUTO_PAUSE_THRESHOLD_MAX"
+              :step="1"
+              :precision="0"
+              controls-position="right"
+              style="width: 140px"
+              aria-label="连续失败自动暂停阈值"
+            />
+            <span v-if="autoPauseEnabled" class="field-hint auto-pause-hint">次连续失败后自动停用</span>
+          </div>
+          <span class="field-hint">
+            关闭时无论连续失败多少次都继续轮询（失败退避会自动拉长间隔）；开启后达到阈值即自动停用，
+            停用时沿用本哨兵的会话目标发起一次排查会话，并站内通知。
+          </span>
         </el-form-item>
         <el-form-item label="提示词模板" required>
           <el-input
@@ -344,11 +384,13 @@ import {
   type SignalWatcherTestResult,
   type SignalCompareMode,
   type SignalTriggerMode,
+  type SignalBusyMode,
   type SignalWatcherStatus
 } from '../../api'
-import { computeSignalDiff } from '@mao/contracts'
+import { computeSignalDiff, SIGNAL_AUTO_PAUSE_THRESHOLD_MAX, SIGNAL_AUTO_PAUSE_THRESHOLD_MIN } from '@mao/contracts'
 import {
-  DISABLE_AFTER_FAILURES,
+  BUSY_MODE_LABELS,
+  DEFAULT_AUTO_PAUSE_THRESHOLD,
   PROBE_TYPE_LABELS,
   TRIGGER_MODE_LABELS,
   buildWatcherPayload,
@@ -359,7 +401,8 @@ import {
 import type { SignalProbeType } from '../../api'
 import ScriptPathPickerDialog from './ScriptPathPickerDialog.vue'
 import SignalCheckDrawer from './SignalCheckDrawer.vue'
-import { defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
+import { DEFAULT_SESSION_SEARCH_MAX_DAYS, defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
+import { getSessionSearchLimits } from '../../utils/sessionSearchLimits'
 
 const router = useRouter()
 
@@ -399,7 +442,9 @@ const form = reactive({
   scriptPath: '',
   scriptTimeoutSeconds: null as number | null,
   triggerMode: 'NEW_SESSION' as SignalTriggerMode,
-  specifiedSessionId: null as number | null
+  busyMode: 'QUEUE' as SignalBusyMode,
+  specifiedSessionId: null as number | null,
+  autoPauseThreshold: null as number | null
 })
 
 /** 指定会话下拉选项（/v1/sessions/search，必填历史区间内搜索用户消息 + agentId 过滤）。 */
@@ -407,16 +452,19 @@ interface SessionOption { id: number; title: string }
 const sessionOptions = ref<SessionOption[]>([])
 /** 会话搜索日期范围仅用于远程检索，不随哨兵保存；默认最近 7 天，可改选任意历史短区间。 */
 const sessionSearchDateRange = ref<[string, string] | null>(defaultSessionSearchRange())
+/** 日期跨度上限（系统设置「会话搜索」）：取不到时为缺省值，不影响搜索 */
+const sessionSearchMaxDays = ref(DEFAULT_SESSION_SEARCH_MAX_DAYS)
+void getSessionSearchLimits().then((limits) => { sessionSearchMaxDays.value = limits.maxDays })
 const sessionSearchPlaceholder = computed(() => {
   if (form.agentId == null) return '请先选择 Agent，再搜索用户消息'
-  if (sessionSearchDateRange.value == null) return '请选择日期范围（最多 7 个自然日）'
+  if (sessionSearchDateRange.value == null) return `请选择日期范围（最多 ${sessionSearchMaxDays.value} 个自然日）`
   return '输入关键词搜索用户消息'
 })
 const sessionSearching = ref(false)
 let sessionSearchAbort: AbortController | null = null
 
 function validSessionSearchDateRange(range = sessionSearchDateRange.value): [string, string] | null {
-  return isValidSessionSearchRange(range) ? range : null
+  return isValidSessionSearchRange(range, sessionSearchMaxDays.value) ? range : null
 }
 
 function clearSessionSearchOptions(): void {
@@ -428,7 +476,7 @@ function clearSessionSearchOptions(): void {
 
 function onSessionSearchDateChange(): void {
   if (sessionSearchDateRange.value != null && validSessionSearchDateRange() == null) {
-    ElMessage.warning('日期范围最多 7 个自然日（含首尾）')
+    ElMessage.warning(`日期范围最多 ${sessionSearchMaxDays.value} 个自然日（含首尾）`)
     sessionSearchDateRange.value = null
   }
   clearSessionSearchOptions()
@@ -439,7 +487,7 @@ function onSessionSearchDateChange(): void {
 
 /**
  * 会话远程搜索（Webhook 触发器「绑定会话」同款交互）。/v1/sessions/search 要求必填日期范围，
- * 默认最近 7 天，可改选任意历史区间且最多 7 个自然日（含首尾）；未选日期、未选 Agent 或空关键词都不发请求并清空选项。
+ * 默认最近 7 天，可改选任意历史区间，跨度上限取系统设置「会话搜索」（含首尾）；未选日期、未选 Agent 或空关键词都不发请求并清空选项。
  */
 async function searchSessionOptions(keyword: string): Promise<void> {
   const kw = keyword.trim()
@@ -546,6 +594,15 @@ function triggerModeLabel(mode: SignalTriggerMode): string {
   return TRIGGER_MODE_LABELS[mode] ?? mode
 }
 
+function busyModeLabel(mode: SignalBusyMode): string {
+  return BUSY_MODE_LABELS[mode] ?? mode
+}
+
+/** 触发方式切到「每次新建会话」时把忙时行为归回排队（隐藏项不残留插队配置）。 */
+function onTriggerModeChange(): void {
+  if (form.triggerMode === 'NEW_SESSION') form.busyMode = 'QUEUE'
+}
+
 function probeTypeLabel(type: SignalProbeType): string {
   return PROBE_TYPE_LABELS[type] ?? type
 }
@@ -607,7 +664,9 @@ function resetForm(): void {
   form.scriptPath = ''
   form.scriptTimeoutSeconds = null
   form.triggerMode = 'NEW_SESSION'
+  form.busyMode = 'QUEUE'
   form.specifiedSessionId = null
+  form.autoPauseThreshold = null
   specifiedSessionOwnerAgentId = null
   sessionSearchDateRange.value = defaultSessionSearchRange()
   clearSessionSearchOptions()
@@ -667,7 +726,9 @@ function openEditDialog(watcher: SignalWatcherView): void {
   form.scriptPath = watcher.scriptPath ?? ''
   form.scriptTimeoutSeconds = watcher.scriptTimeoutSeconds ?? null
   form.triggerMode = watcher.triggerMode ?? 'NEW_SESSION'
+  form.busyMode = watcher.busyMode ?? 'QUEUE'
   form.specifiedSessionId = watcher.specifiedSessionId ?? null
+  form.autoPauseThreshold = watcher.autoPauseThreshold ?? null
   specifiedSessionOwnerAgentId = form.agentId
   sessionOptions.value = watcher.specifiedSessionId != null
     ? [{ id: watcher.specifiedSessionId, title: `#${watcher.specifiedSessionId}` }]
@@ -726,6 +787,40 @@ const bodyPlaceholder = computed(() => {
   return 'POST 方法必填，上限 64KB'
 })
 
+/**
+ * 自动暂停开关为独立本地态（V243）：不能从 form.autoPauseThreshold != null 派生——
+ * 否则清空数字输入（threshold 临时为 null）会立刻把开关派生为关、v-if 移除输入框（评审 P2-2）。
+ * 仅在对话框打开（新建/编辑/复制回填）后按阈值同步一次；开关切换由 onAutoPauseToggle 处理默认值与清空。
+ */
+const autoPauseEnabled = ref(false)
+function syncAutoPauseEnabled(): void {
+  autoPauseEnabled.value = form.autoPauseThreshold != null
+}
+function onAutoPauseToggle(on: boolean | string | number): void {
+  const enabled = Boolean(on)
+  autoPauseEnabled.value = enabled
+  form.autoPauseThreshold = enabled
+    ? (form.autoPauseThreshold ?? DEFAULT_AUTO_PAUSE_THRESHOLD)
+    : null
+}
+// 三个打开入口（create/edit/copy）都在同步回填后把 dialogVisible 置 true；watch 在同一轮 flush
+// 读到最终阈值并初始化开关。程序化改 ref 不触发 el-switch 的 change，故不会用默认值覆盖回填。
+watch(dialogVisible, (visible) => {
+  if (visible) syncAutoPauseEnabled()
+})
+const autoPauseThresholdInput = computed<number | null>({
+  get: () => form.autoPauseThreshold,
+  set: (v) => {
+    // 清空时 el-input-number 给 null/undefined：归一为 null，但不关闭开关（enabled 是独立本地态）。
+    form.autoPauseThreshold = v ?? null
+  }
+})
+
+/** 列表卡展示：关闭显示「不自动暂停」，开启显示阈值。 */
+function autoPauseText(threshold: number | null): string {
+  return threshold != null ? `连败 ${threshold} 次自动暂停` : '不自动暂停'
+}
+
 const canSubmit = computed(() => {
   if (form.name.trim() === '' || form.agentId == null) return false
   if (form.probeType === 'SCRIPT') {
@@ -739,6 +834,15 @@ const canSubmit = computed(() => {
   if (form.promptTemplate.trim() === '') return false
   // 指定会话模式必须已选择执行会话（服务端 normalizeInput 也会拦，这里给表单即时反馈）
   if (form.triggerMode === 'SPECIFIED_SESSION' && form.specifiedSessionId == null) return false
+  // 开关开着但数字被清空：需填回阈值或关掉开关，避免提交 null（=关）却显示开启的不一致
+  if (autoPauseEnabled.value && form.autoPauseThreshold == null) return false
+  // 自动停用阈值开启时必须为 1~100 整数（服务端同口径校验兜底）
+  if (form.autoPauseThreshold != null
+    && (!Number.isInteger(form.autoPauseThreshold)
+    || form.autoPauseThreshold < SIGNAL_AUTO_PAUSE_THRESHOLD_MIN
+    || form.autoPauseThreshold > SIGNAL_AUTO_PAUSE_THRESHOLD_MAX)) {
+    return false
+  }
   return true
 })
 
@@ -1189,6 +1293,18 @@ onMounted(() => {
   margin-left: 0;
   margin-top: 2px;
   line-height: 1.5;
+}
+
+/* 失败自动暂停：开关 + 阈值输入横排 */
+.auto-pause-control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.auto-pause-hint {
+  margin-left: 0;
 }
 
 .dialog-btn {

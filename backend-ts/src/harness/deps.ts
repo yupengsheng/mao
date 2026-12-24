@@ -199,10 +199,40 @@ export interface SessionService {
   /** beforeId 之前最近的一条现存用户消息：跨天 `<date-change>` 提示的比较参照。 */
   getPreviousUserStamp?(sessionId: number, beforeId: number): Promise<Pick<Message, 'id' | 'createdAt'> | null>;
   getMessages?(sessionId: number): Promise<Message[]>;
+  /** 最近若干条 ASSISTANT 消息（新→旧，仅 id + 正文）：崩溃恢复取最后一条有可见正文的回复，避免全量加载。 */
+  getLatestAssistantMessages?(sessionId: number, limit: number): Promise<Array<Pick<Message, 'id' | 'content'>>>;
   /** 从（可能是多模态 JSON 的）消息 content 中提取可见文本，供摘要等场景使用。 */
   extractVisibleText?(content: string | null): string | null;
   cleanupIncompleteTail(sessionId: number): Promise<number>;
   cleanupIncompleteTailAfterId?(sessionId: number, afterMessageId: number): Promise<number>;
+  /** 两段式落库·事务①（技术方案 2026-12-19 §3.2.2-1）：仅 insert ASSISTANT(toolCalls) 行，返回消息 id。 */
+  saveAssistantRound?(
+    sessionId: number,
+    content: string | null,
+    thinkingContent: string | null,
+    toolCallsJson: string | null,
+    tokenCount: number,
+    modelId: number | null,
+  ): Promise<number>;
+  /** 两段式落库·事务②回写：UPDATE 事务① ASSISTANT 行的 toolCalls JSON（带 summary 副本）。 */
+  updateAssistantToolCalls?(sessionId: number, messageId: number, toolCallsJson: string): Promise<void>;
+  /** 事务② TOOL 行幂等 upsert：同 toolCallId 已有行则 UPDATE 覆盖，否则 INSERT。返回消息 id。 */
+  upsertToolResult?(
+    sessionId: number,
+    toolCallId: string,
+    content: string,
+    metadataJson: string | null,
+  ): Promise<number>;
+  /**
+   * 取消占位补写（技术方案 2026-12-19 §3.2.1-4）：为无结果的 toolCallId 补 TOOL 占位行；
+   * textOf 提供按 id 的占位文案（两档由调用方决定）。DB 口径防双写。
+   */
+  saveCancelPlaceholders?(
+    sessionId: number,
+    toolCallIds: string[],
+    stoppedByUser: boolean,
+    textOf: (toolCallId: string) => string,
+  ): Promise<void>;
   enterWaitingApproval(sessionId: number): Promise<boolean>;
   restoreRunningAfterApproval(sessionId: number): Promise<boolean>;
   createSession?(

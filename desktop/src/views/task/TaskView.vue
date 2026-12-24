@@ -38,6 +38,7 @@
         v-if="tabs.length > 1"
         :agent-id="isNewTaskMode ? null : (agentId || null)"
         :agent-name="agentName || null"
+        :session-key="sessionIdForTabs"
         :tabs="tabs"
         :active-tab-id="activeTabId"
         @activate="activateTab"
@@ -88,7 +89,6 @@
       :panel-collapsed="rightCollapsed"
       :context-window="inspectorContextWindow"
       :view-type="inspectorViewType"
-      :model-id="inspectorModelId"
       :is-new-task="isNewTaskMode"
       :workspace-mode="newTaskWorkspaceMode"
       :git-clone-url="newTaskGitCloneUrl"
@@ -600,18 +600,6 @@ const inspectorAgentName = computed(() => {
   return agentName.value
 })
 
-// 右侧边栏模型：子会话优先使用自己的 modelId，避免上下文是否已回填影响模型解析。
-const inspectorModelId = computed<number | undefined>(() => {
-  if (isNewTaskMode.value) return newTaskModelId.value
-  if (inspectorViewType.value === 'chat') return undefined
-  const sid = inspectorSubSessionId.value
-  if (sid == null) return undefined
-  if (inspectorViewType.value === 'side_task') {
-    return sideTasks.value.find(t => t.id === sid)?.modelId ?? sessionStore.activeSession?.modelId
-  }
-  return subagents.value.find(sa => sa.id === sid)?.modelId ?? sessionStore.activeSession?.modelId
-})
-
 /**
  * 子会话元数据补拉：
  * - 成功才记账（fetchedInspector*），失败允许下次切入时重试；
@@ -822,7 +810,7 @@ function handleSubagentSessionCreated(e: Event) {
   if (detail.toolCallId) {
     sessionStore.bindDelegateToolCall(String(detail.toolCallId), detail.childSessionId)
   }
-  // 预置 USER 任务消息，避免首包流式到达前空白
+  // 预置 USER 任务消息，避免用户稍后点开 Tab 时首包流式到达前空白
   if (detail.task && sessionStore.getMessages(childId).length === 0) {
     sessionStore.addUserMessage(childId, {
       id: `subagent-user-${detail.childSessionId}`,
@@ -831,16 +819,8 @@ function handleSubagentSessionCreated(e: Event) {
       createdAt: nowDateTime(),
     })
   }
-  // 自动打开 Tab：事件属于当前主会话，或属于当前主会话的边路任务（边路任务触发子代理同样自动跳转）
-  const activeParent = String(activeSessionIdRef.value || '')
-  if (parentId && parentId === activeParent) {
-    openSubagentTab(detail.childSessionId, title)
-  } else if (parentId && activeParent) {
-    const sideIds = new Set(sessionStore.getSideTasks(activeParent).map(s => String(s.id)))
-    if (sideIds.has(parentId)) {
-      openSubagentTab(detail.childSessionId, title)
-    }
-  }
+  // 不自动打开、也不切换到子代理 Tab。主会话或边路任务触发 spawn_subagent 时留在当前页；
+  // 侧栏列表已由 addSubagent 更新，用户从检查器、工具卡片或完成通知再打开。
 }
 
 // Open file from TaskInspector's file tree

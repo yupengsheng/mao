@@ -1,4 +1,4 @@
-import type { SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherInput, SignalWatcherView } from '../../api'
+import type { SignalBusyMode, SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherInput, SignalWatcherView } from '../../api'
 
 /** 编辑对话框里的请求头行（服务端打码过的值单独标记）。 */
 export interface HeaderPair {
@@ -28,15 +28,25 @@ export interface SignalWatcherForm {
   scriptTimeoutSeconds: number | null
   /** 触发方式：每次新建会话 / 复用自己的会话 / 指定执行会话。 */
   triggerMode: SignalTriggerMode
+  /** 忙时行为（V244）：会话忙时排队或插队纠偏；仅复用/指定模式可配。 */
+  busyMode: SignalBusyMode
   /** 指定执行会话 id（仅 SPECIFIED_SESSION 模式消费；null=未选择）。 */
   specifiedSessionId: number | null
+  /**
+   * 连续失败自动停用阈值（V243）：null=关闭（开关关），1~100=开启。
+   * 表单里由「自动暂停开关 + 次数输入」组合表达。
+   */
+  autoPauseThreshold: number | null
 }
 
 /** 服务端打码值（与后端 SECRET_MASK 一致）。 */
 export const SIGNAL_SECRET_MASK = '******'
 
-/** 连续失败自动停用阈值（与后端 WATCHER_DISABLE_AFTER_FAILURES 对齐）。 */
-export const DISABLE_AFTER_FAILURES = 5
+/**
+ * 连续失败自动停用阈值的默认建议值（V243）：表单开启开关时预填，
+ * 范围校验（1~100）与后端 SIGNAL_AUTO_PAUSE_THRESHOLD_* 同口径。
+ */
+export const DEFAULT_AUTO_PAUSE_THRESHOLD = 5
 
 /** 探针类型中文名（契约联合穷尽，漏一项编译期报错）。 */
 export const PROBE_TYPE_LABELS: Record<SignalProbeType, string> = {
@@ -49,6 +59,12 @@ export const TRIGGER_MODE_LABELS: Record<SignalTriggerMode, string> = {
   NEW_SESSION: '每次新建会话',
   REUSE_SESSION: '复用会话',
   SPECIFIED_SESSION: '指定会话'
+}
+
+/** 忙时行为中文名（契约联合穷尽，漏一项编译期报错）。 */
+export const BUSY_MODE_LABELS: Record<SignalBusyMode, string> = {
+  QUEUE: '排队',
+  INTERRUPT: '插队纠偏'
 }
 
 /**
@@ -108,7 +124,9 @@ export function copyFormFromView(watcher: SignalWatcherView): SignalWatcherForm 
     scriptPath: watcher.scriptPath ?? '',
     scriptTimeoutSeconds: watcher.scriptTimeoutSeconds ?? null,
     triggerMode: watcher.triggerMode ?? 'NEW_SESSION',
-    specifiedSessionId: watcher.specifiedSessionId ?? null
+    busyMode: watcher.busyMode ?? 'QUEUE',
+    specifiedSessionId: watcher.specifiedSessionId ?? null,
+    autoPauseThreshold: watcher.autoPauseThreshold ?? null
   }
 }
 
@@ -169,11 +187,17 @@ export function buildWatcherPayload(
     // 触发方式由 radio 权威下发：编辑态回显的就是原值，未动等于不动；
     // 后端对同值幂等（复用模式同值不清指针）。
     triggerMode: form.triggerMode,
+    // 忙时行为（V244）恒权威下发：NEW_SESSION 恒为 QUEUE（服务端拒绝 INTERRUPT 组合），
+    // 隐藏该选项后表单残留的 INTERRUPT 也不能被提交。
+    busyMode: form.triggerMode === 'NEW_SESSION' ? 'QUEUE' : form.busyMode,
     // 指定会话仅在指定模式且已选择时下发；其它模式不下发——服务端 normalizeInput 单侧归空，
     // 切走模式时自动清列，前端无需发 null。
     ...(form.triggerMode === 'SPECIFIED_SESSION' && form.specifiedSessionId != null
       ? { specifiedSessionId: form.specifiedSessionId }
       : {}),
+    // 自动停用阈值（V243）：开关表达三态——关闭下发 null（显式关闭），开启下发 1~100。
+    // 恒权威下发（表单 radio/开关即全量意图），后端对同值幂等。
+    autoPauseThreshold: form.autoPauseThreshold,
     ...(copyFrom != null ? { copyFrom } : {})
   }
 }

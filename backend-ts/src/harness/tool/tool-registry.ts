@@ -40,7 +40,7 @@ import { EditImageTool } from './impl/edit-image-tool.js';
 import { ReportIssueTool, type AgentReportSink } from './impl/report-issue-tool.js';
 import { TaskCreateTool, TaskDeleteTool, TaskListTool, TaskUpdateTool } from './impl/task-tools.js';
 import {
-  CreateScheduledTaskTool, DeleteScheduledTaskTool, ListScheduledTasksTool, UpdateScheduledTaskTool,
+  CreateScheduledTaskTool, DeleteScheduledTaskTool, GetScheduledTaskTool, ListScheduledTasksTool, UpdateScheduledTaskTool,
   type SignalWatcherServiceRef,
 } from './impl/scheduled-task-tools.js';
 import { type WeixinMediaToolSupport, type WeixinMediaUploadService, type WeixinSendService } from './impl/wechat-tools.js';
@@ -216,6 +216,7 @@ export function createDefaultToolRegistry(deps: DefaultToolRegistryDeps): ToolRe
     new TaskDeleteTool(deps.sessionTodoMapper),
     new CreateScheduledTaskTool(deps.scheduledTaskService, deps.sessionService),
     new ListScheduledTasksTool(deps.scheduledTaskService, deps.getSignalWatcherService),
+    new GetScheduledTaskTool(deps.scheduledTaskService),
     new UpdateScheduledTaskTool(deps.scheduledTaskService),
     new DeleteScheduledTaskTool(deps.scheduledTaskService),
     new ReadFeishuDocTool(deps.feishuToolSupport, deps.feishuDocReader),

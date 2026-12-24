@@ -30,31 +30,42 @@ function capture() {
   return { repo, checkRepo, calls };
 }
 
-describe('recordFailure 停用阈值（BUG-I 回归）', () => {
+describe('recordFailure 停用阈值（BUG-I 回归 + V248 库内阈值）', () => {
   it('status 判定用累加后的当前值，不再 +1（否则第 4 次就停用）', async () => {
     const h = capture();
     // findById 复读：返回一行，供断言调用链完整
     h.calls.length = 0;
-    await h.repo.recordFailure(1, 30, 5).catch(() => undefined);
+    await h.repo.recordFailure(1, 30).catch(() => undefined);
     const update = h.calls.find((c) => c.sql.includes('consecutive_failures = consecutive_failures + 1'));
     expect(update).toBeDefined();
-    expect(update!.sql).toContain("status = IF(consecutive_failures >= ?, 'DISABLED', status)");
-    expect(update!.sql).not.toContain('consecutive_failures + 1 >=');
-    // 参数顺序：backoffUntil, threshold, id
-    expect(update!.params[1]).toBe(5);
-    expect(update!.params[2]).toBe(1);
+    // V248：阈值与库内 auto_pause_threshold 列实时比较（SET 从左到右求值，
+    // 第一项已累加，判断用累加后的值与阈值比——BUG-I 口径由求值顺序天然保证）
+    const normalizedSql = update!.sql.replace(/\s+/g, ' ');
+    expect(normalizedSql).toContain(
+      "status = IF(auto_pause_threshold IS NOT NULL AND consecutive_failures >= auto_pause_threshold, 'DISABLED', status)",
+    );
+    expect(normalizedSql).not.toContain('consecutive_failures + 1 >=');
+    // 参数顺序：backoffUntil（Node 钟算出的退避时刻）, id
+    expect(update!.params[1]).toBe(1);
+  });
+
+  it('阈值关闭（auto_pause_threshold IS NULL）时 IF 恒取原值，永不自动停用', async () => {
+    const h = capture();
+    await h.repo.recordFailure(1, 30).catch(() => undefined);
+    const update = h.calls.find((c) => c.sql.includes('consecutive_failures = consecutive_failures + 1'));
+    expect(update!.sql).toContain('auto_pause_threshold IS NOT NULL');
   });
 
   it('WHERE 仍限定 status = ACTIVE（PAUSED 不被误停用）', async () => {
     const h = capture();
-    await h.repo.recordFailure(1, 30, 5).catch(() => undefined);
+    await h.repo.recordFailure(1, 30).catch(() => undefined);
     const update = h.calls.find((c) => c.sql.includes('consecutive_failures = consecutive_failures + 1'));
     expect(update!.sql).toContain("WHERE id = ? AND status = 'ACTIVE'");
   });
 
   it('退避时刻用 Node 时钟算好传参，不再混用 DATE_ADD(NOW())', async () => {
     const h = capture();
-    await h.repo.recordFailure(1, 30, 5).catch(() => undefined);
+    await h.repo.recordFailure(1, 30).catch(() => undefined);
     const update = h.calls.find((c) => c.sql.includes('consecutive_failures = consecutive_failures + 1'));
     expect(update).toBeDefined();
     expect(update!.sql).not.toMatch(/NOW\(\)|DATE_ADD|INTERVAL/i);
@@ -149,6 +160,35 @@ describe('markChecked 失败计数条件清零（BUG-G 回归）', () => {
     expect(update.sql).toContain('last_change_old_snippet = ?');
     expect(update.sql).toContain('last_change_new_snippet = ?');
     expect(update.params.slice(-3)).toEqual(['OLD', 'NEW', 1]);
+  });
+
+  it('基线 CAS（BUG-15）：带 expectedLastValueHash 时追加 NULL 安全比较，命中才返回 true', async () => {
+    const h = capture();
+    const applied = await h.repo.markChecked(1, {
+      lastValueHash: 'abc',
+      lastValueSnippet: 'NEW',
+      lastChangedAt: null,
+      consecutiveFailures: 0,
+      // 首轮建基线：快照 hash 为 null，库里也必须是 null 才允许回写
+      expectedLastValueHash: null,
+    });
+    const update = h.calls.find((c) => c.sql.includes('last_value_hash = ?'))!;
+    expect(update.sql).toContain('WHERE id = ? AND (last_value_hash <=> ?)');
+    expect(update.params.slice(-2)).toEqual([1, null]);
+    expect(applied).toBe(true);
+  });
+
+  it('不带 expectedLastValueHash 时不追加 CAS 条件（老调用方行为不变）', async () => {
+    const h = capture();
+    await h.repo.markChecked(1, {
+      lastValueHash: 'abc',
+      lastValueSnippet: 'NEW',
+      lastChangedAt: null,
+      consecutiveFailures: 0,
+    });
+    const update = h.calls.find((c) => c.sql.includes('last_value_hash = ?'))!;
+    expect(update.sql).not.toContain('<=>');
+    expect(update.params).toHaveLength(7);
   });
 });
 

@@ -139,6 +139,15 @@ describe('container registry', () => {
     expect(runArgs).toContain('--memory 512m');
     expect(runArgs).toContain('--cpus 1');
     expect(runArgs).toContain('--pids-limit 100');
+    // Node 堆上限随容器内存放宽（内存上限的 3/4）：V8 默认只给一半，MPA 构建会 heap OOM abort
+    expect(runArgs).toContain('-e NODE_OPTIONS=--max-old-space-size=384');
+    // 禁写 core dump：V8 abort 时 apport 不再往宿主系统盘落 2~3.5GB 的 core 文件
+    expect(runArgs).toContain('--ulimit core=0');
+    // PID 1 用 docker-init（tini）回收孤儿进程：Node 作 PID 1 不回收被 reparent 的
+    // 孙进程（chrome 等），僵尸会逐步吃满 pids-limit（2026-11-13 事故）
+    expect(runArgs).toContain('--init');
+    // locale 统一 C.UTF-8：容器 shell 的多字节字符语义与宿主机 UTF-8 对齐
+    expect(runArgs).toContain('-e LANG=C.UTF-8');
     // 容器 agent 硬依赖 env：userId / token / 四个 roots（BUG-3 回归）
     expect(runArgs).toContain('-e MAO_CONTAINER_USER_ID=7');
     expect(runArgs).toContain('-e MAO_CHANNEL_TOKEN=tok-7');

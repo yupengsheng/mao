@@ -37,8 +37,8 @@ export type {
   MyUsageSummary,
   MyUsageTrends,
 } from './usage';
-export type { SignalCompareMode, SignalProbeType, SignalWatcherStatus, SignalTriggerMode, SignalWatcherWarning, SignalWhenChangeInput, SignalCheckDetailInput } from './signal';
-export { SIGNAL_SNIPPET_MAX_CHARS, truncateSignalSnippet, formatSignalChangeValue, formatSignalCheckDetail } from './signal';
+export type { SignalCompareMode, SignalProbeType, SignalWatcherStatus, SignalTriggerMode, SignalBusyMode, SignalWatcherWarning, SignalWhenChangeInput, SignalCheckDetailInput } from './signal';
+export { SIGNAL_SNIPPET_MAX_CHARS, truncateSignalSnippet, formatSignalChangeValue, formatSignalCheckDetail, SIGNAL_AUTO_PAUSE_THRESHOLD_MIN, SIGNAL_AUTO_PAUSE_THRESHOLD_MAX } from './signal';
 export type { StrippedSnippet, DiffInlineSegment, DiffLine, CollapsedDiffEntry, SignalDiffResult } from './signal-diff';
 export { stripSignalTruncation, tryPrettySignalJson, computeInlineDiffPair, collapseDiffLines, computeSignalDiff } from './signal-diff';
 export type { PageReadToolName, PageWriteToolName } from './page';
@@ -57,7 +57,19 @@ export type { WeixinPreferenceVO, TaskPanelPreferenceState } from './preference'
 export type { BrowserReplayStorage, ReplayFrameMeta, ReplayManifest, ReplaySummary, ReplayTimeline, BrowserReplayListItem, BrowserReplayListResult } from './browser-replay';
 export type { BudgetScope, BudgetLimitType, BudgetAction, BudgetStatus, MyBudgetItemVO, MyBudgetsVO } from './budget';
 export type { AuditLog, AuditListFilter } from './audit';
-export type { MessageSearchGroup, MessageSearchHit, MessageSearchResult, SessionSource, SessionDispatchSnapshot } from './session';
+export type {
+  MessageSearchGroup,
+  MessageSearchHit,
+  MessageSearchResult,
+  SessionSearchLimits,
+  SessionFilterMatch,
+  SessionSource,
+  SessionDispatchSnapshot,
+  MessageTriggerSourceType,
+  SubagentResultTriggerItem,
+  SubagentResultWakeupTrigger,
+  MessageTriggerSource,
+} from './session';
 export type { OnlineDeviceConnection, OnlineDeviceDeviceInfo, OnlineDevicesVo, HostCpuSnapshot, HostMemorySnapshot, HostDiskSnapshot, HostDiskIoSnapshot, HostProcessSnapshot, HostDockerDiskSnapshot, HostContainerSnapshot, HostTrendSample, HostStatusVo } from './statistics';
 export type { TaskStage, TaskSource, TaskWaitKind, TaskWaitStatus, TaskWaitReleaseReason, TaskWaitVO, AgentTaskVO, TaskExecutionVO, TaskTriggerVO, TaskListQuery, TaskPageVO, TaskDetailVO } from './task';
 export type { WorkspaceKind, WorkspaceChannel, WorkspaceChatType } from './workspace';

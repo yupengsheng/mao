@@ -46,6 +46,7 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   update_scheduled_task: '更新定时任务',
   delete_scheduled_task: '删除定时任务',
   list_scheduled_tasks: '查询定时任务',
+  get_scheduled_task: '查询定时任务详情',
   page_inspect: '查看页面元素',
   page_observe: '观察页面变化',
   page_screenshot: '截取页面截图',
@@ -225,7 +226,7 @@ export function getToolInputPreview(name: string, input?: Record<string, unknown
         .map((key) => {
           const value = (inner as Record<string, unknown>)[key]
           const text = typeof value === 'string' ? value : JSON.stringify(value) ?? ''
-          return `${key}=${text.length > 20 ? `${text.slice(0, 20)}...` : text}`
+          return `${key}=${text.length > 20 ? `${clipByCodePoint(text, 20)}...` : text}`
         })
         .join(', ')
       return `${tool}(${summary}${keys.length > 3 ? ', ...' : ''})`
@@ -270,12 +271,19 @@ export function getToolInputPreview(name: string, input?: Record<string, unknown
     case 'page_screenshot':
       // 后端 PageScreenshotTool 入参 maskSensitive/reason：展示给用户看的是 reason
       return typeof input.reason === 'string' ? input.reason : ''
+    case 'list_scheduled_tasks':
+      // 后端默认只列未完结任务；只有显式看历史时才展示这一入参（与 desktop 同口径）
+      return input.include_finished === true ? '含已完结' : ''
+    case 'get_scheduled_task': {
+      const taskId = input.task_id
+      return typeof taskId === 'number' && Number.isInteger(taskId) && taskId > 0 ? `任务 #${taskId}` : ''
+    }
     case 'page_actions': {
       const actions = Array.isArray(input.actions) ? input.actions : []
       return `${actions.length} 个动作`
     }
     case 'page_fill':
-      return typeof input.value === 'string' ? `值: ${input.value.slice(0, 40)}` : ''
+      return typeof input.value === 'string' ? `值: ${clipByCodePoint(input.value, 40)}` : ''
     case 'page_select':
       return typeof input.value === 'string' ? `选项: ${input.value}` : ''
     case 'page_keyboard':
@@ -297,14 +305,14 @@ export function getToolInputPreview(name: string, input?: Record<string, unknown
   }
   const cmd = input.command
   if (typeof cmd === 'string') {
-    return cmd.slice(0, 60) + (cmd.length > 60 ? '...' : '')
+    return clipByCodePoint(cmd, 60) + (cmd.length > 60 ? '...' : '')
   }
   const pattern = input.pattern
   if (typeof pattern === 'string') {
     const searchPath = input.path
     const suffix = typeof searchPath === 'string' && searchPath ? ` in ${searchPath}` : ''
     const text = `${pattern}${suffix}`
-    return text.length > 60 ? text.slice(0, 60) + '...' : text
+    return text.length > 60 ? clipByCodePoint(text, 60) + '...' : text
   }
   const path = input.path ?? input.file_path
   if (typeof path === 'string') return path
@@ -322,7 +330,7 @@ export function getToolInputPreview(name: string, input?: Record<string, unknown
     const prefix = typeof agentType === 'string' && agentType ? `${agentType}: ` : ''
     const body = title || (typeof task === 'string' ? task : '')
     const text = prefix + body
-    return text.length > 60 ? text.slice(0, 60) + '...' : text
+    return text.length > 60 ? clipByCodePoint(text, 60) + '...' : text
   }
   return ''
 }

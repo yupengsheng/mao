@@ -131,9 +131,24 @@ export interface ChatMessage {
    * 展示期合并来源（useMessageRounds.mergeAdjacentToolMessages）：相邻的纯工具助手消息被
    * 折叠进前一条时，被折叠消息的 id 记录在这里。执行进展播报的锚点可能就是其中某一条
    * （连续纯工具轮正是播报主场景），历史内联按它把播报挂到这条存活消息之后。
+   * 压缩分隔线同样要认这些 id：边界若正好是被折叠的那条助手消息，仍应画在存活气泡之后。
    * 仅展示期使用：不落库、不进协议。
    */
   mergedSourceIds?: string[]
+  /**
+   * 被合并进本条助手气泡的工具结果消息 id（mapApiMessagesToChat）。
+   * 聊天区不单独渲染 TOOL 行，而上下文压缩的边界大多落在最后一条工具结果上；
+   * 分隔线按这些 id 挂回所属助手气泡。相邻工具轮折叠时随 mergedSourceIds 一起上卷。
+   * 仅展示期使用：不落库、不进协议。
+   */
+  absorbedToolMsgIds?: string[]
+  /**
+   * 该消息原本携带过被隐藏的内部工具（task_* / report_issue，见 chatMessage 的
+   * filterTaskTools 与 messages 的 appendToolCallStart）。这些工具不展示，过滤后消息可能
+   * 只剩正文、末尾是 text 段；若不记住这一点，轮次分段会把它误判成「最终答复」而从一个
+   * 连续任务的中间劈开。仅展示期使用：不落库、不进协议。
+   */
+  hadHiddenToolCalls?: boolean
 }
 
 export interface TodoItem {
@@ -179,6 +194,12 @@ export interface CompactionEvent {
   durationMs: number
   compactModel?: string
   createdAt?: string
+  /**
+   * 边界消息的实时锚点（2026-12-22）：执行中的气泡是本地占位、没有落库 id，
+   * compaction_marker 只随帧带 toolCallId 时，分隔线才能在任务跑完前落位。
+   * REST 历史路径不依赖它（boundaryMsgId 经 absorbedToolMsgIds 匹配）。
+   */
+  toolCallId?: string
 }
 
 /**

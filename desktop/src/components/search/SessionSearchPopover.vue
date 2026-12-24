@@ -27,7 +27,7 @@
         <div class="search-header">
           <div>
             <h2>搜索会话</h2>
-            <p>默认最近 7 天，可改选任意历史区间（最多 7 个自然日），搜索用户消息（最多 100 个会话）</p>
+            <p>默认最近 7 天，可改选任意历史区间（最多 {{ searchMaxDays }} 个自然日），搜索你发过的消息</p>
           </div>
           <button class="search-close" type="button" aria-label="关闭搜索" @click="isOpen = false">
             <el-icon :size="18"><Close /></el-icon>
@@ -63,6 +63,8 @@
           <el-date-picker
             v-model="dateRange"
             class="search-filter search-filter-date"
+            popper-class="session-search-date-popper"
+            :single-panel="isCompactViewport"
             type="daterange"
             value-format="YYYY-MM-DD"
             range-separator="至"
@@ -77,11 +79,22 @@
             <button type="button" :class="{ on: sessionType === 'SIDE_TASK' }" @click="setSessionType('SIDE_TASK')">边路</button>
           </div>
         </div>
+        <div class="search-presets" role="group" aria-label="快捷时间范围">
+          <button
+            v-for="preset in presetRanges"
+            :key="preset.key"
+            type="button"
+            class="search-preset"
+            :class="{ on: activePresetKey === preset.key }"
+            @click="applyPresetRange(preset.key)"
+          >{{ preset.label }}</button>
+        </div>
         <template v-if="status !== 'idle'">
           <div class="search-summary">
             <div class="search-summary-main">
-              <span>{{ status === 'loading' ? '搜索中…' : status === 'results' ? `${truncated ? '显示' : '找到'} ${results.length} 个相关会话` : status === 'empty' ? '找到 0 个相关会话' : '搜索结果' }}</span>
-              <span v-if="truncated" class="search-truncated">结果已截断</span>
+              <span>{{ status === 'loading' ? '搜索中…' : status === 'results' ? `找到 ${results.length} 个相关会话` : status === 'empty' ? '找到 0 个相关会话' : '搜索结果' }}</span>
+              <!-- 正文没扫完（超出扫描上限或超时）：如实提示，不把「没搜到」读成「不存在」 -->
+              <span v-if="truncated" class="search-truncated" :title="truncatedTip">结果可能不全</span>
             </div>
             <span class="search-shortcuts"><kbd>↑</kbd><kbd>↓</kbd> 选择 <kbd>Enter</kbd> 打开 <kbd>Esc</kbd> 关闭</span>
           </div>
@@ -133,7 +146,8 @@ import { useSessionStore, type TaskPhase } from '../../stores/session'
 import { openSideTaskTabFor } from '../../composables/useCenterTabs'
 import { beginSearchJumpFocusWindow, endSearchJumpFocusWindow, registerSearchJumpFocusTarget } from '../../composables/searchJumpFocus'
 import { highlightParts } from './search-highlight'
-import { defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
+import { DEFAULT_SESSION_SEARCH_MAX_DAYS, defaultSessionSearchRange, isValidSessionSearchRange, presetSessionSearchRange, sessionSearchPresetRanges } from '../../utils/sessionSearchRange'
+import { getSessionSearchLimits } from '../../utils/sessionSearchLimits'
 
 const sessionStore = useSessionStore()
 const router = useRouter()
@@ -150,6 +164,10 @@ const dateRange = ref<[string, string] | null>(defaultSessionSearchRange())
 const errorTip = ref('')
 const sessionType = ref<'' | 'NORMAL' | 'SIDE_TASK'>('')
 const agents = ref<Array<{ id: number; name: string | null }>>([])
+/** 可选历史区间上限（系统设置「会话搜索」，每次打开面板现取；取不到时为缺省值） */
+const searchMaxDays = ref(DEFAULT_SESSION_SEARCH_MAX_DAYS)
+/** truncated 没带实际扫描数（超时 / 闸门拒绝都可能），只能给通用原因，不编造具体覆盖面 */
+const truncatedTip = computed(() => '消息正文检查有会话数上限或超时限制，扫不完时结果可能不全')
 type SearchStatus = 'idle' | 'loading' | 'empty' | 'error' | 'results'
 const status = ref<SearchStatus>('idle')
 const isOpen = ref(false)
@@ -182,6 +200,17 @@ function visibleHits(group: MessageSearchGroup): VisibleHit[] {
     .map((row) => ({ hit: row.hit, flatIndex: row.flatIndex }))
 }
 
+// 移动断点口径同 composables/usePanelLayout.ts 的 isMobileDevice()；窄视口日期面板用单月模式，
+// 否则 646px 双月面板在手机上必横向溢出并顶飞弹窗（2026-12-18）
+const isCompactViewport = ref(window.innerWidth <= 768)
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', updateCompactViewport)
+  onUnmounted(() => window.removeEventListener('resize', updateCompactViewport))
+}
+function updateCompactViewport() {
+  isCompactViewport.value = window.innerWidth <= 768
+}
+
 function invalidatePending() {
   requestSeq++
   abortController?.abort()
@@ -211,6 +240,16 @@ function onOpened() {
   dateRange.value = defaultSessionSearchRange()
   nextTick(() => inputRef.value?.focus())
   void loadAgents()
+  void loadSearchLimits()
+}
+
+async function loadSearchLimits() {
+  const limits = await getSessionSearchLimits()
+  searchMaxDays.value = limits.maxDays
+  // 上限被管理员调小于默认区间时把已选区间收窄到上限档，避免默认区间直接非法
+  if (dateRange.value != null && !isValidSessionSearchRange(dateRange.value, limits.maxDays)) {
+    dateRange.value = defaultSessionSearchRange(limits.maxDays)
+  }
 }
 
 function onClosed() {
@@ -237,8 +276,31 @@ function setSessionType(value: '' | 'NORMAL' | 'SIDE_TASK') {
   onFilterChange()
 }
 
+const presetRanges = computed(() => sessionSearchPresetRanges(searchMaxDays.value))
+const rangeErrorTip = computed(() => (dateRange.value == null
+  ? `请选择时间范围（最多 ${searchMaxDays.value} 个自然日）`
+  : `时间范围不能超过 ${searchMaxDays.value} 个自然日`))
+
+/** 当前 dateRange 命中的快捷区间 key（实时算，用户手改日期面板后高亮自动跟随/消失）。 */
+const activePresetKey = computed(() => {
+  const range = dateRange.value
+  if (range == null) return ''
+  for (const preset of presetRanges.value) {
+    const target = presetSessionSearchRange(preset.key, new Date(), searchMaxDays.value)
+    if (target != null && target[0] === range[0] && target[1] === range[1]) return preset.key
+  }
+  return ''
+})
+
+function applyPresetRange(key: string) {
+  const range = presetSessionSearchRange(key, new Date(), searchMaxDays.value)
+  if (range == null) return
+  dateRange.value = range
+  onFilterChange()
+}
+
 function validDateRange(): [string, string] | null {
-  return isValidSessionSearchRange(dateRange.value) ? dateRange.value : null
+  return isValidSessionSearchRange(dateRange.value, searchMaxDays.value) ? dateRange.value : null
 }
 
 function submitSearch() {
@@ -254,9 +316,7 @@ function submitSearch() {
     results.value = []
     truncated.value = false
     activeIndex.value = 0
-    errorTip.value = dateRange.value == null
-      ? '请选择时间范围（最多 7 个自然日）'
-      : '时间范围不能超过 7 个自然日'
+    errorTip.value = rangeErrorTip.value
     status.value = 'error'
     return
   }
@@ -281,9 +341,7 @@ function scheduleSearch() {
     results.value = []
     truncated.value = false
     activeIndex.value = 0
-    errorTip.value = dateRange.value == null
-      ? '请选择时间范围（最多 7 个自然日）'
-      : '时间范围不能超过 7 个自然日'
+    errorTip.value = rangeErrorTip.value
     status.value = 'error'
     return
   }
@@ -694,6 +752,37 @@ defineExpose({ toggle, open: openSearch })
   color: var(--aw-ink);
 }
 
+.session-search-dialog .search-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.session-search-dialog .search-preset {
+  border: 1px solid var(--aw-border);
+  background: transparent;
+  padding: 4px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  color: var(--aw-ink-muted-80);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.session-search-dialog .search-preset:hover {
+  color: var(--aw-ink);
+  border-color: var(--aw-ink-muted-48);
+}
+
+.session-search-dialog .search-preset.on {
+  border-color: var(--aw-primary, var(--el-color-primary));
+  color: var(--aw-primary, var(--el-color-primary));
+  background: color-mix(in srgb, var(--aw-primary, var(--el-color-primary)) 10%, transparent);
+}
+
 .session-search-dialog .search-group-head,
 .session-search-dialog .search-result-item {
   width: 100%;
@@ -795,5 +884,62 @@ defineExpose({ toggle, open: openSearch })
     max-height: none;
     overflow: visible;
   }
+
+  /* 标题/内边距紧凑化：小屏上给筛选区留出更多可视空间 */
+  .session-search-dialog .el-dialog__header {
+    padding: 16px 16px 10px;
+  }
+
+  .session-search-dialog .el-dialog__body {
+    padding: 0 16px 16px;
+  }
+
+  .session-search-dialog .search-header {
+    gap: 12px;
+  }
+
+  .session-search-dialog .search-header h2 {
+    font-size: 17px;
+  }
+
+  /* 筛选控件独占一行自适应拉伸，不与触发器挤在一行 */
+  .session-search-dialog .search-filter,
+  .session-search-dialog .search-filter-date {
+    width: 100%;
+  }
+
+  .session-search-dialog .search-type {
+    width: 100%;
+  }
+
+  .session-search-dialog .search-type button {
+    flex: 1;
+    padding: 9px 10px;
+    font-size: 13px;
+  }
+
+  /* 快捷区间 chips：触屏加大命中面积 */
+  .session-search-dialog .search-preset {
+    padding: 7px 14px;
+    font-size: 13px;
+  }
 }
+
+/* 会话搜索日期面板：单月模式（single-panel）下兜底宽度，防任何外层缩放/视口比 322px 还窄 */
+.session-search-date-popper.el-picker__popper {
+  max-width: calc(100vw - 24px);
+}
+
+.session-search-date-popper .el-date-range-picker.single-panel {
+  width: min(322px, calc(100vw - 24px));
+}
+
+.session-search-date-popper .el-date-range-picker.single-panel .el-picker-panel__body {
+  min-width: 0;
+}
+
+.session-search-date-popper .el-date-range-picker.single-panel .el-picker-panel__content {
+  width: min(292px, calc(100vw - 54px));
+}
+
 </style>

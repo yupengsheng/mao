@@ -28,7 +28,6 @@ import type { UserAgentModelService } from './model/user-agent-model.service.js'
 import { createPlatformQueueRelay, createQueuePositionHelper } from './app-utils.js';
 import { createPersistCancelledHelper } from './app-utils.js';
 import { AgentFeishuInboundHandler } from './feishu/agent-inbound-handler.js';
-import { channelAssistantReply } from './session/util/citation-markers.js';
 import { wsEvent } from './session/ws/ws-event.js';
 import { WsStreamingEventListener } from './session/ws/ws-streaming-event-listener.js';
 import { buildFeishuProgressCard } from './feishu/progress-card.js';
@@ -50,6 +49,8 @@ import { inboundFileItems, inboundImageKeys } from './feishu/event-normalizer.js
 import { chatFilesDirOf, resolveChatFileTarget } from './feishu/chat-files.js';
 import { parseSqlTimeMs } from './app-utils.js';
 import { createDingtalkRuntime } from './dingtalk/runtime.js';
+import { ChannelRunProgressService } from './session/channel-run-progress.js';
+import { FeishuRunProgressAdapter } from './feishu/run-progress-adapter.js';
 import { FeishuMonitorService } from './feishu/monitor.service.js';
 import { AnalyticsService, AnalyticsDbStore } from './analytics/analytics.service.js';
 import { StatisticsService, StatisticsDbStore } from './statistics/statistics.service.js';
@@ -85,11 +86,34 @@ export interface FeishuHandlerResult {
   feishuTaskQueue: FeishuTaskQueueService;
   feishuProgressCardRepo: MysqlFeishuProgressCardRepository;
   createFeishuRecoveryProgress: any;
+  channelRunProgress: ChannelRunProgressService;
   analyticsService: AnalyticsService;
   statisticsService: StatisticsService;
   adminAnalytics: AdminAnalyticsService;
   httpToolStatsStore: AdminAnalyticsDbStore;
   mcpValidator: McpServerValidatorImpl;
+}
+
+interface FeishuPinnedSessionDeps {
+  resolveFeishuUserId: (accountId: string, context: any) => Promise<number | null | undefined>;
+  applyFeishuBotConfig: (sessionId: number, botId: number, executionUserId?: number | null) => Promise<void>;
+  ensureFeishuSessionTitle: (sessionId: number, accountId: number, context: any) => Promise<void>;
+}
+
+/**
+ * 钉会话适配器（群 `/new` 指针竞态防护）：会话已由 buildGroupContext 当时的指针确定，
+ * 不读新指针、不创建，但适配器的既有副作用必须照跑——executionUserId 解析、机器人 Agent/模型
+ * 热切换、群名称刷新（feishu_chat.title 展示名）。漏掉任何一步会让所有非话题群消息静默回归。
+ */
+function createPinnedSessionAdapter(deps: FeishuPinnedSessionDeps) {
+  return async (
+    accountId: string, context: any, sessionId: number, workspace: string | null,
+  ): Promise<{ id: number; workspace: string | null; executionUserId: number | null }> => {
+    const executionUserId = await deps.resolveFeishuUserId(accountId, context);
+    await deps.applyFeishuBotConfig(sessionId, Number(accountId), executionUserId ?? null);
+    void deps.ensureFeishuSessionTitle(sessionId, Number(accountId), context);
+    return { id: sessionId, workspace: workspace ?? null, executionUserId: executionUserId ?? null };
+  };
 }
 
 export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerResult {
@@ -131,6 +155,9 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
   const feishuInboundHandler = new AgentFeishuInboundHandler({
     registry: d.wsRegistry,
     cardToolTickMs: cfg.feishu.bot.cardToolTickMs,
+    // 待绑定补投的用户消息落库后登记幂等标记，恢复巡检据此跳过重复执行。
+    markPendingBindingReplayed: (state: string, messageId: number) =>
+      d.pendingBindingMessages.markReplayed(state, messageId),
     // 每轮执行前重放机器人/用户偏好配置（技术方案 2026-12-15）。
     applyBotConfig: (sessionId: number, botId: number, executionUserId: number | null) =>
       applyFeishuBotConfig(sessionId, botId, executionUserId),
@@ -150,23 +177,21 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         void ensureFeishuSessionTitle(conversation.sessionId, Number(accountId), context);
         return { id: conversation.sessionId, workspace: conversation.workspace ?? null, executionUserId: triggerUserId ?? null };
       },
-      saveUserMessage: async (sessionId: number, content: any, metadata: any) => { await d.sessionService.saveMessage(sessionId, 'USER', content, null, null, null, 0, null, metadata ?? null); },
+      // 钉会话入口（群 `/new` 指针竞态防护）：不读新指针、不创建，但适配器副作用照跑——
+      // executionUserId 解析、机器人 Agent/模型热切换、群名称刷新（本地名称：ensureFeishuSessionTitle）。
+      pinnedSession: createPinnedSessionAdapter({ resolveFeishuUserId, applyFeishuBotConfig, ensureFeishuSessionTitle }),
+      // 返回落库消息 id：待绑定补投据此登记幂等标记。
+      saveUserMessage: async (sessionId: number, content: any, metadata: any) => {
+        const saved = await d.sessionService.saveMessage(sessionId, 'USER', content, null, null, null, 0, null, metadata ?? null);
+        return saved.id;
+      },
       updatePhase: async (sessionId: number, phase: any) => { await d.sessionService.updatePhase(sessionId, phase); },
       cleanupIncompleteTail: async (sessionId: number) => d.sessionService.cleanupIncompleteTail(sessionId),
       getPhase: async (sessionId: number) => (await d.sessionService.getSession(sessionId))?.phase ?? null,
       getLastRuntimeUserId: async (sessionId: number) =>
         (await d.sessionService.getSession(sessionId))?.lastRuntimeUserId ?? null,
-      getLatestAssistantReplyWithId: async (sessionId: number) => {
-        const messages = await d.sessionService.getMessages(sessionId);
-        let messageId: number | null = null;
-        for (let i = messages.length - 1; i >= 0; i--) {
-          if (messages[i].role === 'ASSISTANT') {
-            messageId = messages[i].id ?? null;
-            break;
-          }
-        }
-        return { text: channelAssistantReply(messages, '抱歉，暂时无法生成回复。'), messageId };
-      },
+      getLatestAssistantReplyWithId: (sessionId: number) =>
+        d.sessionService.getLatestAssistantReplyWithId(sessionId, '抱歉，暂时无法生成回复。'),
       getMessages: async (sessionId: number) => d.sessionService.getMessages(sessionId),
     },
     p2pSessionControl: {
@@ -457,6 +482,11 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
         drainNextIfPending: (id: number) => feishuInboundHandler.drainNextIfPending(id),
       });
     },
+    // 旧卡防护（方案 2026-12-19）：活跃映射查询，取消/重试回调先核对卡归属。
+    findActiveCard: async (sessionId: number) => {
+      const row = await feishuProgressCardRepo.findBySessionId(sessionId).catch(() => null);
+      return row?.cardMessageId ?? null;
+    },
     toggleDislike: async (sessionId: number, cardMessageId: string | null) => {
       const session = await d.sessionService.getSession(sessionId).catch(() => null);
       if (session == null) return null;
@@ -598,6 +628,22 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
   const httpToolStatsStore = new AdminAnalyticsDbStore(db);
   const mcpValidator = new McpServerValidatorImpl(d.mcpServerLookup);
 
+  // 触发任务通道进度卡（方案 2026-12-19）：账本服务 + 双通道 adapter 在此装配。
+  // 兜底发送回调与目标重算由 create-app 晚绑定注入（pusher 在两域装配完成后才齐备）。
+  const channelRunProgress = new ChannelRunProgressService(db, null, { recoverIntervalMs: 60_000 });
+  const feishuRunProgressAdapter = new FeishuRunProgressAdapter({
+    db,
+    getFeishuClient,
+    feishuMessageService,
+    createPatchedProgress,
+    upsertProgressCard: (row) => feishuProgressCardRepo.upsert(row),
+    deleteProgressCard: (sessionId) => feishuProgressCardRepo.deleteBySessionId(sessionId),
+    sessionDetailUrl: resolveFeishuSessionDetailUrl,
+  });
+  const dingtalkRunProgressAdapter = dingtalk.createRunProgressAdapter(db);
+  channelRunProgress.registerAdapter(feishuRunProgressAdapter);
+  if (dingtalkRunProgressAdapter != null) channelRunProgress.registerAdapter(dingtalkRunProgressAdapter);
+
   return {
     feishuInboundHandler,
     feishuInboundProcessor,
@@ -607,6 +653,7 @@ export function assembleFeishuHandler(deps: FeishuHandlerDeps): FeishuHandlerRes
     feishuTaskQueue,
     feishuProgressCardRepo,
     createFeishuRecoveryProgress,
+    channelRunProgress,
     analyticsService,
     statisticsService,
     adminAnalytics,

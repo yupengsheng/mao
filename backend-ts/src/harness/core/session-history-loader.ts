@@ -179,7 +179,7 @@ function isBackgroundCompletionCard(message: Message): boolean {
   }
 }
 
-function parseToolCallsJson(json: string): ToolCall[] {
+export function parseToolCallsJson(json: string): ToolCall[] {
   try {
     const parsed = JSON.parse(json) as unknown;
     return Array.isArray(parsed) ? parsed as ToolCall[] : [];

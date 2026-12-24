@@ -124,6 +124,8 @@ export interface ScheduleSessionService {
   updateModelId?(sessionId: number, modelId: number): Promise<void>;
   saveMessage(sessionId: number, role: string, content: unknown, a: null, b: null, c: null, d: number, e: null): Promise<Message>;
   getMessages(sessionId: number): Promise<Message[]>;
+  /** 最近一条 ASSISTANT 回复文本（单条查询；未提供时回落 getMessages）。 */
+  getLatestAssistantReply?(sessionId: number, fallback: string): Promise<string>;
 }
 
 export interface ScheduleMessageQueueService {
@@ -162,6 +164,8 @@ export type ScheduledLiveExecution = (
   externalEvent?: { scope: string; id: string } | null,
   /** 触发方必须在调用 Harness 前把门禁返回的 handle 原样透传。 */
   lease?: LeaseHandle | null,
+  /** 触发进度卡元数据（方案 2026-12-19 §4.1）：SCHEDULED 时传任务 id，触发卡据此展示来源名。 */
+  triggerMeta?: { kind: 'SCHEDULED' | 'SIGNAL'; refId: number | null } | null,
 ) => Promise<void>;
 
 /** Push the final assistant result to a Feishu channel session (no-op for non-Feishu sessions). */
@@ -207,6 +211,10 @@ export interface CronPreview {
   valid: boolean;
   /** 是否一次性任务（按 cron 形态判定，与创建/更新时的判定同源）。 */
   oneShot: boolean;
+  /**
+   * 未来触发时间列表（北京时间）。一次性形态只含 1 条：开关开启时任务触发一次即完结，
+   * 后续年份的触发点对任务永不发生，多列只会让人误以为会触发多次。
+   */
   nextFireTimes: string[];
   message: string | null;
 }
@@ -312,7 +320,8 @@ export function buildCronPreview(cronExpression: string, count: number = PREVIEW
   const oneShot = isOneShotCron(normalized);
   try {
     const cron = new Cron(normalized, { ...CRON_OPTIONS });
-    const runs = cron.nextRuns(clampPreviewCount(count));
+    // 一次性形态只算 1 个触发点：开关开启时任务触发一次即完结，多列只是理论触发点
+    const runs = cron.nextRuns(oneShot ? 1 : clampPreviewCount(count));
     if (runs.length === 0) {
       return { valid: false, oneShot, nextFireTimes: [], message: '该表达式没有可计算的下次触发时间' };
     }
@@ -492,6 +501,17 @@ export class ScheduledTaskService {
     this.dingtalkResultPusher = pusher;
   }
 
+  /**
+   * 触发进度卡结果推送去重闸门（方案 2026-12-19 §5.2）：装配层注入 ChannelRunProgressService
+   * 的 claimFinalFallbackBySession。skip/defer/sent/released（卡片已呈现结果、终态收口进行中、
+   * 或目标漂移）跳过推送；passthrough（无账本行）按原路径发送。
+   */
+  setProgressResultDeduper(deduper: ((sessionId: number, channel: 'feishu' | 'dingtalk') => Promise<'skip' | 'sent' | 'defer' | 'passthrough' | 'released'>) | null): void {
+    this.progressResultDeduper = deduper;
+  }
+
+  private progressResultDeduper: ((sessionId: number, channel: 'feishu' | 'dingtalk') => Promise<'skip' | 'sent' | 'defer' | 'passthrough' | 'released'>) | null = null;
+
   setSessionBusyCheck(isSessionBusy: ((sessionId: number) => boolean) | null): void {
     this.isSessionBusy = isSessionBusy;
   }
@@ -665,6 +685,11 @@ export class ScheduledTaskService {
 
   getById(taskId: number): Promise<ScheduledTask | null> {
     return this.store.selectById(taskId);
+  }
+
+  /** 带归属校验的详情查询：任务不存在或非本人任务均抛错（get_scheduled_task 工具用）。 */
+  async getTaskForUser(taskId: number, userId: number): Promise<ScheduledTask> {
+    return this.getTaskOwnedByUser(taskId, userId);
   }
 
   async listRuns(taskId: number, userId: number, limit: number, opts?: { allowNonOwner?: boolean }): Promise<ScheduledTaskRun[]> {
@@ -920,6 +945,7 @@ export class ScheduledTaskService {
                 await this.liveExecution(
                   session, userId, executionId, savedMessage, executionStartedAt, task.id ?? null,
                   'SCHEDULED', null, lease,
+                  { kind: 'SCHEDULED', refId: task.id ?? null },
                 );
                 // liveExecution（runExecution）内部 catch 吞掉失败/取消并落终态后正常返回，
                 // 必须回读会话真实终态：FAILED/CANCELLED 时不得标 COMPLETED，
@@ -1234,6 +1260,14 @@ export class ScheduledTaskService {
     await this.store.updateById({ id: task.id, lastExecutionStatus: status });
   }
 
+  /** 最近一条 ASSISTANT 回复文本：优先单条查询（长会话不再全量加载），端口未提供时回落 getMessages。 */
+  private async latestAssistantReplyText(sessionId: number, fallback: string): Promise<string> {
+    if (this.sessionService.getLatestAssistantReply != null) {
+      return this.sessionService.getLatestAssistantReply(sessionId, fallback);
+    }
+    return channelAssistantReply(await this.sessionService.getMessages(sessionId), fallback);
+  }
+
   private async sendWeixinReplyIfApplicable(sessionId: number, userId: number): Promise<void> {
     // reply 提升到 try 外：catch 里也要把它降级推到 webhook。
     let reply: string | null = null;
@@ -1246,9 +1280,8 @@ export class ScheduledTaskService {
       if (account == null || !account.accountId) {
         return;
       }
-      const messages = await this.sessionService.getMessages(sessionId);
-      // 渠道不渲染来源区，[^n^] 标记原样推送会像没渲染干净的模板变量（与微信入口同口径）
-      reply = channelAssistantReply(messages, '抱歉，暂时无法生成回复。');
+      // 渠道不渲染来源区，[^n^] 标记在 getLatestAssistantReply 内统一剥掉；单条查询，不加载整个会话
+      reply = await this.latestAssistantReplyText(sessionId, '抱歉，暂时无法生成回复。');
       if (!reply || reply.trim() === '') {
         return;
       }
@@ -1334,16 +1367,27 @@ export class ScheduledTaskService {
   /**
    * 渠道不渲染来源区，[^n^] 标记原样推送会像没渲染干净的模板变量。
    * 推送失败只记日志，不影响任务终态。
+   * 触发卡去重（方案 §5.2）：skip/defer（卡片已呈现结果或终态收口进行中）跳过推送；
+   * released（兜底目标漂移）也不推，防结果改投；其余（passthrough/sent 失败回退）按原路径。
    */
   private async pushChannelResult(
     sessionId: number,
     pusher: ((sessionId: number, text: string) => Promise<void>) | null,
     channel: string,
+    bypassProgressDedup = false,
   ): Promise<void> {
     if (pusher == null) return;
+    if (!bypassProgressDedup && this.progressResultDeduper != null && (channel === 'Feishu' || channel === 'DingTalk')) {
+      try {
+        const verdict = await this.progressResultDeduper(sessionId, channel === 'Feishu' ? 'feishu' : 'dingtalk');
+        if (verdict === 'skip' || verdict === 'defer' || verdict === 'sent' || verdict === 'released') return;
+      } catch (e) {
+        // 去重闸门异常按原路径推送（闸门缺失不能吞掉结果），只告警。
+        console.warn(`触发进度卡结果去重判定失败, sessionId=${sessionId} channel=${channel}: ${errorText(e)}`);
+      }
+    }
     try {
-      const messages = await this.sessionService.getMessages(sessionId);
-      const reply = channelAssistantReply(messages, '抱歉，暂时无法生成回复。');
+      const reply = await this.latestAssistantReplyText(sessionId, '抱歉，暂时无法生成回复。');
       if (!reply || reply.trim() === '') return;
       await pusher(sessionId, reply);
     } catch (e) {
@@ -1352,12 +1396,22 @@ export class ScheduledTaskService {
   }
 
   /**
-   * 会话终态后把最终 ASSISTANT 回复推到原渠道会话（无渠道卡片映射时的降级推送）：
-   * 复用定时任务的结果回流链路，非本渠道会话空转。推送失败仅在内部记日志。
+   * 会话终态后把最终 ASSISTANT 回复推回原渠道会话（无渠道卡片映射时的降级推送，
+   * 技术方案 2026-11-06 §4.8）：复用定时任务的结果回流链路。飞书、钉钉各自的
+   * pusher 对非本渠道会话直接返回。推送失败仅记日志，调用方无需处理。
+   * 本出口自带触发卡去重闸门；进度卡服务的兜底回调（FALLBACK_REQUIRED 恢复扫描）
+   * 应改走 {@link pushFinalReplyIfApplicableBypassingProgressDedup}，否则会被本闸门
+   * 的 FALLBACK_SENDING defer 状态自我拦截、结果静默丢失（评审 P0-1）。
    */
   async pushFinalReplyIfApplicable(sessionId: number): Promise<void> {
     await this.sendFeishuReplyIfApplicable(sessionId);
     await this.sendDingtalkReplyIfApplicable(sessionId);
+  }
+
+  /** 跳过触发卡去重闸门的最终推送：仅限进度卡服务自身的兜底发送回调调用。 */
+  async pushFinalReplyIfApplicableBypassingProgressDedup(sessionId: number): Promise<void> {
+    await this.pushChannelResult(sessionId, this.feishuResultPusher, 'Feishu', true);
+    await this.pushChannelResult(sessionId, this.dingtalkResultPusher, 'DingTalk', true);
   }
 
   /**

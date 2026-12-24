@@ -138,8 +138,9 @@ export function createSessionListModule(ctx: {
    * 标准分组列表的整体重建代次：fetchSessions **重建真正落地**时 +1（请求失败不重建、
    * 代次不动）。「展开更多」是分页追加，其 offset 以发起时刻的组 loadedCount 为准——
    * 只要期间发生过一次重建（无论重建是在它发起前已在飞、还是发起后才开始），该 offset
-   * 一律过期，响应到达时比对代次不符即整条丢弃，不并入、不覆盖组元数据。改过滤词、
-   * 手动刷新、恢复归档都会重建；请求失败不重建，在飞的合法分页不受影响。
+   * 一律过期，响应到达时比对代次不符即整条丢弃，不并入、不覆盖组元数据。手动刷新、
+   * 恢复归档都会重建；请求失败不重建，在飞的合法分页不受影响。列表过滤不在此列：
+   * 命中结果不进标准投影（只进过滤旁路表，见 ensureFilterEntities），不重建、不动代次。
    * 与之互补：归档 / 删除 / 新建走 bumpGroupMetaForSession 增量改 loadedCount（不重建、
    * 不动代次），由 loadMoreInGroup 响应回来时复核该组 loadedCount 是否变过一并兜底。
    */
@@ -203,7 +204,7 @@ export function createSessionListModule(ctx: {
     // offset 必须以「服务端该分组已返回条数」为准，不能从本地投影反推：
     // 深链注入（updateSession）会把预览外的会话 unshift 进投影，使 offset 偏大漏会话。
     const offset = meta?.loadedCount ?? 0
-    // 请求发起时的重建代次：期间发生过 fetchSessions（改过滤词 / 手动刷新 / 恢复归档）
+    // 请求发起时的重建代次：期间发生过 fetchSessions（手动刷新 / 恢复归档）
     // 则本响应过期，整条丢弃，不并入、不覆盖组元数据
     const epoch = standardListEpoch
     // 请求发起时该分组的已加载窗口条数：归档 / 删除 / 新建走 bumpGroupMetaForSession
@@ -338,8 +339,27 @@ export function createSessionListModule(ctx: {
       ...(signals.treeUnread != null ? { treeUnread: signals.treeUnread } : {}),
       ...(signals.treeRunning != null ? { treeRunning: signals.treeRunning } : {}),
       ...(signals.treeFailed != null ? { treeFailed: signals.treeFailed } : {}),
+      // 树聚合归零是权威信号：树内已无待审批/待回答，实体自身的 VO 计数一并清零
+      // （覆盖回答在别端完成 / 断线期间处理导致自身字段残留、角标不熄的情况）。
+      ...(signals.treePendingApprovalCount === 0 && entity.pendingApprovalCount ? { pendingApprovalCount: 0 } : {}),
+      ...(signals.treePendingQuestionCount === 0 && entity.pendingQuestionCount ? { pendingQuestionCount: 0 } : {}),
     })
     reconcileSideTaskPendingCounts(sid, signals.treePendingApprovalCount, signals.treePendingQuestionCount)
+  }
+
+  /** 实时待处理计数回写会话实体自身字段（pendingApprovalCount / pendingQuestionCount）。
+   *  只更新已存在的实体：子会话 / 未加载会话不凭空造出主会话行。
+   *  该字段有两个写入源（实时事件计数 / 服务端 VO 列表快照），实时侧可能短暂低于 VO
+   *  （事件漏收）；订阅/重连会重放 pending，列表刷新也会以树聚合归零信号纠正。 */
+  function syncSessionPendingCount(
+    sessionId: string,
+    field: 'pendingApprovalCount' | 'pendingQuestionCount',
+    count: number,
+  ) {
+    const sid = String(sessionId)
+    const entity = sessionEntities.value.get(sid)
+    if (!entity || entity[field] === count) return
+    upsertSessionEntity({ ...entity, [field]: count })
   }
 
   function isArchiving(id: string): boolean {
@@ -658,6 +678,25 @@ export function createSessionListModule(ctx: {
     }
   }
 
+  function updateSessionPhase(id: string, phase: TaskPhase, startedAt?: string) {
+    const sid = String(id)
+    getCtxSessionPhases().value.set(sid, phase)
+    const existing = sessionEntities.value.get(sid)
+    // 重试 / 新一轮从上一轮失败进入执行中：上一轮终态下发的 treeFailed 先清掉，
+    // 否则侧栏「已失败」优先级高于「执行中」，会一直显示残留失败直到下一次终态。
+    // 主会话的 send / retry 两条入口后端都会重发 session_tree_status 按当前相位重算
+    // （子树确有失败会再置回 true）；其它入口（IM / OpenAPI 等）不重发，按「主会话在跑
+    // 就先显示执行中」口径，待下一次终态发布纠正。
+    const clearStaleTreeFailed = (phase === 'RUNNING' || phase === 'RESUMING')
+      && existing?.phase === 'FAILED' && !!existing.treeFailed
+    updateSession(id, {
+      phase,
+      running: ACTIVE_PHASES.has(phase),
+      ...(startedAt ? { startedAt } : {}),
+      ...(clearStaleTreeFailed ? { treeFailed: false } : {}),
+    })
+  }
+
   /**
    * 只登记实时相位，不落主会话实体。
    * 子代理会话只存在于 subagentCache（右侧子代理列表 / 子代理 Tab），把它的相位写进
@@ -666,15 +705,6 @@ export function createSessionListModule(ctx: {
    */
   function markSessionPhaseOnly(id: string, phase: TaskPhase) {
     getCtxSessionPhases().value.set(String(id), phase)
-  }
-
-  function updateSessionPhase(id: string, phase: TaskPhase, startedAt?: string) {
-    getCtxSessionPhases().value.set(String(id), phase)
-    updateSession(id, {
-      phase,
-      running: ACTIVE_PHASES.has(phase),
-      ...(startedAt ? { startedAt } : {})
-    })
   }
 
   /**
@@ -929,6 +959,7 @@ export function createSessionListModule(ctx: {
     upsertSessionEntity,
     getSessionEntity,
     updateSessionTreeSignals,
+    syncSessionPendingCount,
     isArchiving,
     isDeleting,
     archiveSession,

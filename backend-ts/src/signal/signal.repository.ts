@@ -1,6 +1,7 @@
 import type { Db } from '../db/db.js';
 import { formatDateTime } from '../common/json.js';
 import { camelToSnake } from '../common/case.js';
+import { clipByCodePoints } from '../common/utf8.js';
 import type { SignalWatcher, SignalWatcherCheck } from './types.js';
 
 /** DATETIME 列写入格式化（MySQL DATETIME 无时区，库内统一本地格式）。 */
@@ -39,6 +40,8 @@ export class MysqlSignalWatcherRepository {
       triggerMode: watcher.triggerMode,
       reuseSessionId: watcher.reuseSessionId,
       specifiedSessionId: watcher.specifiedSessionId,
+      busyMode: watcher.busyMode,
+      autoPauseThreshold: watcher.autoPauseThreshold,
     });
   }
 
@@ -136,6 +139,8 @@ export class MysqlSignalWatcherRepository {
     if (patch.triggerMode !== undefined) row.triggerMode = patch.triggerMode;
     if (patch.reuseSessionId !== undefined) row.reuseSessionId = patch.reuseSessionId;
     if (patch.specifiedSessionId !== undefined) row.specifiedSessionId = patch.specifiedSessionId;
+    if (patch.busyMode !== undefined) row.busyMode = patch.busyMode;
+    if (patch.autoPauseThreshold !== undefined) row.autoPauseThreshold = patch.autoPauseThreshold;
     const keys = Object.keys(row);
     if (keys.length === 0) return Promise.resolve(false);
     return this.updateByIds(id, userId, row);
@@ -194,39 +199,56 @@ export class MysqlSignalWatcherRepository {
        * 触发失败路径必须传 false——随后还会 recordFailure +1，先清零会让连败永远停在 1。
        */
       resetFailures?: boolean;
+      /**
+       * 基线 CAS（BUG-15）：传本次轮询开头的快照 hash（可为 null）。
+       * 探针在途期间用户编辑判定字段会重置基线（hash 置 null），此时库内值已不等于快照，
+       * UPDATE 影响 0 行 → 放弃回写，等下一轮按新配置重建，而不是用旧配置的哈希覆盖重置结果。
+       * 不传该键的调用方行为不变。
+       */
+      expectedLastValueHash?: string | null;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const changes: string[] = [];
     const params: unknown[] = [
       patch.lastValueHash,
-      patch.lastValueSnippet == null ? null : patch.lastValueSnippet.slice(0, 1024),
+      patch.lastValueSnippet == null ? null : clipByCodePoints(patch.lastValueSnippet, 1024),
       patch.lastChangedAt,
       ts(Date.now()),
       patch.resetFailures === false ? 0 : 1,
       patch.consecutiveFailures,
     ];
-    // 带了键才参与 SET：不带键的老调用方行为逐字不变。
+    // 带了键才参与 SET：不带键的老调用方行为逐字不变。触发失败路径也传了这组键，
+    // watcher 行就是「上次变化」了（本轮 markChanged 已生效），列表卡读到最新变化对。
     if ('lastChangeOldSnippet' in patch) {
       changes.push('last_change_old_snippet = ?');
-      params.push(patch.lastChangeOldSnippet == null ? null : patch.lastChangeOldSnippet.slice(0, 1024));
+      params.push(patch.lastChangeOldSnippet == null ? null : clipByCodePoints(patch.lastChangeOldSnippet, 1024));
     }
     if ('lastChangeNewSnippet' in patch) {
       changes.push('last_change_new_snippet = ?');
-      params.push(patch.lastChangeNewSnippet == null ? null : patch.lastChangeNewSnippet.slice(0, 1024));
+      params.push(patch.lastChangeNewSnippet == null ? null : clipByCodePoints(patch.lastChangeNewSnippet, 1024));
     }
     params.push(id);
-    await this.db.execute(
+    // NULL 安全比较（<=>）：首轮建基线时快照 hash 为 null，库里也必须是 null 才允许回写。
+    const baselineCas = 'expectedLastValueHash' in patch ? ' AND (last_value_hash <=> ?)' : '';
+    if (baselineCas) {
+      params.push(patch.expectedLastValueHash ?? null);
+    }
+    const result = await this.db.execute(
       `UPDATE signal_watcher
        SET last_value_hash = ?, last_value_snippet = ?, last_changed_at = ?, last_checked_at = ?,
            consecutive_failures = IF(? = 0, consecutive_failures, IF(consecutive_failures = ?, 0, consecutive_failures))${changes.length > 0 ? `, ${changes.join(', ')}` : ''}
-       WHERE id = ?`,
+       WHERE id = ?${baselineCas}`,
       params,
     );
+    // false = 在途期间基线已被重置（或行已删）：调用方无需补写，下一轮按新配置重建基线。
+    return result.affectedRows > 0;
   }
 
   /**
-   * 基础设施失败（容器不可用等）只推进 last_checked_at：不计连败、不停用，
+   * 基础设施失败（容器未就绪 / 容器不可用 / 版本待升级 / 通道超时）只推进 last_checked_at，
+   * 不改 consecutive_failures、哈希和状态：这类失败不是脚本本身的问题，不计连败、不停用，
    * 避免一次运行环境抖动把用户的哨兵直接推入退避甚至停用。
+   * 写成当前时刻后，到期条件至少再隔一个 interval_minutes，避免 30 秒扫描打满 Docker。
    */
   async touchChecked(id: number): Promise<boolean> {
     const result = await this.db.execute(
@@ -237,14 +259,18 @@ export class MysqlSignalWatcherRepository {
   }
 
   /**
-   * 失败累加 + 退避推进 + 达阈值自动停用（单条条件更新）。
+   * 失败累加 + 退避推进 + 达阈值自动停用（单条条件更新，V248 库内阈值）。
    * 退避分钟数 = interval_minutes * min(2^failures, 32)，由调用方算好传入。
    *
-   * 停用判定必须用「累加后的当前值」：MySQL 的 SET 从左到右求值，第一个赋值
-   * 已把 consecutive_failures 加成新值，因此这里直接与阈值比即可。
-   * 若写成 `consecutive_failures + 1 >= ?`，等于多算一次，实际第 4 次失败就停用（BUG-I）。
+   * 阈值直接与库内 `auto_pause_threshold` 列比较（不用探针开始前的旧快照）：
+   * MySQL 的 SET 从左到右求值，第一个赋值已把 consecutive_failures 加成新值，
+   * 因此判断用加成后的值即可——若写成 `consecutive_failures + 1 >= ...`，等于多算
+   * 一次，实际第 4 次失败就停用（BUG-I）。
+   * `auto_pause_threshold IS NULL` 时 IF 恒取原值，永不自动停用。
+   * WHERE status='ACTIVE' 保证返回行此前一定是活动状态：返回行 status='DISABLED'
+   * 即本次失败的停用转换（唯一触发点）；行被删或已非 ACTIVE 返回 null。
    */
-  async recordFailure(id: number, backoffMinutes: number, threshold: number): Promise<SignalWatcher | null> {
+  async recordFailure(id: number, backoffMinutes: number): Promise<SignalWatcher | null> {
     // 与 markChecked 的成功路径同源：退避时刻用 Node 时钟算好再传库，避免 DB 会话时区
     // 与应用时区不一致时（DATE_ADD(NOW())）导致退避整体漂移。
     const backoffUntil = ts(Date.now() + backoffMinutes * 60_000);
@@ -252,9 +278,10 @@ export class MysqlSignalWatcherRepository {
       `UPDATE signal_watcher
        SET consecutive_failures = consecutive_failures + 1,
            last_checked_at = ?,
-           status = IF(consecutive_failures >= ?, 'DISABLED', status)
+           status = IF(auto_pause_threshold IS NOT NULL AND consecutive_failures >= auto_pause_threshold,
+                       'DISABLED', status)
        WHERE id = ? AND status = 'ACTIVE'`,
-      [backoffUntil, threshold, id],
+      [backoffUntil, id],
     );
     if (result.affectedRows !== 1) return null;
     return this.findById(id);

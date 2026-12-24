@@ -374,3 +374,29 @@ mao session promote-side-task --id 15 --json
 - **JSONL 导出**：属主 `GET /v1/sessions/:id/export/jsonl` 下载 `.jsonl`。首行是 `session_export` 元信息头（会话标题、Agent、导出时间、消息数、文件变更汇总），其后每行一条原始消息，字段与压缩归档 `compaction-NNN.jsonl` 一致（`id`/`role`/`content`/`toolCallId`/`toolCalls`/`metadata`/`tokenCount`/`modelId`/`createdAt`，另按 `messageId` 附 `fileChanges` 摘要），不含 `thinkingContent`，内联图片 base64 替换为占位符。边路任务只含自身消息。正文超过 5MB 时返回 413，改用分享链接。
 - **历史附件按需下载**：用户端消息列表默认 compact，服务端剥离 `metadata.attachments[].data_uri` 内联 base64，改在同位置注入属主接口 `GET /v1/sessions/:id/messages/:messageId/attachments/:index` 的相对 `downloadUrl`；桌面端用它拼 apiBase 与 query `token` 后交给 `<img>`（与 workspace-download 同通道）。属主校验、`Cache-Control: private, max-age=86400`，字节始终保留在 DB。
 - **匿名链接（默认关闭）**：管理后台「分享」开关 `share.tokenLinksEnabled`。开启后创建时可带 `publicLink` 与 `expiresInDays`，免登录访问 `GET /v1/share/public/:token`；关闭或过期统一 404。
+
+## 未 CLI 封装的会话接口（REST，登录态 + 属主）
+
+以下端点桌面端 / 管理后台在用，CLI 暂不封装：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/v1/sessions/local-workspaces` | LOCAL 模式本地工作区候选 |
+| GET | `/v1/sessions/filter` | 左侧任务列表过滤：`?keyword=&groupKey=`。标题 / 摘要或用户消息正文命中即返回（含已归档的主会话，按最近活跃倒序），附每个会话的匹配信息（是否标题命中、正文命中的一行摘要）与 `partial`（正文没扫完）、`scannedSessions`。传 `groupKey` 只搜该工作区且不限时间；不传搜全部工作区，正文只看最近 N 天内活跃的会话（N = `session.searchMaxDays`） |
+| GET | `/v1/sessions/search-limits` | 会话搜索阈值里客户端用得到的两项 `{ maxDays, scanSessions }`（系统设置「会话搜索」现值） |
+| PUT | `/v1/sessions/:id/source` | Embed SDK 惰性接管（仅允许 `embed`） |
+| GET | `/v1/sessions/:id/compaction` | 上下文压缩摘要读取 |
+| GET | `/v1/sessions/:id/fork-preview` | 分叉预览 |
+| GET | `/v1/sessions/:id/messages/:messageId/attachments/:index` | 历史消息附件字节按需下载。用户端消息列表默认 compact：剥离 `metadata.attachments[].data_uri` 内联 base64，改在同位置注入本端点 `downloadUrl`；支持 `?token=` query 供 `<img>`（与 workspace-download 同通道），属主校验、`Cache-Control: private, max-age=86400` |
+| GET | `/v1/sessions/:id/activities` | 活动流 |
+| GET | `/v1/sessions/:id/trace` | 运行轨迹汇总 |
+| GET | `/v1/sessions/:id/trace/records/tool/:toolCallId` | 轨迹-工具记录 |
+| GET | `/v1/sessions/:id/trace/records/call/:llmCallId` | 轨迹-模型调用记录 |
+| GET | `/v1/sessions/:id/trace/records/message/:messageId` | 轨迹-消息记录 |
+| GET | `/v1/sessions/:id/queue` | 消息队列只读列表（写操作仍明确不提供） |
+| GET | `/v1/sessions/:id/inbound-queue` | 飞书入站排队只读列表 |
+| DELETE | `/v1/sessions/:id/inbound-queue/:queueId` | 取消入站排队（写操作，有意不覆盖） |
+| POST/GET | `/v1/sessions/:sessionId/terminals` | 创建 / 列出云端终端 |
+| DELETE | `/v1/sessions/:sessionId/terminals/:terminalId` | 关闭终端 |
+
+终端配置键见 [settings.md](settings.md)；终端互操作走 WebSocket `/ws/terminal`，不属于 REST CLI 范围。

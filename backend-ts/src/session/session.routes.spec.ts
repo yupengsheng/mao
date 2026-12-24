@@ -60,6 +60,10 @@ describe('session and admin routes', () => {
       listSessionsByFilter: vi.fn(async () => ({ items: [session({ source: 'embed' })], total: 1, offset: 0, limit: 20, hasMore: false })),
       markSessionSource: vi.fn(async () => session({ source: 'embed' })),
       searchMessages: vi.fn(async () => ({ items: [], truncated: false })),
+      filterSessions: vi.fn(async () => ({ ids: [], matches: new Map(), partial: false, scannedSessions: 0 })),
+      listSessionsByIds: vi.fn(async () => []),
+      listFocusCandidates: vi.fn(async () => []),
+      getSearchLimits: vi.fn(async () => ({ maxDays: 90, scanSessions: 500, timeoutMs: 1500, concurrencyPerUser: 3, concurrencyGlobal: 5 })),
       listSessionsForDashboard: vi.fn(async () => ({ running: [], recent: [] })),
       listSideTaskSessions: vi.fn(async () => []),
       listDescendantSideTaskSessions: vi.fn(async () => []),
@@ -882,6 +886,95 @@ describe('session and admin routes', () => {
     })).body);
     expect(local.code).toBe(0);
     expect(vi.mocked(sessionService.createSession).mock.calls[1][4]).toBe('/Users/someone/project');
+    await fastify.close();
+  });
+
+  it('GET /sessions/search-limits returns only the day cap and the scan cap', async () => {
+    const { fastify, sessionService } = await app();
+    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/search-limits' });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.code).toBe(0);
+    // 超时与并发是服务端内部参数，不透给客户端
+    expect(body.data).toEqual({ maxDays: 90, scanSessions: 500 });
+    expect(sessionService.getSearchLimits).toHaveBeenCalledTimes(1);
+    await fastify.close();
+  });
+
+  it('GET /sessions/filter forwards keyword/groupKey and returns enriched rows with per-session matches', async () => {
+    const { fastify, sessionService } = await app();
+    vi.mocked(sessionService.filterSessions).mockResolvedValueOnce({
+      ids: [1, 2, 99],
+      matches: new Map([
+        [1, { titleHit: true, snippet: null }],
+        [2, { titleHit: false, snippet: '正文命中' }],
+        [99, { titleHit: true, snippet: null }],
+      ]),
+      partial: true,
+      scannedSessions: 40,
+    });
+    // 99 在两次查询之间被删除：取整行时不在，结果与 matches 里都不出现
+    vi.mocked(sessionService.listSessionsByIds).mockImplementation(async (ids: number[]) =>
+      ids.filter((id) => id !== 99).map((id) => session({ id, title: `t${id}` })));
+    const res = await fastify.inject({
+      method: 'GET',
+      url: '/v1/sessions/filter?keyword=%E7%99%BB%E5%BD%95&groupKey=LOCAL%3A%2Ftmp%2Fx',
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.code).toBe(0);
+    expect(vi.mocked(sessionService.filterSessions).mock.calls[0]).toEqual([7, '登录', 'LOCAL:/tmp/x']);
+    expect(body.data.items.map((s: { id: number }) => s.id)).toEqual([1, 2]);
+    expect(body.data.items[0].title).toBe('t1');
+    // 与列表接口同一套富化：Agent 名称等照常带上
+    expect(body.data.items[1].agentName).toBe('Coder');
+    // 响应经 toJacksonJson（同 Jackson 默认口径）序列化：值为 null 的 snippet 字段不出现
+    expect(body.data.matches).toEqual({
+      '1': { titleHit: true },
+      '2': { titleHit: false, snippet: '正文命中' },
+    });
+    expect(body.data.partial).toBe(true);
+    expect(body.data.scannedSessions).toBe(40);
+    await fastify.close();
+  });
+
+  it('GET /sessions/filter without groupKey searches all workspaces and skips loading rows when nothing matches', async () => {
+    const { fastify, sessionService } = await app();
+    vi.mocked(sessionService.filterSessions).mockResolvedValueOnce({ ids: [], matches: new Map(), partial: false, scannedSessions: 0 });
+    const res = await fastify.inject({ method: 'GET', url: '/v1/sessions/filter?keyword=x' });
+    const body = JSON.parse(res.body);
+    expect(body.code).toBe(0);
+    expect(vi.mocked(sessionService.filterSessions).mock.calls[0]).toEqual([7, 'x', undefined]);
+    expect(body.data).toEqual({ items: [], matches: {}, partial: false, scannedSessions: 0 });
+    expect(sessionService.listSessionsByIds).not.toHaveBeenCalled();
+    await fastify.close();
+  });
+
+  it('serves focus buckets with paged done list', async () => {
+    const { fastify, sessionService } = await app();
+    vi.mocked(sessionService.listFocusCandidates).mockResolvedValue([
+      { id: 1, phase: 'RUNNING', unread: 0, lastActivityAt: null, updatedAt: '2026-12-01 10:00:00', createdAt: '2026-12-01 09:00:00' },
+      { id: 2, phase: 'COMPLETED', unread: 0, lastActivityAt: null, updatedAt: '2026-12-02 10:00:00', createdAt: '2026-12-02 09:00:00' },
+      { id: 3, phase: 'COMPLETED', unread: 0, lastActivityAt: null, updatedAt: '2026-12-03 10:00:00', createdAt: '2026-12-03 09:00:00' },
+    ] as never);
+    vi.mocked(sessionService.listSessionsByIds).mockImplementation(async (ids: number[]) => ids.map((id) => session({
+      id,
+      phase: id === 1 ? 'RUNNING' : 'COMPLETED',
+      updatedAt: `2026-12-0${id} 10:00:00`,
+    })));
+
+    const first = JSON.parse((await fastify.inject({ method: 'GET', url: '/v1/sessions/focus?doneOffset=0&doneLimit=1' })).body);
+    expect(first.code).toBe(0);
+    expect(first.data.active.map((s: { id: number }) => s.id)).toEqual([1]);
+    expect(first.data.done.items.map((s: { id: number }) => s.id)).toEqual([3]);
+    expect(first.data.done.total).toBe(2);
+    expect(first.data.done.hasMore).toBe(true);
+    // 只按「非已完成 + 本页已完成」取整行，不富化全量历史任务
+    expect(vi.mocked(sessionService.listSessionsByIds).mock.calls[0][0].sort()).toEqual([1, 3]);
+
+    const second = JSON.parse((await fastify.inject({ method: 'GET', url: '/v1/sessions/focus?doneOffset=1&doneLimit=1' })).body);
+    expect(second.data.done.items.map((s: { id: number }) => s.id)).toEqual([2]);
+    expect(second.data.done.hasMore).toBe(false);
     await fastify.close();
   });
 

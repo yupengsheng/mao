@@ -11,7 +11,20 @@ import type {
   ActivityService,
 } from '../deps.js';
 import type { AgentEventListener } from './agent-event-listener.js';
-import { AgentLoop, type MessagePersistenceCallback, type ToolMessageSave } from './agent-loop.js';
+import { AgentLoop, type MessagePersistenceCallback, type ToolMessageSave, cancelPlaceholderText } from './agent-loop.js';
+import { PRIVATE_SUBAGENT_RESULT } from './subagent-history.js';
+
+/**
+ * 恢复续跑中断告知文案（技术方案 2026-12-19 §4.2-4）：条件式表述（不断言「是服务中断」），
+ * 因为接入点 runRecovery 同时收口批量失败恢复（管理员手动重试）与子代理父会话恢复。
+ */
+export const INTERRUPT_RESUME_NOTICE = [
+  '系统提示：本次执行是一次恢复续跑，此前同一任务可能经历过执行中断（服务重启、排空或失败后重试）。',
+  '历史中若出现「没有对应输出」的工具调用占位，说明该调用在结果保存前被打断，实际执行状态未知；',
+  '此前发起的 shell 会话与后台任务均已失效，无法续读其输出。',
+  '对重启服务、部署、发送消息、写入数据等非幂等操作，必须先核实当前实际状态',
+  '（进程是否已在运行、数据是否已写入、消息是否已发出），再决定是否重试；禁止仅凭任务目标直接重发。',
+].join('');
 import type { Db } from '../../db/db.js';
 import { AgentExecutionContext } from './agent-execution-context.js';
 import { CompactionConfig } from './compaction-config.js';
@@ -193,13 +206,16 @@ export class HarnessService {
   async execute(
     sessionId: number, _userContent: string | null, listener: AgentEventListener, cancelFlag?: AtomicBoolean | null,
     executionUserId?: number | null, lease?: LeaseHandle | null,
+    /** 恢复续跑标志（技术方案 2026-12-19 §4.2-3）：true 时首轮请求注入中断告知。 */
+    opts?: { resumedAfterInterrupt?: boolean },
   ): Promise<void> {
-    await this.executeInternal(sessionId, listener, cancelFlag, executionUserId, undefined, lease);
+    await this.executeInternal(sessionId, listener, cancelFlag, executionUserId, undefined, lease, opts);
   }
 
   private async executeInternal(
     sessionId: number, listener: AgentEventListener, cancelFlag?: AtomicBoolean | null,
     executionUserId?: number | null, executionId?: string, lease?: LeaseHandle | null,
+    opts?: { resumedAfterInterrupt?: boolean },
   ): Promise<void> {
     const flag = cancelFlag ?? new AtomicBoolean(false);
     this.assertLease(sessionId, lease, executionId);
@@ -209,6 +225,9 @@ export class HarnessService {
       // 先落身份再同步技能/构建，崩溃恢复窗口最小。
       const context = await this.buildContext(sessionId, listener, flag, false, executionUserId ?? null);
       if (executionUserId != null) context.executionUserId = executionUserId;
+      if (opts?.resumedAfterInterrupt === true) {
+        context.interruptionNotice = INTERRUPT_RESUME_NOTICE;
+      }
       const persistenceCallback = this.createPersistenceCallback(sessionId, context);
       await this.agentLoop.execute(context, listener, persistenceCallback);
     } finally {
@@ -296,6 +315,23 @@ export class HarnessService {
       ) => this.persistToolRound(
         targetSessionId, context, content, thinkingContent, toolCalls, toolMessages, toolResults, usage,
       ) : undefined,
+      // 两段式落库（技术方案 2026-12-19 §3.2.2）：事务①先落 ASSISTANT，事务②幂等 upsert TOOL
+      // 并回写带 summary 的 toolCalls JSON。事务①失败（返回 null）时 loop 自动降级走 onSaveToolRound。
+      onSaveAssistantRound: this.db && this.sessionService.saveAssistantRound ? (
+        content, thinkingContent, toolCalls, usage,
+      ) => this.persistAssistantRound(
+        targetSessionId, context, content, thinkingContent, toolCalls, usage,
+      ) : undefined,
+      onSaveToolResults: this.db && this.sessionService.upsertToolResult ? (
+        assistantId, toolCalls, toolMessages, toolResults, privateIds,
+      ) => this.persistToolResults(
+        targetSessionId, context, assistantId, toolCalls, toolMessages, toolResults, privateIds,
+      ) : undefined,
+      // db 门控与另外两个回调一致：db 为 null（无库装配）时事务①不会成功、assistantRoundId 恒 null，
+      // loop 也不会调到本回调；这里再显式收窄，避免无库环境误装配。
+      onSaveCancelPlaceholders: this.db && this.sessionService.saveCancelPlaceholders ? (
+        toolCallIds, stoppedByUser,
+      ) => this.persistCancelPlaceholders(targetSessionId, toolCallIds, stoppedByUser) : undefined,
     };
   }
 
@@ -365,6 +401,110 @@ export class HarnessService {
       await tx.execute('UPDATE session SET updated_at = ? WHERE id = ?', [nowSql(), targetSessionId]);
       return { id };
     });
+  }
+
+  /**
+   * 两段式·事务①（技术方案 2026-12-19 §3.2.2-1）：工具执行前仅 insert ASSISTANT(toolCalls) 行。
+   * 此刻 toolCalls 无 summary；异常向上抛给 loop（loop 降级并继续执行），本方法不吞错。
+   */
+  private async persistAssistantRound(
+    targetSessionId: number,
+    context: AgentExecutionContext,
+    content: string | null | undefined,
+    thinkingContent: string | null | undefined,
+    toolCalls: ToolCall[],
+    usage?: ChatUsage,
+  ): Promise<number> {
+    const toolCallsJson = JSON.stringify(toolCalls);
+    return this.sessionService.saveAssistantRound!(
+      targetSessionId, content ?? null, thinkingContent ?? null, toolCallsJson,
+      usage?.totalTokens ?? 0, context.modelConfig?.id ?? null,
+    );
+  }
+
+  /**
+   * 两段式·事务②（技术方案 2026-12-19 §3.2.2-1/2）：回写带 summary 的 toolCalls JSON +
+   * 幂等 upsert 全部 TOOL 行 + subagent DELIVERED 标记 + file changes。TOOL 逐条独立写入，
+   * 同 toolCallId 已有行（占位符/压缩重载竞态残留）则 UPDATE 覆盖，防双行。
+   *
+   * 原子性说明（评审 2026-12-19 P1-3）：与旧 persistToolRound 的单 db.transaction 不同，
+   * 这里是逐条自动提交（updateAssistantToolCalls → upsertToolResult 循环 → markSubagentDelivered），
+   * 不再持有行锁/FOR UPDATE。刻意接受以换取 upsert 幂等与压缩重载竞态下的覆盖语义。部分失败
+   * （某条 upsert/DELIVERED 抛错）会使 execute reject、会话 FAILED，但可自愈：恢复执行前
+   * runRecovery 统一 cleanupIncompleteTail 给缺的 TOOL 补占位、已有行 foundIds 命中跳过，
+   * PENDING subagent 由 subagent-recovery-coordinator 重投（DELIVERED 的 CAS UPDATE
+   * `WHERE delivery_status='PENDING'` 保证不双投）；saveFileChanges 本就在旧事务外，非本次回归。
+   */
+  private async persistToolResults(
+    targetSessionId: number,
+    context: AgentExecutionContext,
+    assistantId: number,
+    toolCalls: ToolCall[],
+    toolMessages: ToolMessageSave[],
+    toolResults: Record<string, string>,
+    privateIds: Set<string>,
+  ): Promise<void> {
+    const toolCallsJson = JSON.stringify(toolCalls);
+    await this.sessionService.updateAssistantToolCalls!(targetSessionId, assistantId, toolCallsJson);
+    const toolCallIds = toolCalls.map((call) => call.id).filter((id): id is string => Boolean(id));
+    const toolMessageIds = new Map<string, number>();
+    for (const tool of toolMessages) {
+      const content = privateIds.has(tool.toolCallId) ? PRIVATE_SUBAGENT_RESULT : tool.content;
+      const metadata = privateIds.has(tool.toolCallId) ? null : tool.metadataJson;
+      const id = await this.sessionService.upsertToolResult!(targetSessionId, tool.toolCallId, content, metadata);
+      toolMessageIds.set(tool.toolCallId, id);
+    }
+    await this.markSubagentDelivered(targetSessionId, assistantId, toolCallIds, toolMessageIds);
+    if (Object.keys(toolResults).length > 0) {
+      await this.saveFileChanges(assistantId, targetSessionId, toolCalls, toolResults);
+    }
+  }
+
+  /** subagent 结果账本 PENDING→DELIVERED（自 persistToolRound 搬移，事务②内执行）。 */
+  private async markSubagentDelivered(
+    targetSessionId: number,
+    assistantId: number,
+    toolCallIds: string[],
+    toolMessageIds: Map<string, number>,
+  ): Promise<void> {
+    if (!this.db || toolCallIds.length === 0) return;
+    const placeholders = toolCallIds.map(() => '?').join(',');
+    const rows = await this.db.query<{ id: number; parentToolCallId: string }>(
+      `SELECT id, parent_tool_call_id FROM subagent_execution
+       WHERE parent_session_id = ? AND delivery_status = 'PENDING'
+         AND invocation_type = 'DELEGATE'
+         AND parent_tool_call_id IN (${placeholders})`,
+      [targetSessionId, ...toolCallIds],
+    );
+    const now = nowSql();
+    for (const execution of rows) {
+      const toolMessageId = toolMessageIds.get(execution.parentToolCallId);
+      if (toolMessageId == null) continue;
+      await this.db.execute(
+        `UPDATE subagent_execution SET delivery_status = 'DELIVERED',
+         parent_result_delivered_at = ?, parent_assistant_message_id = ?, parent_tool_message_id = ?
+         WHERE id = ? AND delivery_status = 'PENDING' AND invocation_type = 'DELEGATE'`,
+        [now, assistantId, toolMessageId, execution.id],
+      );
+    }
+    await this.db.execute('UPDATE session SET updated_at = ? WHERE id = ?', [nowSql(), targetSessionId]);
+  }
+
+  /** 取消占位补写（技术方案 2026-12-19 §3.2.1-4）：文案与 agent-loop 取消分支同源两档。 */
+  private async persistCancelPlaceholders(
+    targetSessionId: number,
+    toolCallIds: Array<{ toolCallId: string; toolName: string | null }>,
+    stoppedByUser: boolean,
+  ): Promise<void> {
+    await this.sessionService.saveCancelPlaceholders!(
+      targetSessionId,
+      toolCallIds.map((item) => item.toolCallId),
+      stoppedByUser,
+      (id) => cancelPlaceholderText(
+        toolCallIds.find((item) => item.toolCallId === id)?.toolName ?? null,
+        stoppedByUser,
+      ),
+    );
   }
 
   private async persistToolRound(
@@ -1056,45 +1196,61 @@ export class HarnessService {
   ): Promise<void> {
     if (!this.db) throw new Error('Database is required for fork parent messages');
     await this.db.transaction(async (tx) => {
-      // 1. 复制消息（维护 messageIdMap: 旧 ID → 新 ID）
-      const messages = forkFromMessageId == null
-        ? await tx.query<Message>(
-            `SELECT * FROM \`message\` WHERE session_id = ? AND deleted = 0 ORDER BY created_at ASC, id ASC`,
-            [parentSessionId],
-          )
-        : await tx.query<Message>(
-            `SELECT * FROM \`message\` WHERE session_id = ? AND deleted = 0 AND id <= ? ORDER BY created_at ASC, id ASC`,
-            [parentSessionId, forkFromMessageId],
+      // 1. 复制消息：服务端 INSERT ... SELECT 一次搬运内容，网络只回传旧/新 id 做映射，
+      //    避免长会话数万条逐条 insert 与整段正文往返（消息按 created_at, id 顺序插入，
+      //    新表自增 id 顺序与源顺序一致）。
+      const cutSql = forkFromMessageId == null ? '' : ' AND id <= ?';
+      const sourceParams: unknown[] = forkFromMessageId == null
+        ? [parentSessionId]
+        : [parentSessionId, forkFromMessageId];
+      const oldMessages = await tx.query<{ id: number }>(
+        `SELECT id FROM \`message\` WHERE session_id = ? AND deleted = 0${cutSql} ORDER BY created_at ASC, id ASC`,
+        sourceParams,
+      );
+      const targetMax = await tx.queryOne<{ maxId: number }>(
+        `SELECT COALESCE(MAX(id), 0) AS maxId FROM \`message\` WHERE session_id = ?`,
+        [sideSessionId],
+      );
+      if (oldMessages.length > 0) {
+        await tx.execute(
+          `INSERT INTO \`message\` (
+             session_id, role, content, thinking_content, tool_call_id, tool_calls,
+             token_count, model_id, metadata, source_session_id, created_at, deleted
+           )
+           SELECT ?, role, content, thinking_content, tool_call_id, tool_calls,
+             token_count, model_id, metadata, ?, created_at, 0
+           FROM \`message\` WHERE session_id = ? AND deleted = 0${cutSql}
+           ORDER BY created_at ASC, id ASC`,
+          [sideSessionId, parentSessionId, ...sourceParams],
+        );
+      }
+      const newMessages = oldMessages.length === 0
+        ? []
+        : await tx.query<{ id: number }>(
+            `SELECT id FROM \`message\` WHERE session_id = ? AND deleted = 0 AND id > ? ORDER BY id ASC`,
+            [sideSessionId, Number(targetMax?.maxId ?? 0)],
           );
+      if (newMessages.length !== oldMessages.length) {
+        throw new Error(
+          `forkParentMessages: copied message count mismatch (source=${oldMessages.length}, copied=${newMessages.length})`,
+        );
+      }
       const messageIdMap = new Map<number, number>();
-      for (const m of messages) {
-        const newId = await tx.insert('message', {
-          sessionId: sideSessionId,
-          role: m.role,
-          content: m.content,
-          thinkingContent: m.thinkingContent,
-          toolCallId: m.toolCallId,
-          toolCalls: m.toolCalls,
-          tokenCount: m.tokenCount,
-          modelId: m.modelId,
-          metadata: m.metadata,
-          sourceSessionId: parentSessionId,
-          createdAt: m.createdAt,
-          deleted: 0,
-        });
-        if (m.id != null) messageIdMap.set(m.id, newId);
+      for (let i = 0; i < oldMessages.length; i++) {
+        messageIdMap.set(oldMessages[i].id, newMessages[i].id);
       }
 
-      // 2. 复制 file_change（通过 messageIdMap 重映射 messageId）
+      // 2. 复制 file_change（通过 messageIdMap 重映射 messageId），批量写入
       const fileChanges = await tx.query<FileChange>(
         `SELECT * FROM message_file_change WHERE session_id = ? ORDER BY id ASC`,
         [parentSessionId],
       );
+      const copiedFileChanges: Record<string, unknown>[] = [];
       for (const change of fileChanges) {
         if (change.messageId == null) continue;
         const mappedMessageId = messageIdMap.get(change.messageId);
         if (mappedMessageId == null) continue;
-        await tx.insert('message_file_change', {
+        copiedFileChanges.push({
           messageId: mappedMessageId,
           sessionId: sideSessionId,
           filePath: (change as { filePath?: string }).filePath ?? change.path,
@@ -1108,6 +1264,9 @@ export class HarnessService {
           patchTruncated: change.patchTruncated == null ? null : change.patchTruncated ? 1 : 0,
           diffUnavailableReason: change.diffUnavailableReason,
         });
+      }
+      if (copiedFileChanges.length > 0) {
+        await tx.insertMany('message_file_change', copiedFileChanges);
       }
 
       // 3. 复制压缩状态：压缩记录与压缩事件同进同退。

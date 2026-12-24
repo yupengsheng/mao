@@ -129,6 +129,10 @@ describe('getToolInputPreview', () => {
     expect(getToolInputPreview('list_scheduled_tasks', {})).toBe('')
     expect(getToolInputPreview('list_scheduled_tasks', { include_finished: false })).toBe('')
     expect(getToolInputPreview('list_scheduled_tasks', { include_finished: true })).toBe('含已完结')
+    expect(getToolDisplayName('get_scheduled_task')).toBe('查询定时任务详情')
+    expect(getToolInputPreview('get_scheduled_task', { task_id: 3 })).toBe('任务 #3')
+    expect(getToolInputPreview('get_scheduled_task', { task_id: 0 })).toBe('')
+    expect(getToolInputPreview('get_scheduled_task', {})).toBe('')
   })
 
   it.each([
@@ -168,6 +172,25 @@ describe('getToolInputPreview', () => {
     const text = 'a'.repeat(55) + ' in src'
     expect(getToolInputPreview('grep_search', { pattern: 'a'.repeat(55), path: 'src' })).toBe(text.slice(0, 60) + '...')
     expect(getToolInputPreview('delegate', { agent_type: 'worker', task: 'a'.repeat(60) })).toBe(('worker: ' + 'a'.repeat(60)).slice(0, 60) + '...')
+  })
+
+  it('通用截断分支不会把 emoji 代理对切成乱码', () => {
+    const unpairedHighSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/
+    const emojiText = (prefix: string, count: number) => `${prefix}${'😀'.repeat(count)}`
+
+    const previews = [
+      getToolInputPreview('http_call', { tool: 'search', arguments: { q: emojiText('a', 15) } }),
+      getToolInputPreview('page_fill', { value: emojiText('a', 25) }),
+      getToolInputPreview('custom_tool', { command: emojiText('a', 40) }),
+      getToolInputPreview('custom_tool', { pattern: emojiText('a', 40) }),
+      getToolInputPreview('delegate', { agent_type: 'worker', task: emojiText('a', 40) }),
+    ]
+
+    expect(previews[0]).toContain('search(')
+    expect(previews[1]).toContain('值:')
+    for (const preview of previews) {
+      expect(preview).not.toMatch(unpairedHighSurrogate)
+    }
   })
 
   it('保留路径与查询不截断的行为', () => {

@@ -1,7 +1,25 @@
 /**
- * 会话搜索契约。`/v1/sessions/search` 在用户选择的 1～7 个自然日内搜索用户消息，
- * 按会话分组返回有限示例，不再计算全量总数。
+ * 会话搜索契约。`/v1/sessions/search` 在用户选择的时间区间内搜索用户消息，按会话分组
+ * 返回有限示例，不再计算全量总数。区间跨度上限、正文扫描的候选会话数等阈值是系统设置
+ * 「会话搜索」（后端 system_setting `session.search*`），客户端经 `/v1/sessions/search-limits`
+ * 取用其中两项；列表过滤走 `/v1/sessions/filter`。
  */
+
+/** `GET /v1/sessions/search-limits`：客户端用得到的会话搜索阈值，其余阈值（超时 / 并发）只在服务端使用。 */
+export interface SessionSearchLimits {
+  /** 可选时间区间的跨度上限（自然日，含首尾），也是全部工作区范围内按正文搜索时「最近 N 天内活跃」的 N。 */
+  maxDays: number;
+  /** 单次搜索正文最多覆盖多少个最近活跃的会话；超出时结果标记为可能不全。 */
+  scanSessions: number;
+}
+
+/** 列表过滤里单个会话的匹配信息。 */
+export interface SessionFilterMatch {
+  /** 标题或摘要命中。 */
+  titleHit: boolean;
+  /** 正文命中时围绕关键词截取的一行摘要；仅标题命中时服务端省略该字段。 */
+  snippet?: string | null;
+}
 
 /** 单条命中消息 */
 export interface MessageSearchHit {
@@ -31,7 +49,7 @@ export interface MessageSearchGroup {
 
 export interface MessageSearchResult {
   items: MessageSearchGroup[];
-  /** 达到会话候选数或返回数上限时为 true；不再提供精确总数。 */
+  /** 候选会话数达到扫描上限、或时间预算内没扫完时为 true（结果可能不全）；不再提供精确总数。 */
   truncated: boolean;
 }
 
@@ -60,4 +78,31 @@ export interface SessionDispatchSnapshot {
   canSendNow: boolean;
   canStopTask: boolean;
 }
+
+/** 消息触发来源类型（跨端契约；后续扩展新来源时直接扩充联合类型） */
+export type MessageTriggerSourceType = 'subagent_result_wakeup';
+
+/** 单条已回传并被本轮主代理处理的子代理来源项 */
+export interface SubagentResultTriggerItem {
+  /** subagent_result_event.id（用于追踪与去重） */
+  eventId?: number;
+  /** subagent_execution.id */
+  executionId: number;
+  /** 子代理会话 ID（前端非只读视图可点击进入详情） */
+  childSessionId: number | null;
+  /** 服务端生成的可展示子代理名称 */
+  name: string;
+  /** 子代理终态（COMPLETED / FAILED / CANCELLED） */
+  outcome?: string;
+}
+
+/** 后台子代理结果回传唤醒主代理的触发来源元数据（持久化于 ASSISTANT message.metadata.triggerSource） */
+export interface SubagentResultWakeupTrigger {
+  type: 'subagent_result_wakeup';
+  runId: string;
+  subagents: SubagentResultTriggerItem[];
+}
+
+export type MessageTriggerSource = SubagentResultWakeupTrigger;
+
 

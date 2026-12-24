@@ -45,7 +45,7 @@ function makeRunner(
   const pending: Promise<void>[] = [];
   const session = {
     id: 7, userId: 42, sessionType: 'DEFAULT', phase: 'RUNNING', modelId: null,
-    lastRuntimeUserId: options.lastRuntimeUserId ?? null,
+    lastRuntimeUserId: options.lastRuntimeUserId === undefined ? 67 : options.lastRuntimeUserId,
     executionMode: options.executionMode,
   };
   const sessionMapper = {
@@ -56,6 +56,7 @@ function makeRunner(
     cleanupIncompleteTail: vi.fn().mockResolvedValue(0),
     updatePhase: vi.fn().mockResolvedValue(undefined),
     getMessages: vi.fn().mockResolvedValue([]),
+    getLatestAssistantMessages: vi.fn().mockResolvedValue([]),
     getSession: vi.fn(async () => session),
     extractVisibleText: (content: string | null) => content,
   };
@@ -158,11 +159,22 @@ describe('CrashRecoveryRunner.createExtraListeners', () => {
     const { runner, harnessService, pending } = makeRunner(async () => extra);
     await runner.run();
     await Promise.all(pending);
+    // 恢复的是同一次执行（§5.8）：按持久化运行身份续跑，不回落 owner。
+    // resumedAfterInterrupt（技术方案 2026-12-19 §4.2-5）：恢复续跑统一注入中断告知。
+    expect(harnessService.execute).toHaveBeenCalledWith(7, null, expect.anything(), expect.anything(), 67, null, { resumedAfterInterrupt: true });
     const listener = harnessService.execute.mock.calls[0][2] as CompositeAgentEventListener;
     expect(listener).toBeInstanceOf(CompositeAgentEventListener);
     const inner = (listener as unknown as { listeners: AgentEventListener[] }).listeners;
     expect(inner.some((l) => (l as { marker?: string }).marker === 'ws-listener')).toBe(true);
     expect(inner).toContain(extra);
+  });
+
+  it('recoveryFallsBackToOwnerWhenRuntimeIdentityMissing', async () => {
+    const { runner, harnessService, pending } = makeRunner(undefined, { lastRuntimeUserId: null });
+    await runner.run();
+    await Promise.all(pending);
+    // 存量行（未写入 last_runtime_user_id）回落 null → execute 按 owner 续跑。
+    expect(harnessService.execute).toHaveBeenCalledWith(7, null, expect.anything(), expect.anything(), null, null, { resumedAfterInterrupt: true });
   });
 
   it('nullExtraKeepsBareWsListener', async () => {
@@ -186,8 +198,7 @@ describe('CrashRecoveryRunner.createExtraListeners', () => {
     const complete = vi.fn().mockResolvedValue(true);
     const extra: RecoveryExtraListener = { onContentDelta: () => {}, onError: () => {}, complete };
     const { runner, taskTerminalService, pending, sessionService } = makeRunner(async () => extra);
-    sessionService.getMessages.mockResolvedValue([
-      { role: 'USER', content: '请继续' },
+    sessionService.getLatestAssistantMessages.mockResolvedValue([
       { role: 'ASSISTANT', content: '最终回复' },
     ]);
     await runner.run();
@@ -210,8 +221,7 @@ describe('CrashRecoveryRunner.createExtraListeners', () => {
     const complete = vi.fn().mockResolvedValue(true);
     const extra: RecoveryExtraListener = { onContentDelta: () => {}, onError: () => {}, complete };
     const { runner, pending, sessionService } = makeRunner(async () => extra);
-    sessionService.getMessages.mockResolvedValue([
-      { role: 'USER', content: '截止时间是几号' },
+    sessionService.getLatestAssistantMessages.mockResolvedValue([
       { role: 'ASSISTANT', content: '截止时间是 11 月 30 日[^1^]，详见通知[^2^]。' },
     ]);
     await runner.run();
@@ -282,7 +292,7 @@ describe('CrashRecoveryRunner.createExtraListeners', () => {
     await runner.run();
     await Promise.all(pending);
     expect(harnessService.execute).toHaveBeenCalledWith(
-      7, null, expect.anything(), expect.anything(), 67, null);
+      7, null, expect.anything(), expect.anything(), 67, null, { resumedAfterInterrupt: true });
   });
 
   it('runningNotificationsCarryTheNewExecutionIdSoReconnectClientsCanRebind', async () => {
@@ -546,7 +556,7 @@ describe('CrashRecoveryRunner lease-aware recovery', () => {
       setExecutionStage: vi.fn().mockResolvedValue(undefined),
     };
     const built = makeRunner(undefined, {
-      lastRuntimeUserId: options.lastRuntimeUserId,
+      lastRuntimeUserId: options.lastRuntimeUserId === undefined ? null : options.lastRuntimeUserId,
       recoveryDeps: {
         executionLeaseService: leaseService as never,
         executionWaitRepository: waitRepository as never,
@@ -568,7 +578,7 @@ describe('CrashRecoveryRunner lease-aware recovery', () => {
     const lease = fixture.leaseService.acquire.mock.results[0]!.value;
     expect(fixture.taskTerminalService.beginRecoveryExecution).toHaveBeenCalledWith(7, executionId, await lease);
     expect(fixture.harnessService.execute).toHaveBeenCalledWith(
-      7, null, expect.anything(), expect.anything(), null, await lease);
+      7, null, expect.anything(), expect.anything(), null, await lease, { resumedAfterInterrupt: true });
     expect(fixture.taskTerminalService.finishExecution).toHaveBeenCalledWith(
       7, 42, 'COMPLETED', executionId, undefined, 'MANUAL', await lease);
     expect(fixture.leaseService.release).toHaveBeenCalledWith(await lease);
@@ -581,7 +591,7 @@ describe('CrashRecoveryRunner lease-aware recovery', () => {
 
     const lease = await fixture.leaseService.acquire.mock.results[0]!.value;
     expect(fixture.harnessService.execute).toHaveBeenCalledWith(
-      7, null, expect.anything(), expect.anything(), 67, lease);
+      7, null, expect.anything(), expect.anything(), 67, lease, { resumedAfterInterrupt: true });
   });
 
   it('projects an unexpired approval as a read-only BLOCKED wait', async () => {
@@ -1330,6 +1340,7 @@ describe('CrashRecoveryRunner.recoverFailedSessions', () => {
       cleanupIncompleteTail: vi.fn().mockResolvedValue(0),
       updatePhase: vi.fn().mockResolvedValue(undefined),
       getMessages: vi.fn().mockResolvedValue([]),
+      getLatestAssistantMessages: vi.fn().mockResolvedValue([]),
       extractVisibleText: (content: string | null) => content,
     };
     const taskTerminalService = { finishExecution: vi.fn().mockResolvedValue(undefined) };

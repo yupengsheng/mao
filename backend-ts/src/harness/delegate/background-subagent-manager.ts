@@ -102,6 +102,7 @@ export class BackgroundSubagentManager {
   pendingWake(sid: number, tx?: Db): Promise<boolean> { return this.ledger.pendingWake(sid, tx); }
   listWakeable(): Promise<number[]> { return this.ledger.listWakeable(); }
   markResultsSeen(sid: number, ids: string[]): Promise<void> { return this.ledger.markSeen(sid, ids); }
+  listSeenTriggers(sid: number, runId: string) { return this.ledger.listSeenTriggers(sid, runId); }
   finishRun(sid: number, status: Outcome | 'RELEASED', tx?: Db, runId?: string): Promise<void> {
     return this.ledger.finish(sid, status, tx, runId);
   }
@@ -284,6 +285,10 @@ export class BackgroundSubagentManager {
     let runId = '';
     let runLease: LeaseHandle | null = null;
     let fields: Partial<SubagentExecution>;
+    // 蓝绿排空复用取消标记停循环（DRAIN），语义是「中断、由新实例续跑」而非取消。
+    // 台账一旦落 CANCELLED 终态，恢复链路（recover 只认 RUNNING/RECOVERING）会永久跳过，
+    // 结果还会以「已取消」投递父会话。保持 RUNNING，租约随进程退出失效后由恢复协调器接管。
+    let drainInterrupted = false;
     try {
       const parent = await this.deps.sessionMapper.selectById(row.parentSessionId!);
       if (!await lease.check()) return;
@@ -294,6 +299,7 @@ export class BackgroundSubagentManager {
       cancel = loop.registerCancelFlag(childId);
       lease.bind(cancel);
       if (cancel.get()) {
+        drainInterrupted = loop.getCancelReason(childId) === 'DRAIN';
         fields = { status: 'CANCELLED', result: '后台子代理已取消' };
       } else {
         const context = await this.buildSubContext(child, definition);
@@ -306,6 +312,7 @@ export class BackgroundSubagentManager {
         runId = run.executionId;
         runLease = run.lease ?? null;
         const status = cancel.get() ? 'CANCELLED' : collector.error ? 'FAILED' : 'COMPLETED';
+        drainInterrupted = status === 'CANCELLED' && loop.getCancelReason(childId) === 'DRAIN';
         let result = status === 'CANCELLED' ? '后台子代理已取消' : collector.getResult();
         if (!result || status === 'FAILED') {
           result = status === 'FAILED' ? `后台子代理执行失败: ${(collector.error as Error)?.message ?? '子代理执行异常'}` : '(子代理未产生文本输出)';
@@ -318,6 +325,7 @@ export class BackgroundSubagentManager {
       }
     } catch (err) {
       if (!await lease.check()) return;
+      drainInterrupted = !!cancel?.get() && loop.getCancelReason(childId) === 'DRAIN';
       fields = cancel?.get() ? { status: 'CANCELLED', result: '后台子代理已取消' }
         : { status: 'FAILED', result: `后台子代理执行失败: ${(err as Error).message}` };
     } finally {
@@ -326,6 +334,8 @@ export class BackgroundSubagentManager {
       if (!active || active === cancel) this.deps.localToolSessionRegistry.removeSession?.(childId);
       if (this.liveRefs(row)) this.runningRefsByTask.delete(row.id!);
     }
+    // 排空中断不落终态、不投递：租约在 submit 的 finally 关闭后失效，新实例按 RUNNING 接管续跑。
+    if (drainInterrupted) return;
     await this.complete(row, fields, child, runId, runLease);
   }
 

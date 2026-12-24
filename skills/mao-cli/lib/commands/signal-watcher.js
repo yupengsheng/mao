@@ -21,7 +21,8 @@ const HELP = `用法:
   mao signal-watcher create --name <名称> --agent-id <Agent id> --prompt-template <提示词> --probe-type SCRIPT
       --script-path <项目内相对路径> [--timeout-seconds <秒>]
   mao signal-watcher create ... [--interval <分钟>] [--compare-mode HASH|JSON_FIELD|STATUS_CODE] [--json-path <点分路径>]
-      [--trigger-mode NEW_SESSION|REUSE_SESSION|SPECIFIED_SESSION] [--session-id <执行会话 id>] [--copy-from <源哨兵 id>]
+      [--trigger-mode NEW_SESSION|REUSE_SESSION|SPECIFIED_SESSION] [--busy-mode QUEUE|INTERRUPT]
+      [--session-id <执行会话 id>] [--copy-from <源哨兵 id>]
   mao signal-watcher update --id <id> [create 的可选字段；只提交显式传入的字段，未传的保持原值]
   mao signal-watcher delete --id <id>
   mao signal-watcher status --id <id> --status ACTIVE|PAUSED
@@ -48,6 +49,10 @@ const HELP = `用法:
   --json-path       JSON_FIELD 的点分提取路径，支持数组下标，如 data.list.0.price
   --trigger-mode    NEW_SESSION（默认，每次变化新建会话）/ REUSE_SESSION（复用本哨兵自己的会话持续聊）/
                     SPECIFIED_SESSION（在 --session-id 指定的会话中执行）
+  --busy-mode       目标会话正在执行任务时的行为（V244）：QUEUE（默认，排队等待）/
+                    INTERRUPT（插队纠偏：打断当前主执行，本次触发立即作为下一轮运行，原任务不自动续跑）。
+                    仅 REUSE_SESSION / SPECIFIED_SESSION 可配；NEW_SESSION 传 INTERRUPT 会被拒绝。
+                    开启自动停用后，连续失败触发的排查会话也沿用此设置（插队会打断当前任务）
   --session-id      SPECIFIED_SESSION 模式的执行会话 id；单传（不带 --trigger-mode）隐含指定模式。
                     会话必须属于本人、为主会话且云端执行；会话被删/归档后触发判失败计连败，不自动降级
   --copy-from       复制源哨兵 id：未显式修改的敏感请求头与请求体由后端从源行解密继承，CLI 不接触明文；
@@ -55,6 +60,8 @@ const HELP = `用法:
   --script-path     SCRIPT 探针要执行的脚本：项目工作区内相对路径（如 my-project/sentinels/check.sh），
                     非绝对路径、不含 .. 段；stdout 作为判定值，退出码非 0 记一次失败（SCRIPT 必填）
   --timeout-seconds SCRIPT 探针超时秒数，5~300 的整数，默认 60
+  --auto-pause-threshold 连续失败自动停用阈值（V243），1~100 的整数或 off（显式关闭）；默认 off（新建即关闭）。
+                    开启后连续失败达阈值会自动停用：沿用该哨兵的会话目标发起一次排查会话并站内通知
 
 update 的部分更新口径（与后端一致）:
   未传的字段保持原值；显式传空即清空：--headers '{}' 清空请求头、--body '' 清空请求体、--json-path '' 清空提取路径。
@@ -63,7 +70,8 @@ update 的部分更新口径（与后端一致）:
   回显中被掩码为 ****** 的敏感请求头原样回传是安全的：后端只对本次下发的键用库内原值替换，不会把掩码当凭据落库。
 
 其他:
-  status    只接受 ACTIVE/PAUSED；连续失败被自动停用（DISABLED）后用 --status ACTIVE 重新启用（清零失败计数并重置基线）
+  status    只接受 ACTIVE/PAUSED；达到自动停用阈值（--auto-pause-threshold，默认关闭）被置 DISABLED 后
+            用 --status ACTIVE 重新启用（清零失败计数并重置基线）
   checks    轮询记录分页，page 默认 1，size 默认 20、上限 100
   test      立即执行一次探针并返回判定预览：不触发会话、不写库、不动基线
   delete    删除哨兵并级联删除轮询记录；已产生的会话不删
@@ -75,6 +83,7 @@ const COMPARE_MODES = new Set(['HASH', 'JSON_FIELD', 'STATUS_CODE']);
 /** 脚本哨兵不开放 STATUS_CODE：exit code 是成败语义，不是变化判定输入（后端 types.ts SCRIPT_COMPARE_MODES）。 */
 const SCRIPT_COMPARE_MODES = new Set(['HASH', 'JSON_FIELD']);
 const TRIGGER_MODES = new Set(['NEW_SESSION', 'REUSE_SESSION', 'SPECIFIED_SESSION']);
+const BUSY_MODES = new Set(['QUEUE', 'INTERRUPT']);
 const SET_STATUSES = new Set(['ACTIVE', 'PAUSED']);
 const ADMIN_STATUSES = new Set(['ACTIVE', 'PAUSED', 'DISABLED']);
 const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection']);
@@ -93,6 +102,9 @@ const MAX_CHECK_PAGE_SIZE = 100;
 /** 脚本超时可配范围（秒），与后端 SCRIPT_PROBE_MIN/MAX_TIMEOUT_SECONDS 对齐。 */
 const SCRIPT_MIN_TIMEOUT_SECONDS = 5;
 const SCRIPT_MAX_TIMEOUT_SECONDS = 300;
+/** 连续失败自动停用阈值范围（V243），与后端 SIGNAL_AUTO_PAUSE_THRESHOLD_MIN/MAX 对齐。 */
+const AUTO_PAUSE_THRESHOLD_MIN = 1;
+const AUTO_PAUSE_THRESHOLD_MAX = 100;
 
 function requireId(flags, name, label) {
   const value = optionalNumber(flags, name);
@@ -113,6 +125,13 @@ function optionalChoice(flags, name, allowed) {
     throw createCliError(`参数 --${name} 必须是 ${[...allowed].join(' / ')}，收到: ${raw}`);
   }
   return normalized;
+}
+
+/** 忙时行为组合校验（V244）：NEW_SESSION 每次新建空会话，恒为排队，INTERRUPT 直接拒。 */
+function assertBusyModeCompatible(triggerMode, busyMode) {
+  if (busyMode === 'INTERRUPT' && triggerMode === 'NEW_SESSION') {
+    throw createCliError('--busy-mode INTERRUPT 不支持 NEW_SESSION 触发（每次新建会话恒为排队，可改用 --trigger-mode REUSE_SESSION / SPECIFIED_SESSION）');
+  }
 }
 
 /** --headers：对象或 [{key,value}] 数组 → Record<string,string>；规则与后端 assertProbeHeaders 对齐。 */
@@ -258,6 +277,9 @@ function collectFields(flags) {
     patch.specifiedSessionId = sessionId;
     if (patch.triggerMode === undefined) patch.triggerMode = 'SPECIFIED_SESSION';
   }
+  // 忙时行为（V244）：--busy-mode QUEUE|INTERRUPT，本地白名单校验；未传不下发（编辑沿用库值）。
+  const busyMode = optionalChoice(flags, 'busy-mode', BUSY_MODES);
+  if (busyMode !== undefined) patch.busyMode = busyMode;
   const copyFrom = optionalNumber(flags, 'copy-from');
   if (copyFrom !== undefined) patch.copyFrom = copyFrom;
   // 脚本侧字段
@@ -270,6 +292,21 @@ function collectFields(flags) {
   if (timeoutSeconds !== undefined) {
     if (effectiveType === 'HTTP') drop('--timeout-seconds');
     else patch.scriptTimeoutSeconds = timeoutSeconds;
+  }
+  // 自动停用阈值（V243）：--auto-pause-threshold <1-100|off>。off 显式下发 null 关闭；
+  // 未传不下发（编辑沿用库值）。
+  const autoPauseRaw = getFlag(flags, 'auto-pause-threshold');
+  if (autoPauseRaw !== undefined) {
+    const normalized = String(autoPauseRaw).trim().toLowerCase();
+    if (normalized === 'off') {
+      patch.autoPauseThreshold = null;
+    } else {
+      const n = Number(normalized);
+      if (!Number.isInteger(n) || n < AUTO_PAUSE_THRESHOLD_MIN || n > AUTO_PAUSE_THRESHOLD_MAX) {
+        throw createCliError(`--auto-pause-threshold 需为 ${AUTO_PAUSE_THRESHOLD_MIN}~${AUTO_PAUSE_THRESHOLD_MAX} 的整数或 off`);
+      }
+      patch.autoPauseThreshold = n;
+    }
   }
   // 未显式传 --probe-type 时不知道库内是哪种类型，无法判断该丢哪一侧，全部下发交给后端
   // （后端按自身类型忽略非生效侧字段）；显式传了才在本地丢弃并提示，避免「以为切了类型
@@ -314,6 +351,9 @@ function validate(patch, { creating }) {
   if (patch.triggerMode === 'SPECIFIED_SESSION' && patch.specifiedSessionId === undefined) {
     throw createCliError('--trigger-mode SPECIFIED_SESSION 必须配套 --session-id（执行会话 id）');
   }
+  // 忙时行为组合校验（V244）：NEW_SESSION 每次新建空会话，恒为排队，显式 INTERRUPT 本地拦下。
+  // update 未传 --trigger-mode 时不知道库内触发方式，由后端 normalizeInput 判非法组合。
+  assertBusyModeCompatible(patch.triggerMode, patch.busyMode);
   if (patch.url !== undefined) {
     const raw = patch.url.trim();
     if (raw === '') {
@@ -473,6 +513,8 @@ async function handle(ctx) {
         compareMode: patch.compareMode ?? 'HASH',
         triggerMode: patch.triggerMode ?? 'NEW_SESSION',
       };
+      // 默认触发方式回落为 NEW_SESSION 时同样不允许 INTERRUPT（validate 只看到显式值）
+      assertBusyModeCompatible(body.triggerMode, body.busyMode);
       const result = await request({ ...common, method: 'POST', path: '/signal-watchers', body });
       outputResult(result, globals);
       return;
@@ -481,7 +523,7 @@ async function handle(ctx) {
       const id = requireId(flags, 'id', '哨兵 ID');
       const patch = validate(collectFields(flags), { creating: false });
       if (Object.keys(patch).length === 0) {
-        throw createCliError('update 至少需要一个待修改字段（--name / --agent-id / --url / --method / --headers / --body / --interval / --compare-mode / --json-path / --prompt-template / --trigger-mode / --session-id）');
+        throw createCliError('update 至少需要一个待修改字段（--name / --agent-id / --url / --method / --headers / --body / --interval / --compare-mode / --json-path / --prompt-template / --trigger-mode / --busy-mode / --session-id）');
       }
       const result = await request({ ...common, method: 'PUT', path: `/signal-watchers/${id}`, body: patch });
       outputResult(result, globals);
@@ -526,4 +568,4 @@ async function handle(ctx) {
   }
 }
 
-module.exports = { handle, HELP };
+module.exports = { handle, HELP, collectFields, validate, assertBusyModeCompatible };

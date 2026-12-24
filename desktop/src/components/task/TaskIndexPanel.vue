@@ -33,16 +33,12 @@
             </el-icon>
           </button>
           <button
-            v-if="listMode === 'standard'"
-            class="refresh-btn select-toggle-btn"
-            :class="{ active: selecting }"
-            @click="enterSelectMode"
-            title="多选归档"
-            aria-label="多选归档"
+            class="refresh-btn"
+            title="刷新"
+            aria-label="刷新任务列表"
+            @click="refreshSessions"
+            :disabled="loading || focusLoading"
           >
-            <el-icon :size="14"><Check /></el-icon>
-          </button>
-          <button class="refresh-btn" @click="refreshSessions" :disabled="loading || focusLoading">
             <el-icon :size="14" :class="{ 'is-loading': loading || focusLoading }"><Refresh /></el-icon>
           </button>
         </div>
@@ -231,6 +227,7 @@
       :context-menu="contextMenu"
       :group-context-menu="groupContextMenu"
       :select-mode="selecting"
+      :menu-select-multiple="showSelectMultipleMenu ? menuSelectMultiple : undefined"
       :menu-archive="menuArchive"
       :menu-unarchive="menuUnarchive"
       :menu-edit-title="menuEditTitle"
@@ -248,7 +245,7 @@
 
 <script setup lang="ts">
 import { computed, ref, reactive, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { Refresh, Bell, BellFilled, Check, ChatLineRound, Close, ArrowDown, ArrowRight, Clock } from '@element-plus/icons-vue'
+import { Refresh, Bell, BellFilled, ChatLineRound, Close, ArrowDown, ArrowRight, Clock } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useSessionStore, ACTIVE_PHASES, type Session, type TaskPhase } from '../../stores/session'
@@ -330,6 +327,8 @@ const selecting = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const batchArchiving = ref(false)
 const selectedCount = computed(() => selectedIds.value.size)
+/** 多选归档入口只在标准模式的会话右键菜单提供：聚焦模式与已在多选中都不出。 */
+const showSelectMultipleMenu = computed(() => props.listMode !== 'focus' && !selecting.value)
 
 function enterSelectMode() {
   selecting.value = true
@@ -486,6 +485,12 @@ function openContextMenu(e: MouseEvent, session: Session, zone: 'standard' | 'ar
 
 function closeContextMenu() {
   contextMenu.visible = false
+}
+
+/** 从会话右键菜单进入多选归档（头部对勾入口已移除）。 */
+function menuSelectMultiple() {
+  closeContextMenu()
+  enterSelectMode()
 }
 
 function menuArchive() {

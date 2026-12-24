@@ -181,6 +181,16 @@ function touchEvent(type: 'touchstart' | 'touchend', x: number, y: number) {
   return ev as unknown as TouchEvent
 }
 
+/** 进入多选归档：头部对勾入口已移除，改为右键会话行 → 菜单「多选归档」 */
+async function enterSelectViaMenu(host: HTMLElement, sessionId = '1') {
+  rowEl(host, sessionId).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+  await tick()
+  const item = menuItem('多选归档')
+  if (!item) throw new Error('右键菜单没有「多选归档」')
+  item.click()
+  await tick()
+}
+
 beforeEach(() => {
   document.body.innerHTML = ''
   mockPanelWidth = 280
@@ -340,10 +350,11 @@ describe('TaskIndexPanel 标准分组整树活跃排序', () => {
 
 describe('TaskIndexPanel 多选批量归档交互', () => {
   it('进入选择态渲染列表上方的操作条；Esc 退出', async () => {
+    store.sessions = [row('1')]
     const { host, app } = mountPanel()
-    expect(q(host, '.select-action-bar')).toBeNull()
-    q(host, '.select-toggle-btn')!.click()
     await tick()
+    expect(q(host, '.select-action-bar')).toBeNull()
+    await enterSelectViaMenu(host, '1')
     expect(q(host, '.select-action-bar')).toBeTruthy()
     expect(q(host, '.select-count')!.textContent).toContain('已选 0')
 
@@ -358,9 +369,34 @@ describe('TaskIndexPanel 多选批量归档交互', () => {
     app.unmount()
   })
 
-  it('聚焦模式没有多选入口（决策 4：仅标准模式）', async () => {
-    const { host, app } = mountPanel('focus')
+  it('头部不再放多选图标；右键「多选归档」进入选择态', async () => {
+    store.sessions = [row('1'), row('2')]
+    const { host, app } = mountPanel()
+    await tick()
     expect(q(host, '.select-toggle-btn')).toBeNull()
+    expect(qa(host, '.header-actions button').some(b => b.getAttribute('aria-label') === '多选归档')).toBe(false)
+
+    rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await tick()
+    expect(menuItem('多选归档')).toBeTruthy()
+    menuItem('多选归档')!.click()
+    await tick()
+    expect(q(host, '.select-action-bar')).toBeTruthy()
+    expect(qa(host, '.session-select-checkbox').length).toBe(2)
+    // 已在多选中：菜单不再给第二个「多选归档」入口
+    rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await tick()
+    expect(menuItem('多选归档')).toBeUndefined()
+    app.unmount()
+  })
+
+  it('聚焦模式没有多选入口（决策 4：仅标准模式）', async () => {
+    store.sessions = [row('1')]
+    const { host, app } = mountPanel('focus')
+    await tick()
+    expect(q(host, '.select-toggle-btn')).toBeNull()
+    // 头部也不再有「多选归档」图标按钮
+    expect(qa(host, '.header-actions button').some(b => b.getAttribute('aria-label') === '多选归档')).toBe(false)
     app.unmount()
   })
 
@@ -370,8 +406,7 @@ describe('TaskIndexPanel 多选批量归档交互', () => {
     await tick()
     expect(qa(host, '.session-group .session-item').length).toBe(3)
 
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     // 选择态：行首是复选框
     expect(qa(host, '.session-select-checkbox').length).toBe(3)
     // 运行中（RUNNING）不可选
@@ -411,8 +446,7 @@ describe('TaskIndexPanel 多选批量归档交互', () => {
     messageBoxConfirm.mockImplementationOnce(async () => {})
     const { host, app } = mountPanel()
     await tick()
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     rowEl(host, '1').click()
     rowEl(host, '2').click()
     await tick()
@@ -435,8 +469,7 @@ describe('TaskIndexPanel 多选批量归档交互', () => {
     store.sessions = [row('1')]
     const { host, app } = mountPanel()
     await tick()
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     rowEl(host, '1').click()
     await tick()
     ;(q(host, '.select-archive-btn') as HTMLElement).click()
@@ -453,14 +486,15 @@ describe('TaskIndexPanel 多选批量归档交互', () => {
     store.sessions = [row('1')]
     const { host, app } = mountPanel()
     await tick()
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
     await tick()
     const archiveItem = menuItem('归档')
     expect(archiveItem).toBeTruthy()
     expect(archiveItem!.className).toContain('disabled')
     expect(archiveItem!.getAttribute('title')).toContain('多选模式')
+    // 已在多选中：菜单不再给第二个「多选归档」入口
+    expect(menuItem('多选归档')).toBeUndefined()
     app.unmount()
   })
 })
@@ -479,10 +513,11 @@ describe('TaskIndexPanel 新建会话入口', () => {
     expect(btn.querySelector('.new-session-label')).toBeTruthy()
     expect(btn.querySelector('el-icon')).toBeTruthy()
 
-    // 头部只剩模式切换 / 多选 / 刷新：原「+」新建图标已移除
+    // 头部只剩模式切换 / 刷新：原「+」新建图标与多选对勾入口都已移除
     const headerIcons = qa(host, '.header-actions button')
-    expect(headerIcons.length).toBe(3)
+    expect(headerIcons.length).toBe(2)
     expect(headerIcons.some(b => b.title === '新任务')).toBe(false)
+    expect(headerIcons.some(b => b.getAttribute('aria-label') === '多选归档')).toBe(false)
 
     // 按钮必须排在滚动列表之前：任务再多也不必滚到底才能新建
     const content = q(host, '.panel-content')!
@@ -571,8 +606,7 @@ describe('TaskIndexPanel 右键菜单删除路径', () => {
     store.sessions = [row('1')]
     const { host, app } = mountPanel()
     await tick()
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
     await tick()
 
@@ -614,8 +648,7 @@ describe('TaskIndexPanel 右键菜单删除路径', () => {
     })
     const { host, app } = mountPanel()
     await tick()
-    q(host, '.select-toggle-btn')!.click()
-    await tick()
+    await enterSelectViaMenu(host, '1')
     rowEl(host, '1').click()
     rowEl(host, '2').click()
     rowEl(host, '3').click()
@@ -647,7 +680,7 @@ describe('TaskIndexPanel 右键菜单删除路径', () => {
 describe('TaskIndexPanel 宽度阈值', () => {
   const panel = (host: HTMLElement) => host.querySelector('.task-index-panel')!
 
-  it('≥160px 显示「任务」标题（三个图标后标题与图标可同框）', async () => {
+  it('≥160px 显示「任务」标题（两个图标后标题与图标可同框）', async () => {
     mockPanelWidth = 180
     const { host, app } = mountPanel()
     await tick()

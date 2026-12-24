@@ -3,11 +3,33 @@ import type { ChatMessage, TodoItem, ContextWindowInfo, CompactionEvent, Progres
 import { appendTextDelta, appendThinkingDelta as appendThinkingDeltaUtil, appendToolCallStart as appendToolCallStartUtil, discardAbortedStreamTail } from '../../utils/chatMessage'
 import { elapsedBaseMs } from '../../utils/elapsed'
 import { stripImageUrlLines } from '../../utils/imageUrlAnnotation'
-import { nowDateTime } from '../../utils/datetime'
+import { nowDateTime, parseDateTime } from '../../utils/datetime'
 import { toRelativeWorkspacePath } from '../../utils/workspace-path'
 import { getBackgroundCompletion } from '../../utils/backgroundNotice'
 import type { TaskPhase } from './types'
 import type { LlmRetryInfo } from './types'
+
+/**
+ * 气泡末尾是否有可见的回复正文（中断气泡是未落库的唯一副本时才值得单独展示）。
+ * 末尾是工具 / 思考段或根本没有正文时，气泡只是已落库工具轮的实时聚合。
+ */
+function hasTrailingReplyText(message: ChatMessage): boolean {
+  if (!message.content?.trim()) return false
+  const last = message.segments?.at(-1)
+  if (!last) return true
+  return last.type === 'text' && !!last.content.trim()
+}
+
+/** REST 以最早一条 USER 为分页边界。落库 id 单调递增，不受客户端时钟偏差影响。 */
+function beforeFetchedWindow(user: ChatMessage, first: ChatMessage): boolean {
+  if (/^\d+$/.test(user.id) && /^\d+$/.test(first.id)) return BigInt(user.id) < BigInt(first.id)
+  // 仅无 id 的 user_message_saved 回显是 msg_<时间戳>_user。
+  // 本端 msg_<UUID>_user、边路及子代理的在途提问不能靠时间判旧。
+  if (!/^msg_\d+_user$/.test(user.id)) return false
+  const localAt = parseDateTime(user.createdAt)
+  const startAt = parseDateTime(first.createdAt)
+  return localAt != null && startAt != null && localAt < startAt
+}
 
 /**
  * 被中止轮次的助手气泡：服务端从不落库流中途取消的文本，这条气泡是已流出内容的
@@ -136,8 +158,19 @@ function findSpawnCallIndex(list: ChatMessage[], childSessionId: number): number
 export function createMessageRuntimeModule(ctx: {
   getActiveSessionId: () => string | null
   syncSideTaskPendingCount: (sessionId: string, field: 'pendingApprovalCount' | 'pendingQuestionCount', count: number) => void
+  syncSessionPendingCount: (sessionId: string, field: 'pendingApprovalCount' | 'pendingQuestionCount', count: number) => void
 }) {
-  const { getActiveSessionId, syncSideTaskPendingCount } = ctx
+  const { getActiveSessionId, syncSideTaskPendingCount, syncSessionPendingCount } = ctx
+
+  /** 实时待处理计数回写：边路任务缓存 + 会话实体自身字段（主会话 Tab / 卡片角标读该字段）。 */
+  function syncPendingCount(
+    sessionId: string,
+    field: 'pendingApprovalCount' | 'pendingQuestionCount',
+    count: number,
+  ) {
+    syncSideTaskPendingCount(sessionId, field, count)
+    syncSessionPendingCount(sessionId, field, count)
+  }
 
   // Multi-session message cache — keyed by sessionId
   const sessionMessages = ref<Map<string, ChatMessage[]>>(new Map())
@@ -174,6 +207,25 @@ export function createMessageRuntimeModule(ctx: {
   const sessionExecutionHostId = new Map<string, string>()
   /** 当前执行的流式轮次：只用于给实时 segment 打标，供进展播报插回触发轮。 */
   const sessionLiveRound = new Map<string, number>()
+  /**
+   * message_end 已收尾的流式气泡：message_end 先于终态帧到达并会删掉
+   * streamingAssistantMessageIds，取消帧（CANCELLED/FAILED）晚到时靠这里找回气泡补
+   * interrupted 标记。正常 COMPLETED 终态清掉；新执行 / 重拉覆盖同样清理。
+   */
+  const finishedStreamingAssistantMessageIds = new Map<string, string>()
+  /**
+   * 已被取消、且没有未落库尾部正文的工具聚合气泡。取消后新执行接管（新的
+   * executionId 触发 discardStaleStreamingBubble）时据此补 superseded，让 REST
+   * 重拉整条替换；用户停止后普通续发不触发接管，气泡按唯一副本保留。
+   */
+  const pendingSupersedeBubbleIds = new Map<string, string>()
+  /**
+   * 最后已完成轮次（2026-12-07）：round_end 在该轮 ASSISTANT+TOOL 落库完成后才由后端
+   * 发出，因此它是「通知落库顺序」的前端信号——后台子代理完成通知卡片的实时内联位置
+   * 取登记时刻的该值。气泡收尾（message_end / 中断）时保留，供迟到通知定位；
+   * 消息列表整体替换/清空时清除，新一轮 round_start(1) 重置（崩溃恢复轮次从 1 重计）。
+   */
+  const sessionLastCompletedRound = new Map<string, number>()
   const sessionLlmRetry = ref<Map<string, LlmRetryInfo>>(new Map())
   const sessionPendingApprovals = ref<Map<string, number>>(new Map())
   const sessionQueueMessages = ref<Map<string, QueueMessage[]>>(new Map())
@@ -412,6 +464,8 @@ export function createMessageRuntimeModule(ctx: {
 
   function setMessages(sessionId: string, messages: ChatMessage[]) {
     const sid = String(sessionId)
+    finishedStreamingAssistantMessageIds.delete(sid)
+    pendingSupersedeBubbleIds.delete(sid)
     sessionMessages.value.set(sid, messages)
     pruneClaimedLiveProgressNotes(sid)
     // 边路任务首发时占位 key（tabId）下挂着流式占位气泡；side_session_created 后用
@@ -469,11 +523,21 @@ export function createMessageRuntimeModule(ctx: {
         && isOptimisticUserId(String(m.id))
         && newlyFetchedUsers.some(fetched => isOptimisticEchoOf(fetched, m))))
       : []
+    // 缓存与本页没有共同 id 时，倒序扫描不会在分页边界停下，不能把旧提问当作新增消息。
+    // 普通旧轮次由向上分页补回；有中断气泡的旧轮次要连同提问保留在页首。
+    const windowStart = firstFetchedIndex < 0 ? messages.find(m => m.role === 'user') : undefined
     const tail: ChatMessage[] = []
     let lastFetchedIndex = -1
+    let tailAfterRound = 0
     for (let i = local.length - 1; i >= 0; i--) {
       const message = local[i]
       if (fetchedIds.has(String(message.id))) { lastFetchedIndex = i; break }
+      if (windowStart && message.role === 'user' && beforeFetchedWindow(message, windowStart)) {
+        // 倒序扫描时，本轮需保留的中断回复等已在 tail 开头，连同提问移到页首。
+        const kept = tail.splice(0, tail.length - tailAfterRound)
+        if (kept.length) earlier.unshift(message, ...kept)
+        continue
+      }
       const isStreamingAssistant = message.role === 'assistant'
         && streamingAssistantMessageIds.get(sid) === String(message.id)
       const isReplacedOptimisticUser = message.role === 'user'
@@ -487,6 +551,7 @@ export function createMessageRuntimeModule(ctx: {
           || (isInterruptedAssistant(message) && !isInterruptedEcho))) {
         tail.unshift(message)
       }
+      if (message.role === 'user') tailAfterRound = tail.length
     }
     // 被中止轮次服务端不落库，带中断标记的助手气泡是已流出内容的唯一副本。尾部规则只覆盖
     // 「最后一条已落库消息」之后的范围；落在两条已落库消息之间的中断气泡（下一轮完成后再
@@ -521,6 +586,8 @@ export function createMessageRuntimeModule(ctx: {
       sessionExecutionHostId.set(sid, prevStreamingId)
     } else {
       streamingAssistantMessageIds.delete(sid)
+      finishedStreamingAssistantMessageIds.delete(sid)
+      pendingSupersedeBubbleIds.delete(sid)
       sessionExecutionHostId.delete(sid)
       sessionLiveRound.delete(sid)
     }
@@ -792,6 +859,8 @@ export function createMessageRuntimeModule(ctx: {
       if (existing?.role === 'assistant' && !existing.interrupted && !hasUserAfter) {
         if (!existing.toolCalls) existing.toolCalls = []
         if (!existing.segments) existing.segments = []
+        finishedStreamingAssistantMessageIds.delete(sid)
+        pendingSupersedeBubbleIds.delete(sid)
         sessionExecutionHostId.set(sid, String(existing.id))
         // 设置页往返会重拉历史并把工具轮快照接回这条气泡前面。正文已经在气泡里，快照再画一遍。
         omitCoveredLiveSnapshots(sid, String(existing.id))
@@ -807,6 +876,8 @@ export function createMessageRuntimeModule(ctx: {
       toolCalls: [],
       segments: []
     }
+    finishedStreamingAssistantMessageIds.delete(sid)
+    pendingSupersedeBubbleIds.delete(sid)
     streamingAssistantMessageIds.set(sid, String(msg.id))
     sessionExecutionHostId.set(sid, String(msg.id))
     sessionMessages.value.set(sid, [...list, msg])
@@ -833,6 +904,9 @@ export function createMessageRuntimeModule(ctx: {
       streamingAssistantMessageIds.delete(sid)
       sessionExecutionHostId.delete(sid)
       sessionLiveRound.delete(sid)
+      sessionLastCompletedRound.delete(sid)
+      finishedStreamingAssistantMessageIds.delete(sid)
+      pendingSupersedeBubbleIds.delete(sid)
     }
   }
 
@@ -944,6 +1018,8 @@ export function createMessageRuntimeModule(ctx: {
       // 跳过 task 工具，但在末尾 text 段追加换行，保证后续文本不与前文粘连
       const sid = String(sessionId)
       const lastMsg = ensureStreamingAssistantMessage(sid)
+      // 记下「本条气泡原本带隐藏工具」：分段时不能只凭末尾 text 把它当成最终答复。
+      lastMsg.hadHiddenToolCalls = true
       const list = sessionMessages.value.get(sid) ?? []
       if (lastMsg.segments?.length) {
         const lastSeg = lastMsg.segments[lastMsg.segments.length - 1]
@@ -995,6 +1071,7 @@ export function createMessageRuntimeModule(ctx: {
       // tool_call_start 被跳过（如 task 工具），不创建新的 tool call
       if (filteredToolCallIds.has(data.tool_call_id)) {
         filteredToolCallIds.delete(data.tool_call_id)
+        lastMsg.hadHiddenToolCalls = true
         return
       }
       call = {
@@ -1051,7 +1128,7 @@ export function createMessageRuntimeModule(ctx: {
    */
   function discardStaleStreamingBubble(sessionId: string, reason = '执行中断，已重新开始') {
     const sid = String(sessionId)
-    const liveId = streamingAssistantMessageIds.get(sid)
+    const liveId = streamingAssistantMessageIds.get(sid) ?? pendingSupersedeBubbleIds.get(sid)
     if (!liveId) return
     const list = sessionMessages.value.get(sid) ?? []
     const msg = list.find(m => String(m.id) === liveId)
@@ -1069,13 +1146,17 @@ export function createMessageRuntimeModule(ctx: {
       sessionMessages.value.set(sid, [...list])
     }
     streamingAssistantMessageIds.delete(sid)
+    finishedStreamingAssistantMessageIds.delete(sid)
+    pendingSupersedeBubbleIds.delete(sid)
     sessionExecutionHostId.delete(sid)
     sessionLiveRound.delete(sid)
   }
 
   function finishInterruptedStreamingMessage(sessionId: string, reason = '已被新的纠偏中断') {
     const sid = String(sessionId)
-    const liveId = streamingAssistantMessageIds.get(sid)
+    // message_end 先到时会清掉 streamingAssistantMessageIds；这里回退到刚收尾的气泡，
+    // 否则随后的 CANCELLED/FAILED 帧找不到气泡，中断标记与尾部终结全部落空。
+    const liveId = streamingAssistantMessageIds.get(sid) ?? finishedStreamingAssistantMessageIds.get(sid)
     if (!liveId) return
     const list = sessionMessages.value.get(sid) ?? []
     const msg = list.find(m => String(m.id) === liveId)
@@ -1089,13 +1170,18 @@ export function createMessageRuntimeModule(ctx: {
         }
       }
     }
+    pendingSupersedeBubbleIds.delete(sid)
     if (msg) {
       // 被中止的轮次服务端不落库：打上中断标记，终态 REST 重拉时保留这条唯一副本
       //（见 applyFetchedMessages 尾部规则），否则已流出的部分回复会被静默丢弃
       msg.interrupted = true
+      // 末尾没有未落库正文的工具聚合气泡没有唯一副本可保：先登记为待接管，等真正
+      // 有新执行顶掉（discardStaleStreamingBubble）时补 superseded，让 REST 重拉整条替换。
+      if (!hasTrailingReplyText(msg) && msg.toolCalls?.length) pendingSupersedeBubbleIds.set(sid, liveId)
       sessionMessages.value.set(sid, [...list])
     }
     streamingAssistantMessageIds.delete(sid)
+    finishedStreamingAssistantMessageIds.delete(sid)
     sessionLiveRound.delete(sid)
     sessionStreaming.value.set(sid, false)
     sessionThinking.value.set(sid, false)
@@ -1103,6 +1189,8 @@ export function createMessageRuntimeModule(ctx: {
 
   function markMessageComplete(sessionId: string, _data: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }) {
     const sid = String(sessionId)
+    const liveId = streamingAssistantMessageIds.get(sid)
+    if (liveId) finishedStreamingAssistantMessageIds.set(sid, liveId)
     streamingAssistantMessageIds.delete(sid)
     sessionLiveRound.delete(sid)
     sessionStreaming.value.set(sid, false)
@@ -1113,11 +1201,19 @@ export function createMessageRuntimeModule(ctx: {
     // Refresh will pick it up via fetchMessages
   }
 
+  /** 正常终态清掉「已 message_end 但尚未判终态」的气泡登记，避免串到下一次执行。 */
+  function clearFinishedStreamingMessage(sessionId: string) {
+    finishedStreamingAssistantMessageIds.delete(String(sessionId))
+  }
+
   function clearMessages(sessionId: string) {
     const sid = String(sessionId)
     streamingAssistantMessageIds.delete(sid)
     sessionExecutionHostId.delete(sid)
     sessionLiveRound.delete(sid)
+    sessionLastCompletedRound.delete(sid)
+    finishedStreamingAssistantMessageIds.delete(sid)
+    pendingSupersedeBubbleIds.delete(sid)
     sessionMessages.value.delete(sid)
     sessionProgressNotes.value.delete(sid)
     sessionWsProgressNoteKeys.value.delete(sid)
@@ -1387,7 +1483,7 @@ export function createMessageRuntimeModule(ctx: {
     const sid = String(sessionId)
     const current = sessionPendingApprovals.value.get(sid) ?? 0
     sessionPendingApprovals.value.set(sid, current + 1)
-    syncSideTaskPendingCount(sid, 'pendingApprovalCount', current + 1)
+    syncPendingCount(sid, 'pendingApprovalCount', current + 1)
   }
 
   function decrementPendingApproval(sessionId: string) {
@@ -1400,7 +1496,7 @@ export function createMessageRuntimeModule(ctx: {
     } else {
       sessionPendingApprovals.value.delete(sid)
     }
-    syncSideTaskPendingCount(sid, 'pendingApprovalCount', next)
+    syncPendingCount(sid, 'pendingApprovalCount', next)
   }
 
   // --- Queue message actions ---
@@ -1538,7 +1634,7 @@ export function createMessageRuntimeModule(ctx: {
     if (!list.some(q => q.requestId === question.requestId)) {
       list.push(question)
       sessionPendingQuestions.value.set(sid, [...list])
-      syncSideTaskPendingCount(sid, 'pendingQuestionCount', list.length)
+      syncPendingCount(sid, 'pendingQuestionCount', list.length)
     }
   }
 
@@ -1549,12 +1645,12 @@ export function createMessageRuntimeModule(ctx: {
     const next = list.filter(q => q.requestId !== requestId)
     sessionPendingQuestions.value.set(sid, next)
     // 仅在客户端确实追踪该会话的提问时才回写计数，避免迟到的取消事件误清仍待回答的 VO 计数
-    syncSideTaskPendingCount(sid, 'pendingQuestionCount', next.length)
+    syncPendingCount(sid, 'pendingQuestionCount', next.length)
   }
 
   function clearAskQuestions(sessionId: string) {
     sessionPendingQuestions.value.delete(String(sessionId))
-    syncSideTaskPendingCount(String(sessionId), 'pendingQuestionCount', 0)
+    syncPendingCount(String(sessionId), 'pendingQuestionCount', 0)
   }
 
   function setExecutionError(sessionId: string, message: string) {
@@ -1605,6 +1701,9 @@ export function createMessageRuntimeModule(ctx: {
     streamingAssistantMessageIds.delete(sid)
     sessionExecutionHostId.delete(sid)
     sessionLiveRound.delete(sid)
+    sessionLastCompletedRound.delete(sid)
+    finishedStreamingAssistantMessageIds.delete(sid)
+    pendingSupersedeBubbleIds.delete(sid)
     if (historyAnchored.value.has(sid)) {
       const next = new Set(historyAnchored.value)
       next.delete(sid)
@@ -1649,6 +1748,9 @@ export function createMessageRuntimeModule(ctx: {
     streamingAssistantMessageIds.clear()
     sessionExecutionHostId.clear()
     sessionLiveRound.clear()
+    sessionLastCompletedRound.clear()
+    finishedStreamingAssistantMessageIds.clear()
+    pendingSupersedeBubbleIds.clear()
     filteredToolCallIds.clear()
   }
 
@@ -1743,6 +1845,7 @@ export function createMessageRuntimeModule(ctx: {
     discardStaleStreamingBubble,
     finishInterruptedStreamingMessage,
     markMessageComplete,
+    clearFinishedStreamingMessage,
     clearMessages,
     truncateMessagesAfter,
     updateMessageContent,

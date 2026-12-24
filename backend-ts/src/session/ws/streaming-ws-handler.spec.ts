@@ -38,7 +38,7 @@ describe('StreamingWsHandler', () => {
     closeConnection: vi.fn((socket: WsSocket, reason: string) => socket.close(1003, reason)),
     getUserId: vi.fn(), send: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn(),
     register: vi.fn(), unregister: vi.fn(), hasLocalClientConnection: vi.fn(),
-    sendToLocalClients: vi.fn(), sendToDevice: vi.fn(() => ({ targetCount: 0, successCount: 0, failureCount: 0 })),
+    sendToLocalClients: vi.fn(() => ({ targetCount: 1, successCount: 1, failureCount: 0 })), sendToDevice: vi.fn(() => ({ targetCount: 0, successCount: 0, failureCount: 0 })),
     sendToDeviceFamily: vi.fn(() => ({ targetCount: 1, successCount: 1, failureCount: 0 })),
     hasDeviceConnection: vi.fn(() => false), getDeviceExecutorSocket: vi.fn(() => null), getDeviceId: vi.fn(() => null), getDeviceInfo: vi.fn(() => null),
     getDevice: vi.fn(() => null), getOnlineDeviceIds: vi.fn(() => []), getRefreshResult: vi.fn(),
@@ -95,7 +95,7 @@ describe('StreamingWsHandler', () => {
     getCancelFlag: vi.fn((): { get(): boolean; set(v: boolean): void } | undefined => undefined),
   };
   const shellSessionManager = { closeByConversation: vi.fn() };
-  const skillSyncService = { syncToSession: vi.fn(), getRemovedSkillNames: vi.fn(() => []) };
+  const skillSyncService = { syncToSession: vi.fn(), getRemovedSkillNames: vi.fn(() => []), recordLocalSyncDispatched: vi.fn(), takeLocalSyncDispatchedAt: vi.fn(() => null) };
   const localSkillRegistry = { report: vi.fn(), clear: vi.fn() };
   const localAgentsMdRegistry = { report: vi.fn(), clear: vi.fn() };
   const mcpSyncService = {
@@ -386,7 +386,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
         agentLoop.getCancelFlag.mockReturnValueOnce(agentLoop.registerCancelFlag());
         await vi.advanceTimersByTimeAsync(300);
         await h.autoConsumeQueue(11, 7);
-        expect(agentLoop.requestCancel).toHaveBeenCalledExactlyOnceWith(11);
+        expect(agentLoop.requestCancel).toHaveBeenCalledExactlyOnceWith(11, 'USER');
         expect(manager.cancelAllForParent).not.toHaveBeenCalled();
         expect(dispatch.tryStart).not.toHaveBeenCalled();
         expect(queue.delete).not.toHaveBeenCalled();
@@ -420,6 +420,101 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
       }));
       expect(queue.delete).not.toHaveBeenCalled();
       expect(h.isPromotionPending(11)).toBe(false);
+    });
+
+    it('interruptQueued 消费插队项：manual 认领并启动执行', async () => {
+      const { h, dispatch, queue } = setup();
+      queue.getById.mockResolvedValue({ ...row, signalInterrupt: 1 });
+      queue.takeById.mockResolvedValue({ ...row, status: 'CLAIMED', signalInterrupt: 1 });
+      h.interruptQueued(11, 7, 23);
+      await executor.runAll();
+      expect(dispatch.tryStart).toHaveBeenCalledWith(11, 'MANUAL_PROMOTE');
+      expect(queue.takeById).toHaveBeenCalledWith(11, 23, 'r1');
+      expect(queue.saveClaimedMessage).toHaveBeenCalledWith(11, 23, 'r1', '旧任务');
+      expect(h.hasExecutionClaim(11)).toBe(false);
+      expect(h.isPromotionPending(11)).toBe(false);
+    });
+
+    it('interruptQueued 前置校验 signalInterrupt=1：普通队列行不打断不消费', async () => {
+      const { h, queue } = setup();
+      queue.getById.mockResolvedValue({ ...row, signalInterrupt: 0 });
+      h.interruptQueued(11, 7, 23);
+      await executor.runAll();
+      expect(queue.takeById).not.toHaveBeenCalled();
+      expect(queue.listPending).toHaveBeenCalled();
+      expect(h.isPromotionPending(11)).toBe(false);
+    });
+
+    it('interruptQueued 同步置抑制：并发第二次直接返回不重复提交', () => {
+      const { h } = setup();
+      h.interruptQueued(11, 7, 23);
+      h.interruptQueued(11, 7, 24);
+      expect(executor.tasks).toHaveLength(1);
+      expect(h.isPromotionPending(11)).toBe(true);
+    });
+
+    it('interruptQueued 打断原因记为 SIGNAL（不写用户主动停止）', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, dispatch, queue } = setup();
+        queue.getById.mockResolvedValue({ ...row, signalInterrupt: 1 });
+        dispatch.isReserved.mockResolvedValue(true);
+        h.interruptQueued(11, 7, 23);
+        const promotion = executor.tasks.shift()!();
+        await vi.advanceTimersByTimeAsync(0);
+        agentLoop.getCancelFlag.mockReturnValueOnce(agentLoop.registerCancelFlag());
+        await vi.advanceTimersByTimeAsync(300);
+        expect(agentLoop.requestCancel).toHaveBeenCalledExactlyOnceWith(11, 'SIGNAL');
+        dispatch.isReserved.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(100);
+        await promotion;
+        expect(queue.takeById).toHaveBeenCalledWith(11, 23, 'r1');
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('interruptQueued 消费最早的插队项：后到触发不越过仍在队首的先前插队项', async () => {
+      const { h, queue } = setup();
+      const first = { ...row, id: 23, signalInterrupt: 1, content: '先前插队' };
+      const second = { ...row, id: 24, signalInterrupt: 1, content: '后来插队' };
+      queue.listPending.mockResolvedValue([first, second]);
+      queue.getById.mockImplementation(async (id: number) => (id === 23 ? first : second));
+      queue.takeById.mockImplementation(async (_sid: number, id: number) => ({
+        ...(id === 23 ? first : second), status: 'CLAIMED',
+      }));
+      h.interruptQueued(11, 7, 24);
+      await executor.runAll();
+      expect(queue.takeById).toHaveBeenCalledWith(11, 23, 'r1');
+      expect(queue.takeById).not.toHaveBeenCalledWith(11, 24, 'r1');
+      expect(queue.saveClaimedMessage).toHaveBeenCalledWith(11, 23, 'r1', '先前插队');
+    });
+
+    it('interruptQueued 等待交还超时：不消费、不发 error 帧、消息留在队首', async () => {
+      vi.useFakeTimers();
+      try {
+        const { h, dispatch, queue } = setup();
+        queue.getById.mockResolvedValue({ ...row, signalInterrupt: 1 });
+        dispatch.isReserved.mockResolvedValue(true);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+          h.interruptQueued(11, 7, 23);
+          const task = executor.tasks.shift()!();
+          await vi.advanceTimersByTimeAsync(30_100);
+          await task;
+          expect(queue.takeById).not.toHaveBeenCalled();
+          expect(registry.send).not.toHaveBeenCalledWith(7, expect.objectContaining({ type: 'error' }));
+          expect(h.isPromotionPending(11)).toBe(false);
+          expect(warn).toHaveBeenCalledWith(expect.stringContaining('消息保留在队首'));
+        } finally { warn.mockRestore(); }
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('interruptQueued 与用户立即发送并发：抑制标记保证只有一方进入打断窗口', async () => {
+      const { h, send, queue } = setup();
+      queue.getById.mockResolvedValue({ ...row, signalInterrupt: 1 });
+      h.interruptQueued(11, 7, 23);
+      await send('insert_message', { queueId: 24 });
+      expect(executor.tasks).toHaveLength(1);
+      expect(h.isPromotionPending(11)).toBe(true);
     });
 
     it('唤醒释放超时不抢占、不出队，清理提升意图', async () => {
@@ -473,7 +568,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
         const first = executor.tasks.shift()!;
         const promotion = executor.tasks.shift()!();
         await vi.advanceTimersByTimeAsync(0);
-        expect(agentLoop.requestCancel).toHaveBeenCalledWith(11);
+        expect(agentLoop.requestCancel).toHaveBeenCalledWith(11, 'USER');
         expect(queue.delete).not.toHaveBeenCalled();
         await first();
         await vi.advanceTimersByTimeAsync(100);
@@ -832,7 +927,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
 
     // 恢复执行不在 handler.cancelFlags 簿记里，但 flag 已注册在 agentLoop：必须真正中止执行，
     // 不能落进 pendingCancels（无人消费，执行照跑）。
-    expect(agentLoop.requestCancel).toHaveBeenCalledWith(11);
+    expect(agentLoop.requestCancel).toHaveBeenCalledWith(11, 'USER');
     expect(taskTerminalService.finishExecution).toHaveBeenCalledWith(11, 7, 'CANCELLED', 'exec-recovered', undefined, 'MANUAL', null);
   });
 
@@ -1854,7 +1949,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
       submit.mockRestore();
     }
     // 回补队首的同时必须删掉已落库的 USER，否则下次消费会重复落库同一条消息
-    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null);
+    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null, 0);
     expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 100);
   });
 
@@ -1878,7 +1973,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
     } finally {
       registry.send.mockReset();
     }
-    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null);
+    expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, '#{next}#', null, null, null, null, null, null, null, null, null, 0);
     expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 101);
   });
 
@@ -2065,11 +2160,11 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
 
     const spy = vi.spyOn(handler, 'executePersistedUserPrompt');
     const live = createScheduledLiveExecution(handler);
-    expect(live.length).toBe(9); // 形参表与 ScheduledLiveExecution 对齐，防止回归成漏参 lambda
+    expect(live.length).toBe(10); // 形参表与 ScheduledLiveExecution 对齐（本地 externalEvent/lease + V242 triggerMeta）
 
     await live(session('CLOUD', 'IDLE'), 7, 'sched-5', { id: 94, content: '定时任务' }, undefined, 55);
     expect(spy).toHaveBeenCalledWith(
-      session('CLOUD', 'IDLE'), 7, 'sched-5', { id: 94, content: '定时任务' }, undefined, 55, undefined, undefined, undefined,
+      session('CLOUD', 'IDLE'), 7, 'sched-5', { id: 94, content: '定时任务' }, undefined, 55, undefined, undefined, undefined, undefined,
     );
 
     await executor.runAll();
@@ -2090,6 +2185,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
     // 旧版客户端（mao-agent ≤ 0.1.2 / 旧桌面端）回报的 skill_sync_done 不带 syncId
     registry.sendToLocalClients.mockImplementationOnce(() => {
       void handler.handleTextMessage(ws, JSON.stringify({ type: 'skill_sync_done', sessionId: 11, success: true }));
+      return { targetCount: 1, successCount: 1, failureCount: 0 };
     });
 
     await handler.handleTextMessage(ws, JSON.stringify({
@@ -2270,6 +2366,56 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
     localToolSessionRegistry.isConnected.mockReset();
   });
 
+  it('resendsPendingSkillSyncAfterReconnectOnlyForSameUserAndDevice', async () => {
+    // 重连补发（技能同步可靠性方案 §4.2）：下发瞬间旧连接半开丢帧，客户端重连鉴权成功后
+    // 用同一 syncId 重发原帧；只有 userId + deviceId 同时匹配的本地执行连接会收到，
+    // 他用户连接即使伪造相同 deviceId 也收不到（deviceId 来自可复制的 device.json）。
+    vi.clearAllMocks();
+    registry.getUserId.mockReturnValueOnce(null).mockReturnValue(7);
+    jwtService.getAccessTokenMetadata.mockReturnValue(authMetadata);
+    const pending = {
+      syncId: 'sync-replay-1', userId: 7, deviceId: 'dev-1',
+      event: { type: 'skill_sync_required', sessionId: 11, data: { syncId: 'sync-replay-1', syncUrl: '/v1/skills/sync-package?sessionId=11' } },
+      dispatchedAt: Date.now(), resolve: vi.fn(), reject: vi.fn(),
+    };
+    const pendings = (handler as unknown as { pendingSkillSyncs: Map<number, typeof pending> }).pendingSkillSyncs;
+    pendings.set(11, pending);
+    try {
+      const reconnected: WsSocket = { id: 'ws-replay', readyState: WS_OPEN, send: vi.fn(), close: vi.fn() };
+      await handler.handleTextMessage(reconnected, JSON.stringify({
+        type: 'auth', token: 'valid.jwt.token', client: 'electron',
+        device: { id: 'dev-1', name: 'MyMac', platform: 'darwin' },
+      }));
+      expect(registry.sendToConnection).toHaveBeenCalledWith(reconnected, pending.event);
+
+      // 他用户的连接：即使自报相同 deviceId 也不补发（防跨用户泄漏 sessionId/workspace）
+      registry.getUserId.mockReturnValueOnce(null).mockReturnValue(8);
+      jwtService.getAccessTokenMetadata.mockReturnValue({ userId: 8, expiresAt: Date.now() + 60_000 });
+      registry.sendToConnection.mockClear();
+      const foreign: WsSocket = { id: 'ws-foreign', readyState: WS_OPEN, send: vi.fn(), close: vi.fn() };
+      await handler.handleTextMessage(foreign, JSON.stringify({
+        type: 'auth', token: 'valid.jwt.token', client: 'electron',
+        device: { id: 'dev-1', name: 'Other', platform: 'linux' },
+      }));
+      expect(registry.sendToConnection).not.toHaveBeenCalledWith(foreign, pending.event);
+
+      // 浏览器连接（非本地执行端）：不补发
+      registry.getUserId.mockReturnValueOnce(null).mockReturnValue(7);
+      jwtService.getAccessTokenMetadata.mockReturnValue(authMetadata);
+      registry.sendToConnection.mockClear();
+      const browser: WsSocket = { id: 'ws-browser', readyState: WS_OPEN, send: vi.fn(), close: vi.fn() };
+      await handler.handleTextMessage(browser, JSON.stringify({
+        type: 'auth', token: 'valid.jwt.token', client: 'browser',
+        device: { id: 'dev-1', name: 'MyMac', platform: 'darwin' },
+      }));
+      expect(registry.sendToConnection).not.toHaveBeenCalledWith(browser, pending.event);
+    } finally {
+      pendings.delete(11);
+      registry.hasDeviceConnection.mockReset();
+      registry.hasDeviceConnection.mockReturnValue(false);
+    }
+  });
+
   describe('retry_execution for SUBAGENT sessions', () => {
     function subagentSession(mode: string, phase: string): Session {
       return {
@@ -2322,6 +2468,8 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
       expect(manager.buildRetryContext).toHaveBeenCalledWith(11);
       expect(harnessService.executePrepared).toHaveBeenCalled();
       expect(manager.completeRetry).toHaveBeenCalledWith(10, 55, 'COMPLETED', 2);
+      // 子代理重试不单独发布树信号：树聚合以根主会话为键，子代理 id 发出去无人消费
+      expect(treeSignalPublisher.publishForSession).not.toHaveBeenCalled();
     });
 
     it('marks FAILED when retry execution throws', async () => {
@@ -2696,7 +2844,37 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
       await executor.runAll();
 
       expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 77);
-      expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, 'insert-me', null, 9, 'SCHEDULED', null, null, null, null, null, null);
+      expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(11, 7, 'insert-me', null, 9, 'SCHEDULED', null, null, null, null, null, null, 0);
+      expect(handler.hasExecutionClaim(11)).toBe(false);
+    });
+
+    it('interruptQueued compensates preserving signalInterrupt flag when failure lands after take', async () => {
+      vi.clearAllMocks();
+      executor.tasks.length = 0;
+      registry.getUserId.mockReturnValue(7);
+      sessionService.getSession.mockResolvedValue(session('CLOUD', 'COMPLETED'));
+      sessionService.saveMessage.mockResolvedValue(message(78, 'USER'));
+      sessionService.deleteMessageById.mockResolvedValue(undefined);
+      const queued = {
+        id: 6, sessionId: 11, userId: 7, status: 'PENDING', content: '插队', images: null,
+        sourceType: 'SIGNAL', signalWatcherId: 5, signalSingleTriggeredAt: '2026-12-19 10:00:00', signalInterrupt: 1,
+      };
+      messageQueueService.getById.mockResolvedValue(queued);
+      messageQueueService.takeById.mockResolvedValue({ ...queued, status: 'CLAIMED' });
+      messageQueueService.enqueueHead.mockResolvedValue(undefined);
+      // 第一次 listPending（解析最早插队项）正常返回；第二次（认领后的队列刷新）抛 DB 异常触发补偿
+      messageQueueService.listPending
+        .mockResolvedValueOnce([queued])
+        .mockRejectedValueOnce(new Error('db down'))
+        .mockResolvedValue([]);
+
+      handler.interruptQueued(11, 7, 6);
+      await executor.runAll();
+
+      expect(sessionService.deleteMessageById).toHaveBeenCalledWith(11, 78);
+      expect(messageQueueService.enqueueHead).toHaveBeenCalledWith(
+        11, 7, '插队', null, null, 'SIGNAL', null, null, null, null, 5, '2026-12-19 10:00:00', 1,
+      );
       expect(handler.hasExecutionClaim(11)).toBe(false);
     });
 
@@ -2729,6 +2907,26 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
 
       expect(harnessService.executeFromEvent).toHaveBeenCalled();
       expect(sessionService.updatePhase).toHaveBeenCalledWith(11, 'RESUMING');
+    });
+
+    it('retry on a normal session republishes the tree signal so stale treeFailed is cleared', async () => {
+      vi.clearAllMocks();
+      executor.tasks.length = 0;
+      (handler as unknown as { releaseExecutionBookkeeping: (id: number) => void }).releaseExecutionBookkeeping(11);
+      registry.getUserId.mockReturnValue(7);
+      sessionService.updatePhase.mockReset();
+      sessionService.updatePhase.mockResolvedValue(undefined);
+      sessionService.getSession.mockResolvedValue(session('CLOUD', 'FAILED'));
+      sessionService.saveMessage.mockResolvedValue(message(99, 'USER'));
+      harnessService.prepareMessage.mockResolvedValue('e-retry-tree');
+      harnessService.executeFromEvent.mockResolvedValue(undefined);
+      messageQueueService.listPending.mockResolvedValue([]);
+
+      await handler.handleTextMessage(ws, JSON.stringify({ type: 'retry_execution', sessionId: 11 }));
+      await executor.runAll();
+
+      expect(sessionService.updatePhase).toHaveBeenCalledWith(11, 'RUNNING');
+      expect(treeSignalPublisher.publishForSession).toHaveBeenCalledWith(11);
     });
 
     it('retry still refuses while a live execution is in flight', async () => {
@@ -2888,7 +3086,7 @@ describe('StreamingWsHandler tool_approval.alwaysAllow（V135）', () => {
     closeConnection: vi.fn((socket: WsSocket, reason: string) => socket.close(1003, reason)),
     getUserId: vi.fn(), send: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn(),
     register: vi.fn(), unregister: vi.fn(), hasLocalClientConnection: vi.fn(),
-    sendToLocalClients: vi.fn(), sendToDevice: vi.fn(() => ({ targetCount: 0, successCount: 0, failureCount: 0 })),
+    sendToLocalClients: vi.fn(() => ({ targetCount: 1, successCount: 1, failureCount: 0 })), sendToDevice: vi.fn(() => ({ targetCount: 0, successCount: 0, failureCount: 0 })),
     sendToDeviceFamily: vi.fn(() => ({ targetCount: 1, successCount: 1, failureCount: 0 })),
     hasDeviceConnection: vi.fn(() => false), getDeviceExecutorSocket: vi.fn(() => null), getDeviceId: vi.fn(() => null), getDeviceInfo: vi.fn(() => null),
     getDevice: vi.fn(() => null), getOnlineDeviceIds: vi.fn(() => []), getRefreshResult: vi.fn(),
@@ -2937,7 +3135,7 @@ describe('StreamingWsHandler tool_approval.alwaysAllow（V135）', () => {
     removeCancelFlag: vi.fn(), requestCancel: vi.fn(),
   };
   const shellSessionManager = { closeByConversation: vi.fn() };
-  const skillSyncService = { syncToSession: vi.fn(), getRemovedSkillNames: vi.fn(() => []) };
+  const skillSyncService = { syncToSession: vi.fn(), getRemovedSkillNames: vi.fn(() => []), recordLocalSyncDispatched: vi.fn(), takeLocalSyncDispatchedAt: vi.fn(() => null) };
   const localSkillRegistry = { report: vi.fn(), clear: vi.fn() };
   const localAgentsMdRegistry = { report: vi.fn(), clear: vi.fn() };
   const mcpSyncService = { loadAgentServers: vi.fn(async () => []), buildSyncPayload: vi.fn(() => ({})), clearSession: vi.fn(), resolveServerIdByName: vi.fn(), recordReport: vi.fn() };

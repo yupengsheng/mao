@@ -27,7 +27,7 @@ describe('ToolDispatcher', () => {
   const cloudTool = mockTool('read_file');
   const mcpTool = mockTool('mcp__filesystem__write_file');
   const scheduledTools = [
-    'create_scheduled_task', 'update_scheduled_task', 'list_scheduled_tasks', 'delete_scheduled_task',
+    'create_scheduled_task', 'update_scheduled_task', 'list_scheduled_tasks', 'get_scheduled_task', 'delete_scheduled_task',
   ].map(mockTool);
   const registry = new ToolRegistry([serverTool, cloudTool, mcpTool, ...scheduledTools]);
   const localToolExecutor = { execute: vi.fn() } as unknown as LocalToolExecutor & { execute: ReturnType<typeof vi.fn> };

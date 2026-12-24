@@ -1,13 +1,25 @@
 import { accessSync, mkdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { ASKPASS, gitTokenEnvKey } from '../common/git-askpass.js';
 import { isReservedEnvKey } from '../common/sensitive-env.js';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
 import { formatDateTime } from '../common/json.js';
 import type { OpenRunInput, OpenRunResult, OpenRunService } from '../openapi/open-run.service.js';
-import type { SignalWatcher, SignalWatcherCheck, SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherStatus } from './types.js';
-import { isScriptCompareMode, isSignalCompareMode, isSignalProbeType, isSignalTriggerMode, isSignalWatcherStatus, SIGNAL_PROBE_METHODS, WATCHER_WARNING_TRIGGER_RATE_LIMITED } from './types.js';
+import { OPEN_RUN_MESSAGE_MAX_LENGTH } from '../common/limits.js';
+import type { SignalWatcher, SignalWatcherCheck, SignalBusyMode, SignalCompareMode, SignalProbeType, SignalTriggerMode, SignalWatcherStatus } from './types.js';
+import {
+  isScriptCompareMode,
+  isSignalBusyMode,
+  isSignalCompareMode,
+  isSignalProbeType,
+  isSignalTriggerMode,
+  isSignalWatcherStatus,
+  SIGNAL_AUTO_PAUSE_THRESHOLD_MAX,
+  SIGNAL_AUTO_PAUSE_THRESHOLD_MIN,
+  SIGNAL_PROBE_METHODS,
+  WATCHER_WARNING_TRIGGER_RATE_LIMITED,
+} from './types.js';
 import type { MysqlSignalWatcherRepository, MysqlSignalCheckRepository } from './signal.repository.js';
 import type { SignalSecretCipher } from './signal-cipher.js';
 import { assertProbeHeaders, assertProbeUrl, isSensitiveProbeHeader, maskProbeHeaders, SECRET_MASK } from './probe-validate.js';
@@ -27,12 +39,15 @@ import {
   valueTextForDiff,
 } from './watcher.logic.js';
 
-/** 连续失败自动停用阈值（决策 8，与 openapi/webhook-trigger 的 5 次对齐）。 */
-export const WATCHER_DISABLE_AFTER_FAILURES = 5;
 /** 触发频次上限：同一哨兵每小时最多 4 次（决策 7）。 */
 export const WATCHER_MAX_TRIGGERS_PER_HOUR = 4;
 /** 退避倍率上限（决策 10）。 */
 export const BACKOFF_MAX_FACTOR = 32;
+/**
+ * V243 前的固定停用阈值（旧口径）：生产路径已改用每哨兵 `auto_pause_threshold` 列
+ * （NULL=关闭，见 V248），此常量仅留给按旧行为构造场景的存量用例引用。
+ */
+export const WATCHER_DISABLE_AFTER_FAILURES = 5;
 /** 轮询间隔钳制（分钟）。 */
 export const WATCHER_MIN_INTERVAL_MINUTES = 1;
 export const WATCHER_MAX_INTERVAL_MINUTES = 1440;
@@ -72,6 +87,17 @@ export function toConfiguredViewPath(root: string, realRoot: string, realFull: s
   return `${root}${realFull.slice(realRoot.length)}`;
 }
 
+/**
+ * 排查触发的 OpenRun 入参（V243）：signal.kind='CHECK' 标记不参与合并与空闲队尾探测、
+ * onAdmitted 准入回调拿「落 USER 消息后、长执行前」的结论（两者均为内部构造，
+ * REST 请求体不可指定）。kind 已是 OpenRunSignal 的成员，这里只收窄语义。
+ */
+export interface DiagnosisOpenRunInput extends Omit<OpenRunInput, 'signal' | 'onAdmitted'> {
+  signal: OpenRunInput['signal'] & { kind: 'CHECK' };
+  /** 准入回调：直跑在进入长执行前、入队/插队在队列提交并启动消费后各调用一次。 */
+  onAdmitted?: (sessionId: number) => void;
+}
+
 /** 哨兵停用通知（收件箱 WATCHER_DISABLED kind），装配层适配 InboxService。 */
 export interface WatcherDisableNotifier {
   notifyWatcherDisabled(input: {
@@ -79,6 +105,12 @@ export interface WatcherDisableNotifier {
     watcherId: number;
     watcherName: string;
     failures: number;
+    /** 自动停用阈值（V243）；null=旧口径无阈值（契约兼容保留）。 */
+    threshold: number | null;
+    /** 排查会话 id：准入成功带会话（收件箱可点击跳转），失败/超时为 null。 */
+    sessionId: number | null;
+    /** 排查会话未能启动的原因；成功准入为 null。 */
+    checkError: string | null;
   }): Promise<void>;
 }
 
@@ -99,6 +131,11 @@ export interface WatcherServiceDeps {
   cipher: SignalSecretCipher;
   openRun: OpenRunService;
   disableNotifier?: WatcherDisableNotifier | null;
+  /**
+   * Agent 名称查询（V243 排查提示词用）：可选，未装配（单测）时提示词回退 agentId。
+   * 生产装配传与 openRun 同源的 agentLookup（只需 findById → {id, name}）。
+   */
+  agentLookup?: { findById(id: number): Promise<{ id?: number; name?: string | null } | null> } | null;
   /**
    * 会话读取（复用指针有效性预检用；装配传 sessionService.getSession）。
    * 生产实现在会话不存在时抛 BusinessException(SESSION_NOT_FOUND) 而非返回 null，
@@ -159,7 +196,15 @@ export interface WatcherInput {
   promptTemplate: string;
   /** 触发方式（原始字符串，normalizeInput 白名单校验）；缺省=NEW_SESSION。 */
   triggerMode?: string;
-  /** 指定执行会话 id（仅 SPECIFIED_SESSION 模式消费）：undefined=未下发（编辑沿用库值），null=显式清空，正整数=指定。 */
+  /**
+   * 忙时行为（V244，原始字符串）：undefined=未下发（新建落 QUEUE，编辑沿用库值），
+   * QUEUE/INTERRUPT（大小写不敏感，normalizeInput 白名单校验）。NEW_SESSION 显式 INTERRUPT 拒绝。
+   */
+  busyMode?: string;
+  /**
+   * 指定执行会话 id（仅 SPECIFIED_SESSION 模式消费）：undefined=未下发（编辑沿用库值），
+   * null=显式清空，正整数=指定。非指定模式时由 normalizeInput 单侧归空（防双字段语义漂移）。
+   */
   specifiedSessionId?: number | null;
   /** 探针类型（V213，原始字符串）：缺省=HTTP。 */
   probeType?: string;
@@ -167,6 +212,11 @@ export interface WatcherInput {
   scriptPath?: string | null;
   /** 脚本超时秒数（V213，仅 SCRIPT）：undefined=未下发，null=回到默认 60s。 */
   scriptTimeoutSeconds?: number | null;
+  /**
+   * 连续失败自动停用阈值（V243）：undefined=未下发（编辑沿用库值），null=显式关闭，
+   * 正整数=开启。范围校验（1~100）在 normalizeInput。
+   */
+  autoPauseThreshold?: number | null;
   /** 复制源哨兵 id（仅 create 生效）：敏感请求头与 body 从源行解密继承。 */
   copyFrom?: number | null;
 }
@@ -202,10 +252,14 @@ export interface SignalWatcherView {
   lastChangedAt: string | null;
   consecutiveFailures: number;
   triggerMode: SignalTriggerMode;
+  /** 忙时行为（V244）：QUEUE=排队（默认）/ INTERRUPT=插队纠偏；NEW_SESSION 恒为 QUEUE。 */
+  busyMode: SignalBusyMode;
   /** REUSE_SESSION 模式当前复用的会话 id（只读展示；指针系统维护，不接受提交）。 */
   reuseSessionId: number | null;
   /** SPECIFIED_SESSION 模式的执行会话 id（用户/Agent 指定，保存时校验；NULL=未指定）。 */
   specifiedSessionId: number | null;
+  /** 连续失败自动停用阈值（V243）：null=关闭（不展示或显示「不自动暂停」）。 */
+  autoPauseThreshold: number | null;
   createdAt: string | null;
 }
 
@@ -272,8 +326,10 @@ export class WatcherService {
     }
     const normalized = this.normalizeInput(effective, legacyHeaderValues);
     // 脚本哨兵：保存时校验脚本文件存在/可读/大小/属主边界（执行时还会再验一次，防 TOCTOU）。
+    // 绝对路径入参在落库前归一化为相对 <slug>/<子路径>，DB 契约保持不变。
     if (normalized.probeType === 'SCRIPT') {
-      await this.validateScriptFile(userId, normalized.scriptPath);
+      const absolute = await this.validateScriptFile(userId, normalized.scriptPath);
+      normalized.scriptPath = this.toStoredScriptPath(userId, normalized.scriptPath, absolute);
     }
     // 指定会话：保存时校验（错误前置到表单，避免「保存成功但永远不触发」的静默故障）。
     if (normalized.triggerMode === 'SPECIFIED_SESSION') {
@@ -308,6 +364,10 @@ export class WatcherService {
       reuseSessionId: null,
       // 指定会话随归一化值落库（非指定模式 normalizeInput 已归空；指定模式上方已校验）。
       specifiedSessionId: normalized.specifiedSessionId,
+      // 忙时行为（V244）：新建缺省 QUEUE；NEW_SESSION 已由 normalizeInput 拒绝 INTERRUPT。
+      busyMode: normalized.busyMode ?? 'QUEUE',
+      // 自动停用阈值（V243）：新建缺省 NULL=关闭（normalizeInput 校验后的值）。
+      autoPauseThreshold: normalized.autoPauseThreshold ?? null,
     });
     return this.get(userId, id);
   }
@@ -336,16 +396,24 @@ export class WatcherService {
       jsonPath: input.jsonPath !== undefined ? input.jsonPath : existing.jsonPath,
       promptTemplate: input.promptTemplate ?? existing.promptTemplate,
       triggerMode: input.triggerMode ?? existing.triggerMode,
+      // 忙时行为（V244）：只透传本次显式下发值，不并库值——normalizeInput 要靠它区分
+      // 「显式 INTERRUPT」与「未下发沿用」；未下发时下方 patch 按最终 triggerMode 兜底。
+      busyMode: input.busyMode,
+      // 指定会话三态合并（与 scriptPath 同口径）：未下发沿用库值，显式下发（含 null）才覆盖。
+      // 非指定模式由 normalizeInput 单侧归空；指定模式在 normalize 后统一校验（含 agentId 变更场景）。
       specifiedSessionId: input.specifiedSessionId !== undefined ? input.specifiedSessionId : existing.specifiedSessionId ?? null,
       // V213 三键与 headers 同口径：未下发沿用库值，显式下发（含 null）才覆盖
       probeType: input.probeType ?? existing.probeType,
       scriptPath: input.scriptPath !== undefined ? input.scriptPath : existing.scriptPath,
       scriptTimeoutSeconds: input.scriptTimeoutSeconds !== undefined ? input.scriptTimeoutSeconds : existing.scriptTimeoutSeconds,
+      // 自动停用阈值（V243）三态合并：未下发沿用库值，显式下发（含 null）才覆盖
+      autoPauseThreshold: input.autoPauseThreshold !== undefined ? input.autoPauseThreshold : existing.autoPauseThreshold,
     };
     const normalized = this.normalizeInput(merged, legacyHeaderValues);
-    // 脚本哨兵：编辑后仍需脚本文件校验（路径可能被改、文件可能已删）
+    // 脚本哨兵：编辑后仍需脚本文件校验（路径可能被改、文件可能已删）；绝对路径同样归一化后落库。
     if (normalized.probeType === 'SCRIPT') {
-      await this.validateScriptFile(userId, normalized.scriptPath);
+      const absolute = await this.validateScriptFile(userId, normalized.scriptPath);
+      normalized.scriptPath = this.toStoredScriptPath(userId, normalized.scriptPath, absolute);
     }
     // 指定会话：以归一化后的 agentId 校验合并值。改 agentId 且未重选时库值必然不匹配新 Agent，
     // 严格报错让用户一次改对（不静默清列降级——那会变成另一个看不懂的「必须选择执行会话」）。
@@ -378,6 +446,9 @@ export class WatcherService {
       scriptPath: normalized.scriptPath,
       scriptTimeoutSeconds: normalized.scriptTimeoutSeconds,
       triggerMode: normalized.triggerMode,
+      // 忙时行为（V244）：显式下发才覆盖；未下发沿用库值，但切到 NEW_SESSION 时自动归 QUEUE。
+      busyMode: normalized.busyMode
+        ?? (normalized.triggerMode === 'NEW_SESSION' ? 'QUEUE' : existing.busyMode ?? 'QUEUE'),
       // 复用指针维护（D8 模型 B：指针系统维护，用户不选会话）：
       // - 切出复用模式（含从复用切到新建）→ 清指针；「REUSE → NEW → REUSE」往返即手动重置入口；
       // - agentId 变更 → 旧指针指向的会话属于旧 Agent，openRun 会以「只能触发该会话所属的
@@ -387,6 +458,10 @@ export class WatcherService {
         : null,
       // 指定会话随归一化值写回：非指定模式恒 null（切模式即自动清列），指定模式为已校验值。
       specifiedSessionId: normalized.specifiedSessionId,
+      // 自动停用阈值（V243）：显式下发（含 null）才覆盖，未下发沿用库值。
+      autoPauseThreshold: normalized.autoPauseThreshold !== undefined
+        ? normalized.autoPauseThreshold
+        : existing.autoPauseThreshold,
     };
     if (resetBaseline) {
       patch.lastValueHash = null;
@@ -675,6 +750,8 @@ export class WatcherService {
         // 传本次读到的快照值：repo 只在「库内仍等于该值」时才清零，
         // 避免把探针在途期间并发累加的失败计数打回 0（BUG-N）
         consecutiveFailures: watcher.consecutiveFailures ?? 0,
+        // 基线 CAS（BUG-15）：在途期间编辑判定字段会重置基线，此处只在库内仍是快照值（null）时回写
+        expectedLastValueHash: watcher.lastValueHash,
       });
       return;
     }
@@ -685,6 +762,8 @@ export class WatcherService {
         lastValueSnippet: newText,
         lastChangedAt: watcher.lastChangedAt,
         consecutiveFailures: watcher.consecutiveFailures ?? 0,
+        // 基线 CAS（BUG-15）：oldSnippet 与判定基准都来自开头的快照，基线被重置就放弃回写
+        expectedLastValueHash: watcher.lastValueHash,
       });
       return;
     }
@@ -754,8 +833,9 @@ export class WatcherService {
         source: 'SIGNAL',
         sessionId: targetSessionId, // null = 新建（NEW_SESSION 或复用模式首触）
         admissionBinding: { kind: 'SIGNAL_WATCHER', watcherId: watcher.id! },
-        // 内部身份：让同一哨兵的相邻排队触发合并成一条交给 Agent（技术方案 2026-12-15）
-        signal: { watcherId: watcher.id!, triggeredAt },
+        // 内部身份：让同一哨兵的相邻排队触发合并成一条交给 Agent（技术方案 2026-12-15）；
+        // 忙时行为（V244）随身份传递，探针在途期间的编辑立即生效（与 triggerMode 同口径）。
+        signal: { watcherId: watcher.id!, triggeredAt, busyMode: effectiveBusyMode(fresh) },
       });
       sessionId = outcome.sessionId;
       harnessLog(
@@ -790,6 +870,8 @@ export class WatcherService {
         lastChangeNewSnippet: truncateSnippet(newText),
         lastChangedAt: formatDateTime(Date.now()),
         consecutiveFailures: watcher.consecutiveFailures ?? 0,
+        // 基线 CAS（BUG-15）：触发期间判定字段被编辑（基线已重置）时不回写旧配置快照
+        expectedLastValueHash: watcher.lastValueHash,
       });
       return;
     }
@@ -811,6 +893,8 @@ export class WatcherService {
       lastChangedAt: watcher.lastChangedAt,
       consecutiveFailures: watcher.consecutiveFailures ?? 0,
       resetFailures: false,
+      // 基线 CAS（BUG-15）：同上，基线被重置时放弃推进旧快照 hash
+      expectedLastValueHash: watcher.lastValueHash,
     });
     await this.recordFailure(watcher, failure, result.httpStatus, result.durationMs, checkId);
   }
@@ -919,14 +1003,16 @@ export class WatcherService {
       warning: null,
     });
     const backoffMinutes = watcher.intervalMinutes * Math.min(2 ** watcher.consecutiveFailures, BACKOFF_MAX_FACTOR);
-    const updated = await this.deps.watcherRepo.recordFailure(watcher.id, backoffMinutes, WATCHER_DISABLE_AFTER_FAILURES);
+    const updated = await this.deps.watcherRepo.recordFailure(watcher.id, backoffMinutes);
     // 更新不到（行已被删 / 已非 ACTIVE）：删掉刚写的孤儿 check 行
     if (updated == null) {
       await this.deps.checkRepo.remove(checkId).catch(() => undefined);
       return;
     }
+    // 停用转换（V243）：条件更新从 ACTIVE 置成 DISABLED 的那一次才触发排查会话与站内信，
+    // 天然一次——阈值关闭时 IF 恒取原值，返回行必为 ACTIVE，不会误入此分支。
     if (updated.status === 'DISABLED' && watcher.status === 'ACTIVE') {
-      await this.notifyDisabled(updated);
+      await this.onAutoDisabled(updated);
     }
   }
 
@@ -934,17 +1020,166 @@ export class WatcherService {
     await this.deps.checkRepo.markError(checkId, errorMessage(error).slice(0, 500));
   }
 
-  private async notifyDisabled(watcher: SignalWatcher): Promise<void> {
+  /**
+   * 达阈值自动停用（V243）的收尾：沿用哨兵自己的会话目标发起一次排查会话，
+   * 拿到准入结论后写 WATCHER_DISABLED 站内信（成功带会话 id，失败/超时带原因）。
+   * 排查触发不占限流、不写 check 行、不动基线与失败计数；异常不上抛（调度器契约），
+   * 启动失败不重试、不复活哨兵，原因进站内信兜底。
+   */
+  private async onAutoDisabled(watcher: SignalWatcher): Promise<void> {
     if (watcher.id == null) return;
+    let sessionId: number | null = null;
+    let checkError: string | null = null;
+    try {
+      sessionId = await this.startDiagnosisSession(watcher);
+    } catch (e) {
+      checkError = errorMessage(e);
+      harnessLog('warn', `[signal] diagnosis trigger failed watcherId=${watcher.id}: ${checkError}`);
+    }
     try {
       await this.deps.disableNotifier?.notifyWatcherDisabled({
         userId: watcher.userId,
         watcherId: watcher.id,
         watcherName: watcher.name,
-        failures: watcher.consecutiveFailures,
+        failures: Number(watcher.consecutiveFailures ?? 0),
+        threshold: watcher.autoPauseThreshold ?? null,
+        sessionId,
+        checkError,
       });
     } catch (e) {
       console.warn(`[signal] failed to notify watcher disabled, id=${watcher.id}: ${errorMessage(e)}`);
+    }
+  }
+
+  /**
+   * 发起排查会话（技术方案 2026-12-19 §4.1）：复用哨兵会话目标（NEW/REUSE/SPECIFIED）
+   * 构造 source=SIGNAL 的检查触发。返回准入成功的会话 id；准入失败/超时抛异常。
+   * 不等待整轮执行结束（fire-and-forget 的准入结论源，见 onAdmitted 包装）。
+   */
+  private async startDiagnosisSession(watcher: SignalWatcher): Promise<number> {
+    // 停用后复读行（触发期间用户可能改配置）：会话目标与失败计数以库内最新值为准
+    const fresh = await this.deps.watcherRepo.findById(watcher.id!);
+    if (fresh == null) {
+      throw new Error('哨兵已被删除，无法发起排查会话');
+    }
+    let targetSessionId: number | null = null;
+    if (fresh.triggerMode === 'REUSE_SESSION') {
+      let reuseId = fresh.reuseSessionId;
+      if (reuseId != null && !(await this.isReusableSession(fresh, reuseId))) {
+        // 指针失效清库按新建处理（与日常触发同口径），准入成功后回写新指针
+        reuseId = null;
+        await this.deps.watcherRepo.update(fresh.id!, fresh.userId, { reuseSessionId: null });
+      }
+      targetSessionId = reuseId;
+    } else if (fresh.triggerMode === 'SPECIFIED_SESSION') {
+      if (fresh.specifiedSessionId == null) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, '指定会话模式未配置执行会话，排查会话未能启动');
+      }
+      // 指定会话失效不降级新建（与日常触发不静默改道同口径），直接判「未能启动」
+      await this.assertSpecifiedSession(fresh.userId, fresh.specifiedSessionId, fresh.agentId);
+      targetSessionId = fresh.specifiedSessionId;
+    }
+    const prompt = await this.renderDiagnosisPrompt(fresh);
+    const triggeredAt = formatDateTime(Date.now());
+    const conclusion = await this.runTriggerForAdmission({
+      userId: fresh.userId,
+      agentId: fresh.agentId,
+      message: prompt,
+      source: 'SIGNAL',
+      sessionId: targetSessionId, // null = 新建（NEW_SESSION 或复用模式指针失效）
+      // 内部身份带 kind：CHECK 排除在合并与空闲队尾探测之外（排查消息独立成条）；
+      // 忙时行为（V244）同样随身份传递，排查触发沿用哨兵的忙时配置。
+      signal: { watcherId: fresh.id!, triggeredAt, kind: 'CHECK', busyMode: effectiveBusyMode(fresh) },
+      onAdmitted: (admittedSessionId: number) => {
+        // 复用模式新建的排查会话回写指针（与日常触发同口径）；失败只告警不影响准入结论
+        if (fresh.triggerMode === 'REUSE_SESSION' && targetSessionId == null) {
+          this.deps.watcherRepo.update(fresh.id!, fresh.userId, { reuseSessionId: admittedSessionId })
+            .catch((e: unknown) => console.warn(`[signal] failed to persist reuse session pointer after diagnosis, watcherId=${fresh.id}: ${errorMessage(e)}`));
+        }
+      },
+    });
+    return conclusion;
+  }
+
+  /**
+   * 排查提示词（技术方案 2026-12-19 §4.2）：固定模板，不读取/不解密请求头与请求体明文。
+   * 最近失败记录取 checkRepo 中 error 非空的行（时间倒序，含本轮），列表为空写「无历史失败记录」；
+   * 总长受 OPEN_RUN_MESSAGE_MAX_LENGTH 约束，超限时按条截断。
+   */
+  private async renderDiagnosisPrompt(watcher: SignalWatcher): Promise<string> {
+    const checks = await this.deps.checkRepo.listByWatcher(watcher.id!, 1, 10);
+    const failures = checks.filter((c) => c.error != null);
+    const agent = await this.deps.agentLookup?.findById(watcher.agentId).catch(() => null);
+    const lines: string[] = [];
+    for (const f of failures) {
+      const code = f.httpStatus != null ? `HTTP ${f.httpStatus}` : f.exitCode != null ? `exit ${f.exitCode}` : '未知来源';
+      lines.push(`- ${f.checkedAt ?? '未知时间'} / ${code} / ${(f.error ?? '').slice(0, 200)}`);
+    }
+    const failureList = lines.length > 0 ? lines.join('\n') : '- 无历史失败记录';
+    const base = [
+      `信号哨兵「${watcher.name}」连续失败 ${Number(watcher.consecutiveFailures ?? 0)} 次（自动停用阈值 ${watcher.autoPauseThreshold ?? '未配置'}），已自动停用，请排查原因并汇报。`,
+      '',
+      '哨兵信息：',
+      `- ID：${watcher.id}`,
+      `- Agent：${agent?.name ?? agent?.id ?? watcher.agentId}`,
+      `- 探针：${watcher.probeType === 'SCRIPT' ? `脚本 ${watcher.scriptPath ?? '未知'}` : `${watcher.method} ${watcher.url}`}`,
+      `- 轮询间隔：${watcher.intervalMinutes} 分钟`,
+      '',
+      '最近失败记录（时间 / 状态码或退出码 / 错误摘要）：',
+      failureList,
+      '',
+      '请检查目标接口/脚本是否可达、鉴权或凭据是否过期、返回内容/脚本输出是否异常，给出原因判断和修复建议。不要自动修改哨兵配置或重新启用哨兵，等待用户决定。',
+    ].join('\n');
+    // 排查提示词超长按条截断失败记录而非报错（message 长度上限与开放触发同源）
+    if (base.length <= OPEN_RUN_MESSAGE_MAX_LENGTH) return base;
+    const trimmed = base.split('\n');
+    const headCount = 9; // 模板固定行数（失败列表前）
+    const tailCount = 2; // 模板固定行数（失败列表后空行 + 要求段）
+    const budget = OPEN_RUN_MESSAGE_MAX_LENGTH - (base.length - failureList.length);
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of lines) {
+      if (used + line.length + 1 > budget) break;
+      kept.push(line);
+      used += line.length + 1;
+    }
+    return [...trimmed.slice(0, headCount), ...(kept.length > 0 ? kept : ['- 失败记录过长已截断']), ...trimmed.slice(trimmed.length - tailCount)].join('\n');
+  }
+
+  /**
+   * 排查触发的准入结论源（技术方案 2026-12-19 §4.1）：包装 runTrigger 的 60 秒上限，
+   * 但结论来自 onAdmitted 回调而非 openRun 返回值——直跑路径 openRun.run 要等整轮
+   * 执行完才 resolve，直接 await 它会卡满整轮；超时不判失败不重试，抛异常由
+   * onAutoDisabled 按「未能启动」口径写站内信。
+   */
+  private async runTriggerForAdmission(input: DiagnosisOpenRunInput): Promise<number> {
+    const timeoutMs = this.deps.triggerTimeoutMs ?? WATCHER_TRIGGER_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        const wrapped: DiagnosisOpenRunInput = {
+          ...input,
+          onAdmitted: (sessionId: number) => {
+            try {
+              input.onAdmitted?.(sessionId);
+            } catch (e) {
+              console.warn(`[signal] onAdmitted callback failed: ${errorMessage(e)}`);
+            }
+            resolve(sessionId);
+          },
+        };
+        // openRun 本身不许抛进 promise 链外层：异常/超时都只 reject 本 promise，执行继续在后台
+        this.deps.openRun.run(wrapped).catch((e: unknown) => {
+          // 已 resolve（准入成功）后执行阶段的异常不影响结论；未准入的异常按启动失败处理
+          reject(e);
+        });
+        timer = setTimeout(() => {
+          reject(new Error(`排查会话准入等待超时：${Math.round(timeoutMs / 1000)} 秒内未完成会话准入`));
+        }, timeoutMs);
+        timer.unref?.();
+      });
+    } finally {
+      if (timer != null) clearTimeout(timer);
     }
   }
 
@@ -958,11 +1193,11 @@ export class WatcherService {
     try {
       accessSync(absolute);
     } catch {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本文件不存在：${scriptPath}（请先在工作区上传或让 Agent 编写）`);
+      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本文件不存在：${scriptPath}（解析路径：${absolute}）`);
     }
     const stat = statSync(absolute);
     if (!stat.isFile()) {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本路径不是文件：${scriptPath}`);
+      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本路径不是文件：${scriptPath}（解析路径：${absolute}）`);
     }
     if (stat.size > SCRIPT_PROBE_MAX_FILE_BYTES) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本文件过大（上限 ${Math.floor(SCRIPT_PROBE_MAX_FILE_BYTES / 1024)}KB）`);
@@ -1005,21 +1240,72 @@ export class WatcherService {
     const root = rootResolver(userId);
     const realRoot = realpathSafe(root);
     if (realRoot == null) {
-      // 用户根 / projects 目录尚未创建：脚本文件必然不存在，给出与「文件缺失」一致的文案
-      //（而不是「存储根不存在」把配置问题甩给用户）
-      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本文件不存在：${scriptPath}（请先在工作区上传或让 Agent 编写）`);
+      // 用户根 / projects 目录尚未创建：把根路径与「路径该怎么写」一起回给调用方，避免 Agent 反复试错。
+      throw new BusinessException(
+        ErrorCode.PARAM_INVALID,
+        `项目工作区根目录不存在：${root}（脚本路径需相对该目录，形如 <项目名>/sentinels/check.sh）`,
+      );
     }
-    const full = resolve(root, scriptPath);
+    // 2026-12：允许本人 projects 根内的绝对路径（Agent 在通道会话里用 write_file 绝对路径写脚本后可直接填）。
+    // 绝对路径先做纯词法前缀判断：根外直接拒绝且不探测目标是否存在（避免成为宿主文件存在性侧信道）；
+    // 根内的再走 realpath，防软链逃逸。配置根与 realRoot 两个前缀都认：存储根是挂载软链时，
+    // realpath / `pwd -P` 拿到的是 realRoot 视角的绝对路径。
+    const full = isAbsolute(scriptPath) ? resolve(scriptPath) : resolve(root, scriptPath);
+    if (isAbsolute(scriptPath) && !isUnder(full, resolve(root)) && !isUnder(full, realRoot)) {
+      throw new BusinessException(
+        ErrorCode.PARAM_INVALID,
+        `脚本路径越出项目工作区：${scriptPath}（项目工作区根：${root}）`,
+      );
+    }
     const realFull = realpathSafe(full);
     if (realFull == null) {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本文件不存在：${scriptPath}（请先在工作区上传或让 Agent 编写）`);
+      const projectDir = isAbsolute(scriptPath) ? null : projectDirOf(root, scriptPath);
+      if (projectDir != null && realpathSafe(projectDir) == null) {
+        throw new BusinessException(
+          ErrorCode.PARAM_INVALID,
+          `项目不存在：${projectDir}（请先创建项目再放置脚本；项目工作区根：${root}）`,
+        );
+      }
+      throw new BusinessException(
+        ErrorCode.PARAM_INVALID,
+        `脚本文件不存在：${scriptPath}（解析路径：${full}；项目工作区根：${root}）`,
+      );
     }
     if (!isUnder(realFull, realRoot)) {
-      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本路径越出项目工作区：${scriptPath}`);
+      throw new BusinessException(
+        ErrorCode.PARAM_INVALID,
+        `脚本路径越出项目工作区：${scriptPath}（解析路径：${full}；项目工作区根：${root}）`,
+      );
     }
     // 安全校验使用 realpath，执行时仍必须返回配置视角路径；存储根可能是
     // Docker 挂载使用的软链，直接传 realFull 会让容器内找不到同一脚本。
     return toConfiguredViewPath(root, realRoot, realFull);
+  }
+
+  /**
+   * 落库路径（DB 契约：相对 projects 根的 `<slug>/<子路径>`）：
+   * - 相对路径入参原样保留（不解析软链——用户写的软链指示器不能被改写成真实目标，
+   *   否则「换软链即换脚本」失效，且 update 改名会因路径变化误重置基线）；
+   * - 绝对路径入参做词法归一化（`resolve` 后 relative，不 realpath），词法越界时退回
+   *   realpath 视角的相对路径（绝对路径经软链指回根内的场景）。
+   */
+  private toStoredScriptPath(userId: number, inputPath: string | null, validatedAbsolute: string): string {
+    if (inputPath == null || inputPath.trim() === '') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '脚本哨兵必须填写脚本路径');
+    }
+    const trimmed = inputPath.trim();
+    if (!isAbsolute(trimmed)) return trimmed;
+    const root = this.deps.scriptProjectsRoot?.(userId);
+    if (root == null) return trimmed;
+    const lexical = relative(resolve(root), resolve(trimmed));
+    if (lexical !== '' && lexical !== '..' && !lexical.startsWith(`..${sep}`) && !isAbsolute(lexical)) {
+      return lexical.split(sep).join('/');
+    }
+    const fallback = relative(root, validatedAbsolute);
+    if (fallback === '' || fallback === '..' || fallback.startsWith(`..${sep}`) || isAbsolute(fallback)) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, `脚本路径无法归一化到项目工作区：${inputPath}`);
+    }
+    return fallback.split(sep).join('/');
   }
 
   /**
@@ -1035,6 +1321,15 @@ export class WatcherService {
     if (home != null && home !== '') env.HOME = home;
     if (watcher.id != null) env.MAO_WATCHER_ID = String(watcher.id);
     env.MAO_WATCHER_NAME = watcher.name;
+    // 会话语义（2026-12）：哨兵存在触发目标会话时下发 MAO_SESSION_ID，脚本可经
+    // `mao ... --session-id current` 把结果/状态操作回该会话；NEW_SESSION（尚未产生
+    // 会话）与 REUSE_SESSION（指针未建立）为 null，不下发。
+    const probeSessionId = watcher.triggerMode === 'SPECIFIED_SESSION'
+      ? watcher.specifiedSessionId
+      : watcher.triggerMode === 'REUSE_SESSION' ? watcher.reuseSessionId : null;
+    if (probeSessionId != null && Number.isInteger(probeSessionId) && probeSessionId > 0) {
+      env.MAO_SESSION_ID = String(probeSessionId);
+    }
 
     const userId = watcher.userId;
     const [maoToken, ecpToken, gitTokens, larkUat, baseUrl, envVars] = await Promise.all([
@@ -1133,6 +1428,10 @@ export class WatcherService {
     scriptTimeoutSeconds: number | null;
     triggerMode: SignalTriggerMode;
     specifiedSessionId: number | null;
+    /** undefined=未下发（新建落 QUEUE，编辑沿用库值）；QUEUE/INTERRUPT=显式下发。 */
+    busyMode?: SignalBusyMode;
+    /** undefined=未下发（编辑沿用库值），null=关闭，1~100=开启。 */
+    autoPauseThreshold?: number | null;
   } {
     const name = (input.name ?? '').trim();
     if (name.length === 0 || name.length > 128) {
@@ -1225,6 +1524,36 @@ export class WatcherService {
       }
       specifiedSessionId = raw;
     }
+    // 忙时行为（V244）：undefined=未下发（新建落 QUEUE / 编辑沿用库值），白名单 QUEUE/INTERRUPT。
+    // 最终 triggerMode 为 NEW_SESSION 时显式 INTERRUPT 拒绝（每次新建空会话无忙时冲突）。
+    let busyMode: SignalBusyMode | undefined;
+    if (input.busyMode !== undefined) {
+      const raw = input.busyMode.trim().toUpperCase();
+      if (!isSignalBusyMode(raw)) {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, '忙时行为仅支持 QUEUE/INTERRUPT');
+      }
+      if (triggerMode === 'NEW_SESSION' && raw === 'INTERRUPT') {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, '每次新建会话模式不支持忙时插队（busyMode 仅支持 QUEUE）');
+      }
+      busyMode = raw;
+    }
+    // 自动停用阈值（V243）：undefined=未下发（编辑沿用库值，normalize 不产出该键），
+    // null=关闭，正整数限 1~100。0/负数/小数/越界一律拒绝，避免「0=每次失败都停」这类误解。
+    let autoPauseThreshold: number | null | undefined;
+    if (input.autoPauseThreshold !== undefined) {
+      if (input.autoPauseThreshold == null) {
+        autoPauseThreshold = null;
+      } else {
+        const raw = Number(input.autoPauseThreshold);
+        if (!Number.isInteger(raw) || raw < SIGNAL_AUTO_PAUSE_THRESHOLD_MIN || raw > SIGNAL_AUTO_PAUSE_THRESHOLD_MAX) {
+          throw new BusinessException(
+            ErrorCode.PARAM_INVALID,
+            `自动停用阈值需为 ${SIGNAL_AUTO_PAUSE_THRESHOLD_MIN}~${SIGNAL_AUTO_PAUSE_THRESHOLD_MAX} 的整数`,
+          );
+        }
+        autoPauseThreshold = raw;
+      }
+    }
     return {
       name,
       agentId: input.agentId,
@@ -1241,6 +1570,8 @@ export class WatcherService {
       scriptTimeoutSeconds,
       triggerMode,
       specifiedSessionId,
+      busyMode,
+      autoPauseThreshold,
     };
   }
 
@@ -1270,6 +1601,8 @@ export class WatcherService {
    *   键在源行不存在（用户改了键名）→ 抛「请求头 X 需要填写新的值」，强制重填；
    * - body 未下发（undefined）且方法为 POST → 继承源行解密 body
    *   （源行无 body 时继承 null，由 normalizeInput 的 POST 必填校验拦住）；
+   * - autoPauseThreshold / busyMode 未下发 → 继承源行值（与其它非敏感配置同口径；
+   *   busyMode 在最终 triggerMode 为 NEW_SESSION 时不继承，避免非法组合）；
    * - 其余字段（含 triggerMode）随请求体原样下发，reuseSessionId 不继承（create 置空）。
    */
   private async applyCopyInheritance(userId: number, input: WatcherInput): Promise<{ input: WatcherInput; legacyHeaderValues: ReadonlySet<string> }> {
@@ -1283,9 +1616,19 @@ export class WatcherService {
     if (body === undefined && (input.method ?? 'GET').trim().toUpperCase() === 'POST') {
       body = this.decryptBody(source.body);
     }
+    const autoPauseThreshold = input.autoPauseThreshold !== undefined
+      ? input.autoPauseThreshold
+      : source.autoPauseThreshold ?? null;
+    // 忙时行为（V244）：未下发时继承源行值（与 autoPauseThreshold 同口径）；但最终
+    // triggerMode 为 NEW_SESSION 时不继承（否则「只传 copyFrom、不传 triggerMode」或小写
+    // new_session 会继承出 INTERRUPT + NEW_SESSION 的非法组合）。
+    const effectiveTriggerMode = (input.triggerMode ?? 'NEW_SESSION').trim().toUpperCase();
+    const busyMode = input.busyMode !== undefined
+      ? input.busyMode
+      : (effectiveTriggerMode === 'NEW_SESSION' ? undefined : source.busyMode);
     // 源行存量值全部豁免 D4：源哨兵头里的旧 `{{...}}` 字面量随复制继承落到副本，
     // 副本落库的仍是同样的字面量，执行态与源哨兵一致（原样直发）。
-    return { input: { ...input, headers, body }, legacyHeaderValues: new Set(Object.values(storedHeaders)) };
+    return { input: { ...input, headers, body, autoPauseThreshold, busyMode }, legacyHeaderValues: new Set(Object.values(storedHeaders)) };
   }
 
   /**
@@ -1468,8 +1811,10 @@ export class WatcherService {
       lastChangedAt: row.lastChangedAt,
       consecutiveFailures: Number(row.consecutiveFailures ?? 0),
       triggerMode: row.triggerMode,
+      busyMode: effectiveBusyMode(row),
       reuseSessionId: row.reuseSessionId ?? null,
       specifiedSessionId: row.specifiedSessionId ?? null,
+      autoPauseThreshold: row.autoPauseThreshold ?? null,
       lastValueSnippet: row.lastValueSnippet ?? null,
       lastChangeOldSnippet: row.lastChangeOldSnippet ?? null,
       lastChangeNewSnippet: row.lastChangeNewSnippet ?? null,
@@ -1490,6 +1835,12 @@ function canonicalHeaders(headers: Record<string, string> | null): Record<string
 }
 
 /** 库内原文 → 用于与入参比对的原始值（判定字段是否变化）。 */
+function effectiveBusyMode(row: Pick<SignalWatcher, 'triggerMode' | 'busyMode'>): SignalBusyMode {
+  // NEW_SESSION 恒为 QUEUE：防御存量/外部改库留下的非法组合（API 写入已保证不产生）。
+  if (row.triggerMode === 'NEW_SESSION') return 'QUEUE';
+  return row.busyMode ?? 'QUEUE';
+}
+
 function existingRaw(existing: SignalWatcher, field: keyof WatcherInput, service: WatcherService): unknown {
   switch (field) {
     case 'url': return existing.url;
@@ -1508,11 +1859,12 @@ function existingRaw(existing: SignalWatcher, field: keyof WatcherInput, service
   }
 }
 
-/** 脚本路径格式校验（V213，纯函数）：项目工作区内相对路径 `<slug>/<子路径>`。 */
+/**
+ * 脚本路径格式校验（V213，纯函数）：项目工作区内相对路径 `<slug>/<子路径>`。
+ * 接受绝对路径（限本人 projects 根内，归属校验在 resolveScriptPathWithinProjectsRoot）；
+ * 两种形态都不允许 `..` 段。
+ */
 function assertScriptPathFormat(scriptPath: string): void {
-  if (isAbsolute(scriptPath)) {
-    throw new BusinessException(ErrorCode.PARAM_INVALID, '脚本路径必须是项目工作区内的相对路径（如 my-project/sentinels/check.sh）');
-  }
   const segments = scriptPath.split('/');
   if (segments.some((segment) => segment === '..')) {
     throw new BusinessException(ErrorCode.PARAM_INVALID, '脚本路径不允许包含 .. 段');
@@ -1529,6 +1881,12 @@ function realpathSafe(target: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** 相对脚本路径的首段（项目名）→ 项目目录绝对路径；无有效首段返回 null。 */
+function projectDirOf(root: string, scriptPath: string): string | null {
+  const first = scriptPath.split('/').find((segment) => segment !== '' && segment !== '.');
+  return first == null ? null : resolve(root, first);
 }
 
 /** ScriptProbeResult → 既有判定管线的 ProbeResult（httpStatus 恒 null，exit code 由 check 行独立记录）。 */

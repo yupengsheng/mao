@@ -3,7 +3,7 @@
     <template v-if="!panelCollapsed">
       <div class="resize-handle" @mousedown="onResizeStart" @touchstart.prevent="onResizeStart"></div>
 
-      <!-- 顶部吸顶分段页签栏：带图标与 Git 变更实时徽标，滚动时透出轻阴影 -->
+      <!-- 顶部吸顶分段页签栏：带图标，滚动时透出轻阴影 -->
       <div class="inspector-header" :class="{ 'is-scrolled': isWorkspaceScrolled && inspectorActiveTab === 'workspace' }">
         <div class="inspector-tabs" role="tablist" aria-label="任务面板">
           <button
@@ -52,7 +52,6 @@
               <path d="M4.5 5.25v5.5M11.5 7.75c0 2-1.2 2.75-3.2 2.75H4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
             </svg>
             <span>Git</span>
-            <span v-if="gitTabBadgeCount > 0" class="tab-badge">{{ gitTabBadgeCount > 99 ? '99+' : gitTabBadgeCount }}</span>
           </button>
         </div>
       </div>
@@ -844,7 +843,6 @@ import type { WorkspaceGitProvider } from '../../composables/workspace-git-provi
 import { useGitStatus } from '../../composables/useGitStatus'
 import { useGitRepos } from '../../composables/useGitRepos'
 import { useGitOperations } from '../../composables/useGitOperations'
-import { useModelContext } from '../../composables/useModelContext'
 import { useStreamWS } from '../../composables/useStreamWS'
 import { useSessionAutomation } from '../../composables/useSessionAutomation'
 import { getSessionCompaction } from '../../api'
@@ -877,8 +875,6 @@ const props = defineProps<{
   contextWindow?: ContextWindowInfo | null
   /** 当前展示对象：chat=主会话 / side_task=边路任务 / subagent=子代理 */
   viewType?: 'chat' | 'side_task' | 'subagent'
-  /** 当前展示会话的模型 id（上下文占比分母优先使用，缺失回退主会话模型） */
-  modelId?: number
   /** 新建会话：尚无会话 id，状态 / 上下文 / 智能体 / 工作区用输入区的当前选择占位 */
   isNewTask?: boolean
   workspaceMode?: string
@@ -911,17 +907,6 @@ const dispatch = computed(() => props.sessionId ? sessionStore.getSessionDispatc
 const canSwitchAgent = computed(() =>
   !props.isNewTask && (props.viewType === 'chat' || props.viewType === 'side_task') && !!props.agentId,
 )
-
-// Get current session's modelId — 子会话场景优先使用 TaskView 传入的 modelId
-const currentModelId = computed(() => {
-  if (props.modelId != null) return props.modelId
-  if (!props.sessionId) return undefined
-  const session = sessionStore.sessions.find(s => String(s.id) === String(props.sessionId))
-  return session?.modelId
-})
-
-// Get model's max context window tokens
-const { maxTokens } = useModelContext(currentModelId)
 
 const inspectorActiveTab = ref<'workspace' | 'filetree' | 'git'>('workspace')
 const contextDrawerOpen = ref(false)
@@ -1170,12 +1155,6 @@ const showGitTab = computed(() => {
   return gitLoading.value
 })
 
-/** Git 页签角标计数：多仓库显示有变更的仓库数，单仓库显示变更文件数。 */
-const gitTabBadgeCount = computed(() => {
-  if (multiRepoMode.value) return changedRepos.value.length
-  return gitStatus.value?.changedFileCount ?? 0
-})
-
 // 上下文详情抽屉：任何有会话 id 的可检视对象都能打开（子代理除外）
 const showContextDrawer = computed(() => !!props.sessionId && props.viewType !== 'subagent')
 
@@ -1273,11 +1252,10 @@ function formatPayloadBytes(bytes: number): string {
   return mb >= 10 ? `${mb.toFixed(1)} MB` : `${mb.toFixed(2)} MB`
 }
 
+// 上下文窗口分母的唯一来源：后端每轮按「生效窗口」算好、随上下文清单下发的 estimatedWindowTokens。
+// 环和百分比都只读这一个值，避免另起 GET /models/:id 读取带来的竞态、modelId 解析失败与口径不一致。
 const effectiveWindowTokens = computed<number | null>(() =>
-  contextManifest.value?.estimatedWindowTokens
-  ?? maxTokens.value
-  ?? props.contextWindow?.maxTokens
-  ?? null,
+  contextManifest.value?.estimatedWindowTokens ?? null,
 )
 function tokensPct(tokens: number): number | null {
   const w = effectiveWindowTokens.value
@@ -1612,8 +1590,9 @@ const contextTokens = computed(() => {
 })
 
 const contextPercentage = computed(() => {
-  if (!contextTokens.value || !maxTokens.value) return null
-  return (contextTokens.value / maxTokens.value) * 100
+  const window = effectiveWindowTokens.value
+  if (!contextTokens.value || !window) return null
+  return (contextTokens.value / window) * 100
 })
 
 const contextDisplay = computed(() => {
@@ -1626,8 +1605,9 @@ const contextDisplay = computed(() => {
 
 const contextTooltip = computed(() => {
   if (!contextTokens.value) return ''
-  if (maxTokens.value) {
-    return `${formatTokenCompact(contextTokens.value)}/${formatTokenCompact(maxTokens.value)}`
+  const window = effectiveWindowTokens.value
+  if (window) {
+    return `${formatTokenCompact(contextTokens.value)}/${formatTokenCompact(window)}`
   }
   return formatTokenCompact(contextTokens.value)
 })
@@ -1729,7 +1709,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .resize-handle:hover::before,
 .resize-handle:active::before {
-  background: var(--aw-primary);
+  background: var(--panel-primary);
   height: 56px;
 }
 
@@ -1765,7 +1745,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   height: 26px;
   padding: 0 7px;
   font-family: inherit;
-  font-size: var(--aw-text-fine);
+  font-size: var(--panel-text-sub);
   font-weight: 500;
   color: var(--panel-muted);
   background: transparent;
@@ -1798,53 +1778,22 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .inspector-tab.active .tab-icon {
   opacity: 1;
-  color: var(--aw-primary);
-}
-
-.tab-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: var(--aw-radius-pill);
-  background: var(--aw-primary-lighter);
-  color: var(--aw-primary);
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
+  color: var(--panel-primary);
 }
 
 /* ===== 内容滚动区 ===== */
+/* 与左栏任务列表、本面板的文件 / Git 页签同口径：完全隐藏滚动条，不占位
+   （侧栏本来就窄，常驻滑块会吃掉内容宽度），滚动位置由 .inspector-header.is-scrolled
+   的头部阴影表达。此前这里是 thin + hover 显形 4px 滑块，与其余三处相反。 */
 .inspector-tab-content {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-
-.inspector-tab-content:hover {
-  scrollbar-color: var(--panel-line-strong) transparent;
+  scrollbar-width: none;
 }
 
 .inspector-tab-content::-webkit-scrollbar {
-  width: 4px;
-}
-
-.inspector-tab-content::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.inspector-tab-content::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: 99px;
-}
-
-.inspector-tab-content:hover::-webkit-scrollbar-thumb {
-  background: var(--panel-line-strong);
+  display: none;
 }
 
 .workspace-scroll {
@@ -1954,7 +1903,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   color: var(--panel-ink);
   letter-spacing: var(--aw-tracking-body);
   background: var(--panel-surface-subtle);
-  border: 1px solid var(--aw-primary);
+  border: 1px solid var(--panel-primary);
   border-radius: 6px;
   padding: 2px 6px;
   outline: none;
@@ -1980,7 +1929,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   border: none;
   border-radius: var(--aw-radius-pill);
   font-family: inherit;
-  font-size: var(--aw-text-fine);
+  font-size: var(--panel-text-micro);
   font-weight: 500;
   line-height: 1;
   letter-spacing: var(--aw-tracking-body);
@@ -2022,8 +1971,8 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 .phase-badge.running {
-  color: var(--aw-primary);
-  background: var(--aw-primary-hover);
+  color: var(--panel-primary);
+  background: var(--panel-primary-soft);
 }
 
 .phase-badge.waiting {
@@ -2074,8 +2023,8 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 .context-badge:hover {
-  color: var(--aw-primary);
-  background: var(--aw-primary-hover);
+  color: var(--panel-primary);
+  background: var(--panel-primary-soft);
 }
 
 .context-badge.tone-warn {
@@ -2110,7 +2059,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   transition: stroke-dashoffset 0.25s ease, stroke 0.2s ease;
 }
 
-.ctx-ring-fill.is-calm { stroke: var(--aw-primary); }
+.ctx-ring-fill.is-calm { stroke: var(--panel-primary); }
 .ctx-ring-fill.is-warn { stroke: var(--panel-amber); }
 .ctx-ring-fill.is-alert { stroke: var(--panel-red); }
 
@@ -2143,14 +2092,14 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .card-eyebrow {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--panel-text-meta);
   font-weight: 600;
   color: var(--panel-muted);
   line-height: 1.3;
 }
 
 .eyebrow-hint {
-  font-size: 10.5px;
+  font-size: var(--panel-text-micro);
   color: var(--panel-muted-light);
   opacity: 0;
   transition: opacity var(--aw-motion-fast) ease;
@@ -2225,6 +2174,11 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   margin-top: 2px;
 }
 
+/* 行是顶对齐（路径可换行）。箭头 12px、首行行高 18px，下移半差才落在文字正中 */
+.workspace-info-row .workspace-chevron {
+  margin-top: 3px;
+}
+
 .workspace-info-row.is-clickable {
   margin-inline: -6px;
   padding: 5px 8px;
@@ -2238,7 +2192,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 .workspace-info-row.is-clickable:focus-visible {
-  outline: 1px solid var(--aw-accent);
+  outline: 1px solid var(--panel-primary);
   outline-offset: -1px;
 }
 
@@ -2336,7 +2290,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .git-summary-row:focus-visible,
 .env-vars-entry:focus-visible {
-  outline: 1px solid var(--aw-accent);
+  outline: 1px solid var(--panel-primary);
   outline-offset: -1px;
 }
 
@@ -2357,7 +2311,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 .git-repo-item:hover .git-repo-name {
-  color: var(--aw-primary);
+  color: var(--panel-primary);
 }
 
 .git-repo-name {
@@ -2393,7 +2347,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 .git-unavailable-note {
   width: 100%;
   color: var(--panel-muted);
-  font-size: var(--aw-text-fine);
+  font-size: var(--panel-text-sub);
 }
 
 /* ===== 3~5. 可折展活动卡片（进度 / 自动化组合 / 衍生任务组合） ===== */
@@ -2453,7 +2407,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   color: var(--panel-muted);
 }
 
-.section-icon.is-accent { color: var(--aw-primary); }
+.section-icon.is-accent { color: var(--panel-primary); }
 .section-icon.is-success { color: var(--panel-green); }
 .section-icon.is-danger { color: var(--panel-red); }
 .section-icon.is-teal { color: var(--tab-side-task); }
@@ -2470,7 +2424,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 .section-count {
   padding: 1px 6.5px;
   border-radius: var(--aw-radius-pill);
-  font-size: 10.5px;
+  font-size: var(--panel-text-micro);
   font-weight: 550;
   font-variant-numeric: tabular-nums;
   line-height: 15px;
@@ -2485,8 +2439,8 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 }
 
 .section-count.tone-primary {
-  background: var(--aw-primary-lighter);
-  color: var(--aw-primary);
+  background: var(--panel-primary-soft);
+  color: var(--panel-primary);
 }
 
 .section-count.tone-green {
@@ -2592,7 +2546,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 .card-progress-fill {
   height: 100%;
   border-radius: var(--aw-radius-pill);
-  background: var(--aw-primary);
+  background: var(--panel-primary);
   transition: width 0.3s ease;
 }
 
@@ -2633,30 +2587,30 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   min-height: 30px;
   padding: 2px 9px 2px 10px;
   border-radius: var(--aw-radius-sm);
-  background: var(--aw-surface-pearl);
-  box-shadow: 0 0 0 1px var(--aw-hairline) inset;
+  background: var(--panel-surface-subtle);
+  box-shadow: 0 0 0 1px var(--panel-line-strong) inset;
   transition: background-color 160ms ease, box-shadow 160ms ease;
 }
 
 .git-repo-select :deep(.el-select__wrapper:hover) {
-  background: var(--aw-surface);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--aw-primary) 35%, var(--aw-hairline)) inset;
+  background: var(--panel-surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--panel-primary) 35%, var(--panel-line-strong)) inset;
 }
 
 .git-repo-select :deep(.el-select__wrapper.is-focused) {
-  background: var(--aw-surface);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aw-primary) 22%, transparent),
-              0 0 0 1px var(--aw-primary) inset;
+  background: var(--panel-surface);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--panel-primary) 22%, transparent),
+              0 0 0 1px var(--panel-primary) inset;
 }
 
 .git-repo-select :deep(.el-select__selected-item),
 .git-repo-select :deep(.el-select__input) {
   font-family: var(--aw-font-mono);
-  font-size: var(--aw-text-fine);
+  font-size: var(--panel-text-sub);
 }
 
 :global(.git-repo-select-popper.el-select__popper) {
-  border: 1px solid var(--aw-hairline);
+  border: 1px solid var(--panel-line-strong);
   border-radius: var(--aw-radius-md);
   box-shadow: var(--aw-shadow-product);
   overflow: hidden;
@@ -2673,16 +2627,16 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   height: 32px;
   padding: 0 9px;
   border-radius: 7px;
-  font-size: var(--aw-text-fine);
+  font-size: var(--panel-text-sub);
 }
 
 :global(.git-repo-select-popper .el-select-dropdown__item.is-hovering) {
-  background: var(--aw-surface-hover);
+  background: var(--panel-hover);
 }
 
 :global(.git-repo-select-popper .el-select-dropdown__item.is-selected) {
-  background: var(--aw-primary-lighter);
-  color: var(--aw-primary);
+  background: var(--panel-primary-soft);
+  color: var(--panel-primary);
 }
 
 :global(.git-repo-option-name) {
@@ -2691,7 +2645,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--aw-font-mono);
-  color: var(--aw-ink);
+  color: var(--panel-ink);
 }
 
 :global(.git-repo-option-branch) {
@@ -2700,13 +2654,13 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--aw-ink-muted-48);
+  color: var(--panel-muted);
   font-family: var(--aw-font-mono);
 }
 
 :global(.git-repo-select-popper .el-select-dropdown__item.is-selected .git-repo-option-name),
 :global(.git-repo-select-popper .el-select-dropdown__item.is-selected .git-repo-option-branch) {
-  color: var(--aw-primary);
+  color: var(--panel-primary);
 }
 
 .git-branch {
@@ -2742,7 +2696,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 .git-retry {
   border: none;
   background: transparent;
-  color: var(--aw-primary);
+  color: var(--panel-primary);
   cursor: pointer;
   font-size: var(--aw-text-caption);
 }
@@ -2771,7 +2725,7 @@ function onResizeStart(e: MouseEvent | TouchEvent) {
 
 .workspace-copy-btn:hover {
   background: var(--panel-hover);
-  color: var(--aw-primary);
+  color: var(--panel-primary);
 }
 
 /* 文件树、Git 变更列表在子组件里滚动，隐藏滚动条 */

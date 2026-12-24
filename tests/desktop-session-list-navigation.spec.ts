@@ -130,7 +130,12 @@ async function openTaskPanel(page: Page) {
 
 async function openChatPanel(page: Page) {
   await page.goto(`/tasks/${SESSION_ID}`)
-  await expect(page.locator('.chat-panel')).toBeVisible({ timeout: 15_000 })
+  // 直达会话页先等应用壳挂载：会话数据未就绪时路由守卫可能把地址改回 '/'，
+  // .chat-panel 就再也不会出现（2026-12-22 全量回归出现过一次，重试即过）。壳就绪后
+  // 若地址已被改走，再直达一次；两次都失败才是真问题。
+  await expect(page.locator('.top-nav')).toBeVisible({ timeout: 20_000 })
+  if (!/\/tasks\/\d+/.test(page.url())) await page.goto(`/tasks/${SESSION_ID}`)
+  await expect(page.locator('.chat-panel')).toBeVisible({ timeout: 20_000 })
 }
 
 test.describe('Desktop - 多选批量归档', () => {

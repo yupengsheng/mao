@@ -1,6 +1,17 @@
-import { describe, expect, it } from 'vitest'
+// 设计令牌守卫：组件里引用的每个 --aw-* 必须真的在 style.css 定义过（令牌定义扫描同时收
+// 集 --aw-* 与 --panel-* 两层，引用守护按本地组件的写法口径只看 --aw-*）。
+//
+// 背景（0.0.515 修复的用户可见 bug）：`设置 → 服务器` 的状态卡写成
+// `background: var(--aw-bg, #fbfbfc)`，而 `--aw-bg` 从未定义——回退值恒生效，
+// 暗色主题下这张卡渲染成近纯白，配暗色文字既刺眼又读不清。亮色主题下回退值
+// 恰好接近羊皮纸底，所以只在暗色档暴露。
+//
+// 这类 bug 静态可判、挂载组件测不出来（jsdom 的 getComputedStyle 不解析 var()），
+// 因此这里用全仓扫描：任何 .vue / .css 引用了未定义令牌就失败——带回退值的写法
+// 同样算失败，回退值正是掩盖问题的元凶。
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
 
 /**
  * 设计令牌守卫：组件里 `var(--aw-*)` 引用的令牌必须在样式表里有定义。
@@ -9,7 +20,7 @@ import { join } from 'node:path'
  */
 
 const SRC = join(__dirname)
-const TOKEN_DEF = /(--aw-[A-Za-z0-9_-]+)\s*:/g
+const TOKEN_DEF = /(--(?:aw|panel)-[A-Za-z0-9_-]+)\s*:/g
 const TOKEN_USE = /var\(\s*(--aw-[A-Za-z0-9_-]+)/g
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -42,6 +53,7 @@ describe('设计令牌守卫', () => {
   it('样式表至少定义了核心令牌（守卫自身有效性）', () => {
     expect(defined.has('--aw-primary')).toBe(true)
     expect(defined.has('--aw-font-mono')).toBe(true)
+    expect(defined.has('--aw-tracking-body')).toBe(true)
   })
 
   it('组件引用的每个 --aw-* 令牌都有定义', () => {
