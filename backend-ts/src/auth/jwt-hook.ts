@@ -28,6 +28,9 @@ export function isPublicPath(method: string, rawUrl: string): boolean {
   if (method === 'GET' && path === '/v1/dingtalk/oauth/callback') return true;
   // 入站 Webhook 触发器：POST 自验签（HMAC），跳过 JWT 门槛（技术方案 §5.4）
   if (method === 'POST' && path.startsWith('/v1/open/hooks/')) return true;
+  // 发送附件快照下载：凭短时票据（`ticket`）或既有 JWT（query `token`，`<img>` 带不了请求头）二选一，
+  // 鉴权与属主校验都在路由内做（票据无效再回落 JWT，缺失时路由抛 1001），不在这里一刀切 401。
+  if ((method === 'GET' || method === 'HEAD') && path === '/v1/files/send-download') return true;
   return false;
 }
 

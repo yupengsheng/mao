@@ -17,6 +17,15 @@ describe('jwt-hook public paths', () => {
     expect(isPublicPath('POST', '/api/v1/health')).toBe(true);
     expect(isPublicPath('GET', '/api/v1/healthy')).toBe(true);
   });
+
+  it('发送附件快照下载：GET/HEAD 凭票据或 query token 自鉴权，放行到路由；其它方法/端点仍需登录', () => {
+    expect(isPublicPath('GET', '/api/v1/files/send-download?id=03689866-1e80-414e-93d5-122224f9d2a5&ticket=body.sig')).toBe(true);
+    expect(isPublicPath('HEAD', '/api/v1/files/send-download?id=x&ticket=body.sig')).toBe(true);
+    expect(isPublicPath('POST', '/api/v1/files/send-download')).toBe(false);
+    expect(isPublicPath('GET', '/api/v1/files/send-download-ticket')).toBe(false);
+    expect(isPublicPath('GET', '/api/v1/files/send-download-other')).toBe(false);
+    expect(isPublicPath('GET', '/api/v1/files/123/download')).toBe(false);
+  });
 });
 
 
