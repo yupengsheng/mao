@@ -823,6 +823,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
+import { navigateToSession } from '../../utils/navigateToSession'
 import { FolderOpened, DocumentCopy, Share, Setting, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, ElTooltip } from 'element-plus'
 import TodoChecklist from './TodoChecklist.vue'
@@ -868,7 +869,7 @@ const props = defineProps<{
   executionMode?: string
   sessionId?: string
   fileProvider: WorkspaceFileProvider | null
-  listMode?: 'standard' | 'focus'
+  listMode?: 'standard' | 'focus' | 'favorite'
   gitProvider?: WorkspaceGitProvider | null
   phase: TaskPhase
   panelCollapsed: boolean
@@ -966,15 +967,15 @@ const showAutomationCard = computed(() =>
 )
 
 function openScheduledTasksSettings() {
-  void router.push('/settings/scheduled-tasks')
+  void router.push('/settings/automation')
 }
 
 function openSignalWatchersSettings() {
-  void router.push('/settings/signal-watchers')
+  void router.push({ path: '/settings/automation', query: { tab: 'signal' } })
 }
 
 function openSessionById(sid: number) {
-  void router.push(`/tasks/${sid}`)
+  void navigateToSession(router, sid)
 }
 
 // ===== 进度摘要与状态 =====

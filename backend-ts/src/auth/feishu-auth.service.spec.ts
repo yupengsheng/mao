@@ -27,7 +27,11 @@ function cfg(overrides: Record<string, unknown> = {}) {
   }) as never;
 }
 
-function makeService(http?: FeishuHttp, onUserAuthenticated?: ConstructorParameters<typeof FeishuAuthService>[6]) {
+function makeService(
+  http?: FeishuHttp,
+  onUserAuthenticated?: ConstructorParameters<typeof FeishuAuthService>[6],
+  defaultAvatar?: ConstructorParameters<typeof FeishuAuthService>[7],
+) {
   const userRepo = {
     insert: vi.fn(async (u: { id?: number }) => { u.id = 8; return 8; }),
     updateById: vi.fn(),
@@ -52,6 +56,7 @@ function makeService(http?: FeishuHttp, onUserAuthenticated?: ConstructorParamet
     cfg(),
     http ?? { postJson: vi.fn(), getJson: vi.fn() },
     onUserAuthenticated,
+    defaultAvatar,
   );
   return { service, userRepo, userRoleRepo, stateRepo };
 }
@@ -98,6 +103,22 @@ describe('FeishuAuthService', () => {
       state: 's2', status: FEISHU_PENDING, userId: null, expiresAt: '2099-01-01 00:00:00',
     }));
     expect(await service.isBindingOnlyState('s2')).toBe(false);
+  });
+
+  it('findOrCreateUserGeneratesDefaultAvatarWhenFeishuHasNone', async () => {
+    const defaultAvatar = vi.fn(() => '/uploads/avatars/user-feishu.svg');
+    const { service, userRepo } = makeService(undefined, undefined, defaultAvatar);
+    await service.findOrCreateUser({ name: '李四', email: 'lisi@example.com', user_id: 'fu-2' });
+    expect(defaultAvatar).toHaveBeenCalledWith('lisi', '李四');
+    expect(userRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ avatarUrl: '/uploads/avatars/user-feishu.svg' }));
+  });
+
+  it('findOrCreateUserKeepsFeishuAvatarWhenPresent', async () => {
+    const defaultAvatar = vi.fn(() => '/uploads/avatars/user-feishu.svg');
+    const { service, userRepo } = makeService(undefined, undefined, defaultAvatar);
+    await service.findOrCreateUser({ name: '李四', email: 'lisi@example.com', user_id: 'fu-3', avatar_url: 'https://feishu.example.com/a.png' });
+    expect(defaultAvatar).not.toHaveBeenCalled();
+    expect(userRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ avatarUrl: 'https://feishu.example.com/a.png' }));
   });
 
   it('completeStateWithCodeCreatesUserAndPollReturnsLogin', async () => {

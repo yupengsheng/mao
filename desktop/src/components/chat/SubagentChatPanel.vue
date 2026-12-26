@@ -68,6 +68,7 @@ import { useStreamWS } from '../../composables/useStreamWS'
 import { useChatScroll } from '../../composables/useChatScroll'
 import { useToolApprovals } from '../../composables/useChat'
 import { api } from '../../api'
+import { fetchSessionMessagePage } from '../../api/session-messages'
 import { ElMessage } from 'element-plus'
 import {
   mapMessagesWithFileChanges,
@@ -161,6 +162,7 @@ const runStatus = computed(() => runIndicatorStatus({
   messages: displayMessages.value,
   pendingApprovals: pendingApprovalsForSession.value.length,
   pendingQuestions: pendingQuestions.value.length,
+  phase: phase.value,
 }))
 
 /** 底部重试提示：仅当消息区无 assistant 消息承载重试条时显示（如子代理首轮重试） */
@@ -240,9 +242,7 @@ async function fetchMessages() {
     const preserveLive = shouldPreserveLiveStream(existing)
     if (historyLoaded.value && preserveLive) return
 
-    const { data } = await api.get(`/sessions/${props.childSessionId}/messages`, {
-      params: { roundLimit: 50 },
-    })
+    const { data } = await fetchSessionMessagePage(String(props.childSessionId), { roundLimit: 50 })
     const raw: Array<Record<string, unknown>> = data?.messages || []
     const { messages, allChanges } = mapMessagesWithFileChanges(raw)
     if (messages.length === 0) return
@@ -436,5 +436,26 @@ onUnmounted(() => {
   font-size: 12px;
   color: var(--aw-ink-muted-48);
   line-height: 1.4;
+}
+
+.readonly-hint button {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: inherit;
+  font-family: inherit;
+  line-height: inherit;
+  color: var(--aw-primary);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.readonly-hint button:disabled {
+  color: var(--aw-ink-muted-48);
+  text-decoration: none;
+  cursor: default;
 }
 </style>

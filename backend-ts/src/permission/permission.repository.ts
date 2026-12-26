@@ -74,6 +74,9 @@ export class MysqlRoleRepository implements RoleRepository {
         return 'in_use';
       }
       await tx.execute('DELETE FROM role_permission WHERE role_id = ?', [id]);
+      // 角色按 Agent 可见/技能授予的行随角色一起清掉，硬删不留悬挂绑定。
+      await tx.execute('DELETE FROM role_skill_grant WHERE role_id = ?', [id]);
+      await tx.execute('DELETE FROM agent_role_visibility WHERE role_id = ?', [id]);
       await tx.execute('DELETE FROM role WHERE id = ?', [id]);
       return 'deleted';
     });

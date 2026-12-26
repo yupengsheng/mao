@@ -2,7 +2,7 @@
 //
 // 纯函数部分直接调 registry（依赖模块 vi.mock，node 环境不触 DOM/网络）；
 // 源码级部分 readFileSync 静态断言，仿 chat-a11y.test.ts 模式（组件无挂载测试先例）：
-//   - 清单计数 1/9/3/15/1 = 29、每条 run 可调用
+//   - 清单计数 1/9/3/12/1 = 26、每条 run 可调用
 //   - enabled 跟随 canUseTerminal / isElectronClient / 登录态
 //   - 主题三条 run 效果与 active 标记
 //   - filterCommands 大小写不敏感、keywords 命中、空关键词全量
@@ -87,16 +87,16 @@ beforeEach(() => {
   mocks.theme.value = 'auto'
 })
 
-describe('buildCommands 命令清单（§2.3 定案 29 条）', () => {
-  it('返回 29 条、分组计数 1/9/3/15/1、每条 run 可调用', () => {
+describe('buildCommands 命令清单（§2.3 定案 26 条）', () => {
+  it('返回 26 条、分组计数 1/9/3/12/1、每条 run 可调用', () => {
     const commands = buildCommands(makeHost())
-    expect(commands).toHaveLength(29)
+    expect(commands).toHaveLength(26)
     const counts: Record<string, number> = {}
     for (const item of commands) {
       expect(typeof item.run).toBe('function')
       counts[item.group] = (counts[item.group] ?? 0) + 1
     }
-    expect(counts).toEqual({ search: 1, actions: 9, appearance: 3, nav: 15, help: 1 })
+    expect(counts).toEqual({ search: 1, actions: 9, appearance: 3, nav: 12, help: 1 })
   })
 
   it('分组标签与渲染顺序齐备', () => {
@@ -141,13 +141,11 @@ describe('buildCommands 命令清单（§2.3 定案 29 条）', () => {
     expect(mocks.routerPush).toHaveBeenCalledWith('/execution-records')
   })
 
-  it('设置导航 15 条按定案顺序产出并逐条 push 对应路径', () => {
+  it('设置导航 12 条按定案顺序产出并逐条 push 对应路径', () => {
     const paths = [
       '/settings/profile',
-      '/settings/server',
-      '/settings/desktop',
-      '/settings/git-credentials',
-      '/settings/env-variables',
+      '/settings/client',
+      '/settings/credentials',
       '/settings/notifications',
       '/settings/memory',
       '/settings/approval-rules',
@@ -155,8 +153,7 @@ describe('buildCommands 命令清单（§2.3 定案 29 条）', () => {
       '/settings/mcp-servers',
       '/settings/skills',
       '/settings/commands',
-      '/settings/scheduled-tasks',
-      '/settings/signal-watchers',
+      '/settings/automation',
       '/settings/open-api'
     ]
     const commands = buildCommands(makeHost())
@@ -176,16 +173,14 @@ describe('命令 enabled 快照', () => {
     expect(byId(buildCommands(makeHost({ canUseTerminal: () => true })), 'toggle-terminal').enabled).toBe(true)
   })
 
-  it('服务器 / 桌面两条 enabled 跟随 isElectronClient()', () => {
+  it('客户端一条 enabled 跟随 isElectronClient()', () => {
     mocks.isElectron = false
     const browser = buildCommands(makeHost())
-    expect(byId(browser, 'nav-server').enabled).toBe(false)
-    expect(byId(browser, 'nav-desktop').enabled).toBe(false)
+    expect(byId(browser, 'nav-client').enabled).toBe(false)
     expect(byId(browser, 'nav-profile').enabled).toBe(true)
     mocks.isElectron = true
     const electron = buildCommands(makeHost())
-    expect(byId(electron, 'nav-server').enabled).toBe(true)
-    expect(byId(electron, 'nav-desktop').enabled).toBe(true)
+    expect(byId(electron, 'nav-client').enabled).toBe(true)
   })
 
   it('退出登录 enabled 跟随登录态', () => {
@@ -258,9 +253,9 @@ describe('buildCommands 动态组', () => {
     { id: '3', name: '写作', description: '', executionMode: 'CLOUD' }
   ]
 
-  it('缺省 dynamic 时保持 29 条静态命令且三个动态组不出现', () => {
+  it('缺省 dynamic 时保持 26 条静态命令且三个动态组不出现', () => {
     const commands = buildCommands(makeHost())
-    expect(commands).toHaveLength(29)
+    expect(commands).toHaveLength(26)
     expect(commands.filter((c) => c.group === 'agents')).toHaveLength(0)
     expect(commands.filter((c) => c.group === 'context')).toHaveLength(0)
     expect(commands.filter((c) => c.group === 'shortcuts')).toHaveLength(0)
@@ -372,7 +367,7 @@ describe('源码级回归（readFileSync，仿 chat-a11y.test.ts）', () => {
 
   it('registry 每条 /settings/xxx 路径都存在于 router/index.ts（防手写漂移）', () => {
     const paths = [...new Set([...registrySrc.matchAll(/\/settings\/[a-z-]+/g)].map((m) => m[0]))]
-    expect(paths).toHaveLength(15)
+    expect(paths).toHaveLength(12)
     for (const path of paths) {
       const segment = path.replace('/settings/', '')
       expect(routerSrc, `${path} 不在 router 中`).toContain(`path: '${segment}'`)

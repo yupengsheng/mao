@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { splitFocusBuckets, type FocusBucketRow } from './util/focus-bucket.js';
 import { join, resolve, sep } from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { TaskWaitVO } from '@mao/contracts';
 import { BusinessException } from '../common/business-exception.js';
 import { ErrorCode } from '../common/error-code.js';
@@ -42,6 +42,7 @@ import {
   toActivityVO,
   toCompactionEventVO,
   toProgressNoteVO,
+  toFileChangeVO,
   toMessageVO,
   toMessageVOList,
   toQueueMessageVO,
@@ -86,6 +87,11 @@ export interface SessionRouteDeps {
   getTerminalHost?: (userId: number, deviceId: string) => string | null;
   /** 任务域二期的等待查询；缺失或数据库异常时只回退内存 Registry 计数。 */
   executionWaitRepository?: ExecutionWaitQueryStore | null;
+  /**
+   * 会话创建成功后的跨端广播（多端实时同步，2026-12-23）：注入回调而非 WS registry，
+   * HTTP 层不依赖 WS 细节。缺省（路由单测 / 旧装配）时静默跳过，不影响创建主流程。
+   */
+  notifySessionCreated?: (userId: number, session: SessionVO) => void;
 }
 
 interface CreateSessionRequest {
@@ -117,6 +123,8 @@ interface UpdateSessionRequest {
   memoryInjectionDisabled?: boolean | null;
   modelId?: number | null;
   agentId?: number | null;
+  /** 收藏标记（V256）：仅主会话可收藏。 */
+  favorite?: boolean | null;
 }
 
 /** targetDeviceId 校验：长度 ≤64、字符集白名单（不锁 UUID 形状，防脏值即可）；空值归 null。 */
@@ -162,6 +170,44 @@ export interface LocalWorkspaceSummaryVO {
 function workspaceTailName(workspace: string): string {
   const parts = workspace.replace(/\\/g, '/').split('/').filter(Boolean);
   return parts[parts.length - 1] || workspace;
+}
+
+/** 历史消息文件变更模式（2026-12-23 慢查询优化）：缺省 full 兼容旧客户端；summary 只发元数据 + contentOmitted。 */
+type FileChangeMode = 'full' | 'summary';
+
+function fileChangeModeOf(request: FastifyRequest): FileChangeMode {
+  const raw = queryOptStr(request, 'fileChangeMode');
+  if (raw == null) return 'full';
+  // ?fileChangeMode=summary&fileChangeMode=full 会让 queryOptStr 返回数组：按非法参数处理
+  if (typeof raw !== 'string') {
+    throw new BusinessException(ErrorCode.PARAM_INVALID, 'fileChangeMode 仅支持 summary | full');
+  }
+  if (raw === 'full' || raw === 'summary') return raw;
+  throw new BusinessException(ErrorCode.PARAM_INVALID, 'fileChangeMode 仅支持 summary | full');
+}
+
+const FILE_CHANGE_DETAIL_MAX_IDS = 50;
+
+/** 文件变更详情接口 ids 参数：英文逗号分隔的正整数，去重保序，去重后 1~50 个。 */
+function parseFileChangeIds(request: FastifyRequest): number[] {
+  const raw = queryOptStr(request, 'ids');
+  // ?ids=1&ids=2 会让 queryOptStr 返回数组：统一按非法参数处理，避免 raw.split 抛 TypeError 落成 500
+  if (typeof raw !== 'string') {
+    throw new BusinessException(ErrorCode.PARAM_INVALID, 'ids 必须为逗号分隔的正整数');
+  }
+  const seen = new Set<number>();
+  for (const token of raw.split(',')) {
+    const trimmed = token.trim();
+    const id = Number(trimmed);
+    if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(id) || id <= 0) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, 'ids 必须为逗号分隔的正整数');
+    }
+    seen.add(id);
+  }
+  if (seen.size > FILE_CHANGE_DETAIL_MAX_IDS) {
+    throw new BusinessException(ErrorCode.PARAM_INVALID, `ids 最多 ${FILE_CHANGE_DETAIL_MAX_IDS} 个`);
+  }
+  return [...seen];
 }
 
 export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDeps): void {
@@ -310,9 +356,13 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       body.permissionLevel, body.isGit, body.platform, body.shell, body.osVersion,
       parseEntityId(body.modelId), body.cloudProjectKey, body.workspaceMode, body.gitCloneUrl, body.gitBranch,
       body.source as SessionSource | null, targetDeviceId, targetDeviceName,
-      { enforceClientModel: true },
+      // 客户端入口加固：模型可选性 + Agent 角色可见性只在 HTTP 路由开启；内部通道不受限。
+      { enforceClientModel: true, enforceClientAgent: true },
     );
     const vos = await enrichSessions([session]);
+    // 多端实时同步：广播给该用户所有在线连接（含发起端）。发起端本地已按 HTTP 响应
+    // 写入列表，前端按会话 id 幂等去重，不会重复插入。
+    deps.notifySessionCreated?.(userId, vos[0]);
     return sendOk(reply, vos[0]);
   });
 
@@ -516,6 +566,16 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     });
   });
 
+  /**
+   * 收藏视图（技术方案 2026-12-23）：当前用户全部已收藏 ACTIVE 主会话，跨工作区平铺，
+   * 按 updated_at 倒序。必须在 /v1/sessions/:id 之前注册，避免被动态段吞掉。
+   */
+  app.get('/v1/sessions/favorites', async (request, reply) => {
+    const userId = requireUserId(request);
+    const sessions = await sessionService.listFavoriteSessions(userId);
+    return sendOk(reply, { items: await enrichSessions(sessions) });
+  });
+
   app.get('/v1/sessions', async (request, reply) => {
     const userId = requireUserId(request);
     const groupKey = queryOptStr(request, 'groupKey');
@@ -644,6 +704,12 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const body = bodyOf<UpdateSessionRequest>(request);
     if (body.title != null) await sessionService.updateTitle(id, body.title);
     if (body.summary != null) await sessionService.updateSummary(id, body.summary);
+    if (body.favorite != null) {
+      if (typeof body.favorite !== 'boolean') {
+        throw new BusinessException(ErrorCode.PARAM_INVALID, 'favorite 必须为布尔值');
+      }
+      await sessionService.updateFavoriteForUser(id, userId, body.favorite);
+    }
     if (body.projectKey != null) await sessionService.updateProjectKey(id, body.projectKey);
     if (body.permissionLevel != null) await sessionService.updatePermissionLevel(id, body.permissionLevel);
     if (body.memoryInjectionDisabled != null) await sessionService.updateMemoryInjectionDisabled(id, body.memoryInjectionDisabled);
@@ -719,6 +785,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     if (afterMessageId != null && (beforeMessageId != null || aroundMessageId != null)) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, 'afterMessageId 不能与 beforeMessageId / aroundMessageId 同时使用');
     }
+    const fileChangeMode = fileChangeModeOf(request);
     const page = await sessionService.getMessagesByRounds(id, roundLimit, beforeMessageId, {
       aroundMessageId,
       afterMessageId,
@@ -729,7 +796,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const compactedMessages = compactUserMessagesForOwner(page.messages, id);
     // 用户隐藏工具（report_issue，2026-11-27 §6.3 #5）：剥掉 toolCalls 条目与 TOOL 行后再出 VO
     const visibleMessages = filterUserHiddenToolMessages(compactedMessages);
-    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, visibleMessages.map((m) => m.id!));
+    // 摘要模式只查元数据（不读三个 MEDIUMTEXT），内容由前端点击时按 id 调详情接口懒加载
+    const messageIds = visibleMessages.map((m) => m.id!);
+    const changesByMsg = fileChangeMode === 'summary'
+      ? await sessionService.getFileChangeVoSummariesByMessageIds(id, messageIds)
+      : await sessionService.getFileChangesByMessageIds(id, messageIds);
     const vo: {
       messages: ReturnType<typeof toMessageVOList>;
       hasMore: boolean;
@@ -739,7 +810,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       compactionEvents?: ReturnType<typeof toCompactionEventVO>[];
       progressNotes?: ReturnType<typeof toProgressNoteVO>[];
     } = {
-      messages: toMessageVOList(visibleMessages, changesByMsg),
+      messages: toMessageVOList(visibleMessages, changesByMsg, { contentOmitted: fileChangeMode === 'summary' }),
       hasMore: page.hasMore,
       nextBeforeMessageId: page.nextBeforeMessageId,
     };
@@ -812,12 +883,16 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     if (cutMessageId != null && (await sessionService.findOwnedMessage(id, cutMessageId)) == null) {
       throw new BusinessException(ErrorCode.MESSAGE_NOT_FOUND);
     }
+    const fileChangeMode = fileChangeModeOf(request);
     const page = await sessionService.getForkPreview(id, cutMessageId, roundLimit, queryOptInt(request, 'beforeMessageId') ?? null);
     // 用户隐藏工具（report_issue，2026-11-27 §6.3 #5）：与 messages 端点同口径过滤
     const visibleMessages = filterUserHiddenToolMessages(page.messages);
-    const changesByMsg = await sessionService.getFileChangesByMessageIds(id, visibleMessages.map((m) => m.id!));
+    const messageIds = visibleMessages.map((m) => m.id!);
+    const changesByMsg = fileChangeMode === 'summary'
+      ? await sessionService.getFileChangeVoSummariesByMessageIds(id, messageIds)
+      : await sessionService.getFileChangesByMessageIds(id, messageIds);
     return sendOk(reply, {
-      messages: toMessageVOList(visibleMessages, changesByMsg),
+      messages: toMessageVOList(visibleMessages, changesByMsg, { contentOmitted: fileChangeMode === 'summary' }),
       hasMore: page.hasMore,
       nextBeforeMessageId: page.nextBeforeMessageId,
       compactionEvents: (await deps.sessionCompactionEventService.listBySessionId(id))
@@ -835,6 +910,20 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       sessionId, pathId(request, 'messageId'), body.content ?? null, body.images ?? null,
     );
     return sendOk(reply, toMessageVO(edited));
+  });
+
+  /**
+   * 文件变更按 id 按需详情（2026-12-23 message_file_change 慢查询优化）：
+   * 历史消息摘要只下发元数据，点击某条变更时再按 id 拉完整 diff。
+   * 只返回属于该会话的行，跨会话 / 不存在的 id 静默忽略（不泄露其他会话存在性）。
+   */
+  app.get('/v1/sessions/:sessionId/file-changes', async (request, reply) => {
+    const userId = requireUserId(request);
+    const sessionId = pathId(request, 'sessionId');
+    await requireSessionOwner(userId, sessionId);
+    const ids = parseFileChangeIds(request);
+    const changes = await sessionService.getFileChangesByIds(sessionId, ids);
+    return sendOk(reply, changes.map((fc) => toFileChangeVO(fc)));
   });
 
   app.get('/v1/sessions/:id/activities', async (request, reply) => {

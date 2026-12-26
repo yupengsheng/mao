@@ -61,8 +61,9 @@ export function assembleNotificationServices(deps: NotificationServicesDeps): No
   const weixinWebhookFallback = new WeixinWebhookFallbackService(
     notifPref, notifCipher, senderRegistry,
   );
+  const deliveryStore = new DeliveryDbStore(db);
   const deliveryService = new TaskNotificationDeliveryService(
-    new DeliveryDbStore(db), notifPref, messageQueueService as never,
+    deliveryStore, notifPref, messageQueueService as never,
     undefined,
     // 落行时快照本轮触发用户消息（V230）：发送侧只读快照，不查最新消息。
     { getLastUserMessage: (sessionId) => sessionService.getLastUserMessage(sessionId) },
@@ -80,6 +81,7 @@ export function assembleNotificationServices(deps: NotificationServicesDeps): No
         return row?.autoCaptureEnabled === 1;
       },
     },
+    { listEnabledRules: (userId) => memoryRepo.listEnabledRules(userId) },
     { getValue: (key) => settingService.getValue(key) },
     {
       selectById: (id) => modelRepo.selectById(id),

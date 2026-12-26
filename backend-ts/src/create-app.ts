@@ -33,6 +33,7 @@ import { MysqlCompanySsoTokenRepository } from './auth/company-sso-token.reposit
 import { createCompanySsoTokenInjector } from './auth/company-sso-token-injector.js';
 import { MysqlUserRepository } from './user/user.repository.js';
 import { UserService } from './user/user.service.js';
+import { createDefaultUserAvatarFactory } from './user/default-avatar.js';
 import { GitCredentialService, assertGitCredentialSecret } from './user/git-credential.service.js';
 import { SystemGitCredentialService } from './user/system-git-credential.service.js';
 import { DefaultGitTokenResolver } from './user/git-token-resolver.js';
@@ -58,6 +59,8 @@ import { AgentImportOriginRepository } from './agent/agent-import-origin.reposit
 import { registerAgentBundleRoutes } from './agent/agent-bundle.routes.js';
 import { registerSharedAgentRoutes } from './agent/shared-agent.routes.js';
 import { McpServerValidatorImpl, MysqlMcpServerLookup } from './agent/mcp-validator.js';
+import { AgentRoleVisibilityRepository } from './agent/agent-role-visibility.repository.js';
+import { AgentRoleVisibilityService } from './agent/agent-role-visibility.service.js';
 import { MysqlLlmModelRepository, MysqlSessionModelRepository } from './model/model.repository.js';
 import { MysqlUserAgentModelRepository } from './model/user-agent-model.repository.js';
 import { UserAgentModelService } from './model/user-agent-model.service.js';
@@ -150,6 +153,8 @@ import { AgentLoop } from './harness/core/agent-loop.js';
 import { HarnessService } from './harness/core/harness-service.js';
 import { WorkspaceRulesSnapshotRepository } from './harness/core/workspace-rules-snapshot.repository.js';
 import { WorkspaceRulesSnapshotService } from './harness/core/workspace-rules-snapshot.service.js';
+import { MemorySnapshotRepository } from './memory/memory-snapshot.repository.js';
+import { MemorySnapshotService } from './memory/memory-snapshot.service.js';
 import { ExperienceIndexService, EXPERIENCE_ROOT_SUBDIR } from './harness/experience/experience-index.service.js';
 import { ExperienceMountService } from './harness/experience/experience-mount.service.js';
 import { CompactionSignalBus } from './harness/core/compaction-signal-bus.js';
@@ -334,9 +339,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   await app.register(multipart, { limits: { fileSize: multipartLimitMb * 1024 * 1024, files: 500 } });
   const { uploadDir, stagingDir: releaseStagingDir } = resolveReleasePaths(cfg.app.file.uploadDir);
   mkdirSync(uploadDir, { recursive: true });
-  // 发送附件快照根：与 uploadDir 平级，不挂进 Nginx、不进容器挂载清单。
-  // resolveSendDir 对「落在 uploadDir 之内」启动即拒——那种配置会让本该鉴权下载的
-  // 快照变成 /uploads/ 免鉴权公开 + 容器可改写。
+  // 新建用户没有头像时的默认头像（姓名首字 + 哈希底色 SVG，写 uploads/avatars/）。
+  const defaultUserAvatar = createDefaultUserAvatarFactory(uploadDir);
+  // 发送附件快照根（技术方案 2026-11-24-send-file-snapshot D2）：与 uploadDir 平级，
+  // 不挂进 Nginx、不进容器挂载清单。resolveSendDir 对「落在 uploadDir 之内」启动即拒——
+  // 那种配置会让本该鉴权下载的快照变成 /uploads/ 免鉴权公开 + 容器可改写。
   const sendDir = resolveSendDir(cfg.app.file.sendDir, uploadDir);
   mkdirSync(sendDir, { recursive: true });
   // share 根（MAO_SHARE_DIR）：与 uploadDir 同口径启动兜底创建，保证容器挂载前
@@ -364,8 +371,16 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const permissionService = new PermissionService(roleRepo, permRepo, rolePermRepo, userRoleRepo, userRepo);
   // 邮箱变更监听（决策 2）：闭包延迟绑定 notifPref（装配顺序上它构造于后），
   // 仅在资料更新的请求处理期被调用，不存在时序风险。
-  const userService = new UserService(userRepo, permissionService, hasher, (userId, email) => notifPref.refreshEmailAddress(userId, email));
-  const ldap = new LdapAuthService(userRepo, userRoleRepo, jwt, async () => (await settingService.getLdapConfig()));
+  const userService = new UserService(
+    userRepo, permissionService, hasher,
+    (userId, email) => notifPref.refreshEmailAddress(userId, email),
+    defaultUserAvatar,
+  );
+  const ldap = new LdapAuthService(
+    userRepo, userRoleRepo, jwt,
+    async () => (await settingService.getLdapConfig()),
+    defaultUserAvatar,
+  );
   const authService = new AuthService(
     userRepo, jwt, hasher, ldap, permissionService, () => settingService.passwordLoginEnabled(),
     new LoginLockout(),
@@ -402,9 +417,10 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
         });
       }
     },
+    defaultUserAvatar,
   );
   const ecpOAuthRepo = new MysqlEcpOauthStateRepository(db);
-  const ecpIdentityRepo = new EcpIdentityRepository(db);
+  const ecpIdentityRepo = new EcpIdentityRepository(db, defaultUserAvatar);
   const ecpSessionRepo = new MysqlEcpSessionRepository(db, settingsSecret);
   const companySsoTokenRepo = new MysqlCompanySsoTokenRepository(db, settingsSecret);
   const ecpAuth = new EcpAuthService(
@@ -489,11 +505,15 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   // 团队共享目录条目（无外键，Agent 逻辑删除时由服务层级联清理）
   const sharedAgentEntryRepo = new SharedAgentEntryRepository(db);
   const roleSkillGrantCleaner: { deleteByAgentId?: (agentId: number) => Promise<void> } = {};
+  const agentRoleVisibility = new AgentRoleVisibilityService(
+    new AgentRoleVisibilityRepository(db),
+    permissionService,
+  );
   const agentService = new AgentService(agentRepo, experienceService, suggestedQuestionService, modelRepo, {
     deleteByAgentId: (agentId) => sharedAgentEntryRepo.deleteByAgentId(agentId),
   }, {
     deleteByAgentId: (agentId) => roleSkillGrantCleaner.deleteByAgentId?.(agentId) ?? Promise.resolve(),
-  });
+  }, agentRoleVisibility);
   const llmCallService = new LlmCallService(
     new LlmCallRepository(db),
     {
@@ -572,6 +592,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     settingService,
     agentRepo,
     modelRepo,
+    agentRoleVisibility,
   );
   const commandRepo = new MysqlUserCommandRepository(db);
   const commandService = new UserCommandService(commandRepo);
@@ -674,6 +695,9 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const sessionChannelMappingRepo = new SessionChannelMappingRepository(db);
   // 分享链接随会话删除显式撤销；同一无状态仓库实例也交给路由层构造 SessionShareService。
   const sessionShareRepo = new MysqlSessionShareRepository(db);
+  // 会话级长期记忆快照（V260）：同理会话级资源，需早于 sessionService 构造（删除钩子引用），
+  // 并注入 llmEngine（压缩解冻）与 harnessEngine（buildContext 装载）。
+  const memorySnapshotService = new MemorySnapshotService(new MemorySnapshotRepository(db));
   // 团队经验库（技术方案 2026-10-24）：索引/挂载服务，纯文件系统无 DB 依赖。
   const experienceIndexService = new ExperienceIndexService(join(shareDir, EXPERIENCE_ROOT_SUBDIR));
   const experienceMountService = new ExperienceMountService(experienceIndexService);
@@ -735,6 +759,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       } catch (e) {
         console.warn(`Failed to delete agent task records for session ${sessionId}: ${(e as Error).message}`);
       }
+      // 长期记忆快照同理会话级资源，物理删行（V260）
+      await memorySnapshotService.deleteBySessionId(sessionId);
     },
     (sessionId) => approvalRuleRepo.deleteBySessionId(sessionId),
     async (sessionId, tx) => {
@@ -745,6 +771,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     // 并发闸门用默认构造；会话搜索阈值每次搜索现读 system_setting（V245「会话搜索」卡片）
     undefined,
     () => settingService.getSessionSearchLimits(),
+    agentRoleVisibility,
   );
   const sessionSvc = sessionService as never;
   const sessionMap = sessionRepo as never;
@@ -871,7 +898,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   );
   const llmEngine = assembleLlmEngine({
     harnessTuning, llmCallService, skillLoader, pathSandbox, runtimeResolver,
-    commandService, skillSync, workspaceRulesSnapshotService, sessionSvc,
+    commandService, skillSync, workspaceRulesSnapshotService, memorySnapshotService, sessionSvc,
     compactionSvc, sessionCompactionEventService, settingService, modelRepo,
     todoMapper,
   });
@@ -1122,6 +1149,7 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     activityHeartbeat, activityService, memoryService, wsRegistry,
     executionLeaseService,
     executionLeaseEnabled: cfg.app.task.executionLeaseEnabled,
+    memorySnapshotService,
     experienceIndexService,
     experienceMountService,
   });
@@ -1325,6 +1353,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   await registerAllRoutes({
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
     authService, feishu, ecpAuth, companySsoTokens: companySsoTokenRepo, userService, userRepo, permissionService,
+    defaultUserAvatar,
+    roleVisibility: agentRoleVisibility,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     fileService, releaseService, sendFileService, sendDownloadTickets,
@@ -1375,6 +1405,11 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       if (!socket) return null;
       const type = wsRegistry.getClientType(socket);
       return type === 'electron' || type === 'cli' ? type : null;
+    },
+    // 多端实时同步（2026-12-23）：HTTP 建会话成功后向该用户全部在线连接广播，
+    // 其他端据此把新会话插进列表；发起端按会话 id 幂等去重。
+    notifySessionCreated: (userId: number, session) => {
+      wsRegistry.send(userId, { type: 'session_created', sessionId: session.id ?? null, data: { session } });
     },
   });
 

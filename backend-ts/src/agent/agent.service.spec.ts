@@ -53,7 +53,7 @@ describe('AgentService', () => {
     const avatarUrl = '/uploads/12345678-1234-1234-1234-123456789abc.png';
     const created = await service.createAgent(7, 'A', null, 'p', null, null, null, null, null, 0, null, avatarUrl);
     expect(created.avatarUrl).toBe(avatarUrl);
-    expect(agentRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ avatarUrl }));
+    expect(agentRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ avatarUrl }), expect.any(Function));
     vi.mocked(agentRepo.findById).mockResolvedValue(created);
     expect((await service.updateAgent(7, 1, null, null, null, null, null, null, null, null, null, undefined)).avatarUrl).toBe(avatarUrl);
     expect((await service.updateAgent(7, 1, null, null, null, null, null, null, null, null, null, undefined, null)).avatarUrl).toBeNull();
@@ -99,7 +99,7 @@ describe('AgentService', () => {
     expect(created.mcpServerIds).toContain('10');
     expect(created.isDefault).toBe(1);
     expect(created.enabled).toBe(1);
-    expect(agentRepo.insert).toHaveBeenCalledWith(created);
+    expect(agentRepo.insert).toHaveBeenCalledWith(created, expect.any(Function));
     expect(experienceService.syncExperiences).toHaveBeenCalledWith(created.id, experiences);
 
     const updated = await service.updateAgent(
@@ -120,7 +120,7 @@ describe('AgentService', () => {
     expect(updated.skillNames).toBeNull();
     expect(updated.mcpServerIds).toBeNull();
     expect(updated.isDefault).toBe(0);
-    expect(agentRepo.updateById).toHaveBeenCalledWith(existing, 7, true);
+    expect(agentRepo.updateById).toHaveBeenCalledWith(existing, 7, true, expect.any(Function));
     expect(experienceService.syncExperiences).toHaveBeenCalledWith(1, experiences);
 
     await service.deleteAgent(1);
@@ -128,6 +128,22 @@ describe('AgentService', () => {
     expect(suggestedQuestionService.deleteByAgentId).toHaveBeenCalledWith(1);
     expect(agentRepo.deleteById).toHaveBeenCalledWith(1);
   });
+
+  it('删除 Agent 时先摘掉限定到该 Agent 的角色授权与可见角色', async () => {
+    const order: string[] = [];
+    const cleaner = { deleteByAgentId: vi.fn(async () => { order.push('grants'); }) };
+    vi.mocked(agentRepo.deleteById).mockImplementationOnce(async () => { order.push('agent'); });
+    vi.mocked(agentRepo.findById).mockResolvedValue(agent(1, 'a', 0));
+    const visibilityCleaner = { deleteByAgentId: vi.fn(async () => { order.push('visibility'); }) };
+    const withCleaner = new AgentService(
+      agentRepo, experienceService, suggestedQuestionService, undefined, undefined, cleaner, visibilityCleaner as never,
+    );
+    await withCleaner.deleteAgent(1);
+    expect(cleaner.deleteByAgentId).toHaveBeenCalledWith(1);
+    expect(visibilityCleaner.deleteByAgentId).toHaveBeenCalledWith(1);
+    expect(order).toEqual(['grants', 'visibility', 'agent']);
+  });
+
 
   it('handles prompt versions and rollback', async () => {
     const versions = [{ id: 2, agentId: 1, version: 2, systemPrompt: 'new', operatorId: 7, sourceVersion: null, createdAt: 'now' }];
@@ -166,7 +182,7 @@ describe('AgentService', () => {
   it('marks an omitted prompt as not written', async () => {
     vi.mocked(agentRepo.findById).mockResolvedValue(agent(1, 'a', 0));
     await service.updateAgent(7, 1, 'renamed', null, undefined, null, null, null, null, null, null, undefined);
-    expect(agentRepo.updateById).toHaveBeenCalledWith(expect.objectContaining({ name: 'renamed' }), 7, false);
+    expect(agentRepo.updateById).toHaveBeenCalledWith(expect.objectContaining({ name: 'renamed' }), 7, false, expect.any(Function));
   });
 
   it('get rejects missing agents', async () => {
@@ -301,6 +317,67 @@ describe('AgentService', () => {
 
       await service.updateAgent(7, 1, null, null, null, null, null, null, null, null, null, undefined, undefined, true);
       expect(agentRepo.updateById.mock.calls.at(-1)![0]).toMatchObject({ clientVisible: 1 });
+    });
+  });
+
+  describe('role visibility', () => {
+    const roleVisibility = {
+      filterAgentsForClient: vi.fn(async (_userId: number, agents: Agent[]) => agents.filter((item) => item.id !== 2)),
+      listVisibleRoleIds: vi.fn(async () => [3]),
+      replaceVisibleRoles: vi.fn(),
+      assertRolesExist: vi.fn(),
+      deleteByAgentId: vi.fn(),
+    };
+    const restricted = new AgentService(
+      agentRepo, experienceService, suggestedQuestionService, undefined, undefined, undefined, roleVisibility as never,
+    );
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      vi.mocked(agentRepo.insert).mockImplementation(async (a, afterInsert) => {
+        a.id = a.id ?? 1;
+        if (afterInsert) await afterInsert({} as never, a.id);
+        return a.id;
+      });
+      vi.mocked(agentRepo.updateById).mockImplementation(async (_a, _op, _prompt, afterUpdate) => {
+        if (afterUpdate) await afterUpdate({} as never);
+      });
+    });
+
+    it('filters client lists by role visibility', async () => {
+      vi.mocked(agentRepo.selectList).mockResolvedValue([agent(1, 'open', 1), agent(2, 'finance', 0)]);
+      expect(await restricted.listAgents(7, null, false, true)).toEqual([agent(1, 'open', 1)]);
+      expect(roleVisibility.filterAgentsForClient).toHaveBeenCalled();
+    });
+
+    it('rejects restricting the default agent and promoting a restricted agent', async () => {
+      await expect(restricted.createAgent(
+        7, 'd', null, 'p', null, null, null, null, null, 1, null,
+        undefined, undefined, undefined, undefined, undefined, [3],
+      )).rejects.toMatchObject({ message: '默认 Agent 必须对全员可见' });
+
+      vi.mocked(agentRepo.findById).mockResolvedValue(agent(1, 'finance', 0));
+      await expect(restricted.updateAgent(
+        7, 1, null, null, null, null, null, null, null, null, 1,
+      )).rejects.toMatchObject({ message: '限制可见的 Agent 不能设为默认，请先清空可见角色' });
+    });
+
+    it('rejects null visibleRoleIds on update and writes roles in the same transaction', async () => {
+      vi.mocked(agentRepo.findById).mockResolvedValue(agent(1, 'a', 0));
+      await expect(restricted.updateAgent(
+        7, 1, null, null, null, null, null, null, null, null, null, undefined,
+        undefined, undefined, undefined, undefined, undefined, null,
+      )).rejects.toBeInstanceOf(BusinessException);
+
+      await restricted.createAgent(
+        7, 'fin', null, 'p', null, null, null, null, null, 0, null,
+        undefined, undefined, undefined, undefined, undefined, [3],
+      );
+      expect(roleVisibility.replaceVisibleRoles).toHaveBeenCalledWith(1, [3], expect.anything());
+
+      roleVisibility.replaceVisibleRoles.mockClear();
+      await restricted.updateAgent(7, 1, 'renamed', null, null, null, null, null, null, null, null, undefined);
+      expect(roleVisibility.replaceVisibleRoles).not.toHaveBeenCalled();
     });
   });
 

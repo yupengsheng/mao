@@ -78,7 +78,8 @@ export class TaskNotificationDeliveryService {
     if ((await this.queueService.listPending(session.id!)).length > 0) {
       return null;
     }
-    const preference = await this.preferenceService.findEnabled(session.userId!);
+    const notifyUserId = session.userId!;
+    const preference = await this.preferenceService.findEnabled(notifyUserId);
     if (preference == null) {
       return null;
     }
@@ -86,7 +87,7 @@ export class TaskNotificationDeliveryService {
     const eventKey = `${session.id}:${resolvedExecutionId}:${phase}`;
     const delivery: TaskNotificationDelivery = {
       eventKey,
-      userId: session.userId!,
+      userId: notifyUserId,
       sessionId: session.id,
       executionId: resolvedExecutionId,
       terminalPhase: phase,
@@ -106,6 +107,8 @@ export class TaskNotificationDeliveryService {
     try {
       delivery.id = await this.store.insert(delivery);
       this.metrics.created(delivery.channel!, phase);
+      // 写在 insert 之后：notifyWhenOnline 不落库（无对应列），只供本轮 resolveWebSocket 用。
+      delivery.notifyWhenOnline = preference.notifyWhenOnline === 1;
       return delivery;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -139,7 +142,8 @@ export class TaskNotificationDeliveryService {
       console.debug(`Skipping task notification for weixin session: sessionId=${session.id}`);
       return null;
     }
-    const preference = await this.preferenceService.findEnabled(session.userId);
+    const notifyUserId = session.userId;
+    const preference = await this.preferenceService.findEnabled(notifyUserId);
     if (preference == null) {
       return null;
     }
@@ -148,7 +152,7 @@ export class TaskNotificationDeliveryService {
       : `approval:${session.id}:${requestId}`;
     const delivery: TaskNotificationDelivery = {
       eventKey,
-      userId: session.userId,
+      userId: notifyUserId,
       sessionId: session.id,
       executionId: requestId.slice(0, 64),
       terminalPhase: phase,
@@ -229,19 +233,21 @@ export class TaskNotificationDeliveryService {
     if (delivery == null || delivery.id == null) {
       return;
     }
-    const nextStatus = delivered ? DeliveryStatus.SUPPRESSED_WS : DeliveryStatus.PENDING;
+    // notifyWhenOnline：用户开启「在线也推送」时，即使 WS 已下发也不抑制，直接进入 PENDING 发送。
+    const effectiveDelivered = delivered && !delivery.notifyWhenOnline;
+    const nextStatus = effectiveDelivered ? DeliveryStatus.SUPPRESSED_WS : DeliveryStatus.PENDING;
     const patch: Partial<TaskNotificationDelivery> = {
       status: nextStatus,
-      nextRetryAt: delivered ? null : formatDateTime(new Date()),
+      nextRetryAt: effectiveDelivered ? null : formatDateTime(new Date()),
     };
     const updated = this.store.updateIfStatus
       ? await this.store.updateIfStatus(delivery.id, DeliveryStatus.WAITING_WS, patch)
       : (await this.store.updateById({ id: delivery.id, ...patch }), true);
-    if (updated && delivered) {
+    if (updated && effectiveDelivered) {
       this.metrics.suppressedByWebSocket(delivery.channel!);
       return;
     }
-    if (!updated && delivered && this.store.updateIfStatus) {
+    if (!updated && effectiveDelivered && this.store.updateIfStatus) {
       // WS 结果晚到的竞态补救：行可能已被 scheduler 从 WAITING_WS claim 成 SENDING（抑制窗口内过期）。
       // 若 webhook 尚未发出，直接抑制为 SUPPRESSED_WS；deliver() 发送前会重查状态做最后兜底。
       const suppressed = await this.store.updateIfStatus(delivery.id, DeliveryStatus.SENDING, {
@@ -281,4 +287,5 @@ export class TaskNotificationDeliveryService {
   private truncate(value: string, maxLength: number): string {
     return value.length <= maxLength ? value : value.slice(0, maxLength);
   }
+
 }

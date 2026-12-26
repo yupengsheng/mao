@@ -68,4 +68,13 @@ describe('设计令牌守卫', () => {
     }
     expect([...missing.entries()].map(([token, where]) => `${token} ← ${where.join(', ')}`)).toEqual([])
   })
+
+  it('设置 → 服务器状态卡底色用随主题切换的 --aw-surface', () => {
+    const view = readFileSync(join(SRC, 'views/settings/ServerSettingsView.vue'), 'utf8')
+    const rule = view.slice(view.indexOf('.status-card {'))
+    const body = rule.slice(0, rule.indexOf('}'))
+    expect(body).toContain('background: var(--aw-surface)')
+    // 亮色回退值会盖掉暗色主题
+    expect(body).not.toMatch(/var\(\s*--aw-(bg|canvas)\b[^)]*,\s*#/)
+  })
 })

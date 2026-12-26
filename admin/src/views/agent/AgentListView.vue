@@ -94,7 +94,7 @@
             <span v-else>{{ resolveModelName(row.defaultModelId) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="150">
+        <el-table-column label="状态" width="210">
           <template #default="{ row }">
             <el-tag :type="row.enabled === false ? 'info' : 'success'" size="small">
               {{ row.enabled === false ? '停用' : '启用' }}
@@ -102,6 +102,13 @@
             <el-tag v-if="row.clientVisible === false" type="warning" size="small" class="client-hidden-tag">
               仅管理端
             </el-tag>
+            <el-tooltip
+              v-if="Array.isArray(row.visibleRoleIds) && row.visibleRoleIds.length > 0"
+              :content="(row.visibleRoleNames || []).join('、') || '限制可见'"
+              placement="top"
+            >
+              <el-tag type="warning" size="small" class="client-hidden-tag">限制可见</el-tag>
+            </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column label="创建人" width="120" show-overflow-tooltip class-name="hide-on-mobile" label-class-name="hide-on-mobile">
@@ -181,6 +188,12 @@
               {{ row.enabled === false ? '停用' : '启用' }}
             </el-tag>
             <el-tag v-if="row.clientVisible === false" type="warning" size="small">仅管理端</el-tag>
+            <el-tag
+              v-if="Array.isArray(row.visibleRoleIds) && row.visibleRoleIds.length > 0"
+              type="warning"
+              size="small"
+              :title="(row.visibleRoleNames || []).join('、') || '限制可见'"
+            >限制可见</el-tag>
           </div>
           <div class="mobile-card-row">
             <span class="mobile-card-label">描述</span>
@@ -486,8 +499,8 @@ function resolveNames(ids: unknown, map: Map<number, string>): string[] {
     .map((id) => map.get(id) ?? `#${id}`)
 }
 
-function capabilityText(names: string[]): string {
-  return names.length > 0 ? names.join('、') : '—'
+function capabilityText(names: string[] | null | undefined): string {
+  return Array.isArray(names) && names.length > 0 ? names.join('、') : '—'
 }
 
 function capabilitySummary(row: any): string {

@@ -86,6 +86,8 @@ async function mockLoggedInDesktopApi(page: Page, onSearch?: (keyword: string) =
       data = { groups: [] }
     } else if (pathname.endsWith('/agents') || pathname.endsWith('/models/default')) {
       data = pathname.endsWith('/models/default') ? { id: 1, name: 'Default Model' } : []
+    } else if (pathname.endsWith('/scheduled-tasks') || pathname.endsWith('/signal-watchers')) {
+      data = []
     } else if (/\/sessions\/\d+\/messages$/.test(pathname)) {
       // 定位流程：搜索命中跳转后，任务页按 aroundMessageId 拉取命中消息所在轮次（useMessageLocate）
       const around = url.searchParams.get('aroundMessageId')
@@ -302,7 +304,7 @@ test.describe('Desktop App - Logged In', () => {
     await page.waitForSelector('.top-nav', { timeout: 15_000 })
     // 顶栏右侧的动作图标（面板开关 / 搜索 / 用量 / 我的指令 / 终端 / 刷新 / 设置）
     await expect(page.locator('.theme-toggle').first()).toBeVisible()
-    // 站内信、主题色切换图标已从头像菜单与设置页收敛；设置入口回到头像左侧齿轮图标
+    // 顶栏不再有站内信铃铛：设置齿轮在头像左侧，主题色图标紧挨头像、位于齿轮右侧
     await expect(page.locator('.inbox-bell')).toHaveCount(0)
     await expect(page.locator('.nav-right .settings-toggle')).toBeVisible()
     await expect(page.locator('.nav-right .commands-toggle')).toBeVisible()
@@ -580,9 +582,10 @@ test.describe('Session Search', () => {
     await expect(page).toHaveURL(/\/tasks\/11(\?|$)/, { timeout: 8_000 })
     // locateMessageId 是一次性信号：useMessageLocate 消费后即从 URL 清除，
     // 断言落到效果——命中的那条消息高亮闪烁
+    // locateMessageId 是一次性信号，高亮约 2s 后撤掉；先等到闪烁出现，再断言命中正文仍在。
     const flashed = page.locator('.message-bubble.message-locate-flash')
     await expect(flashed).toBeVisible({ timeout: 8_000 })
-    await expect(flashed).toContainText('登录')
+    await expect(page.locator('.message-bubble.user').filter({ hasText: '登录' })).toBeVisible()
   })
 
   test('should jump to parent session and open side task tab', async ({ page }) => {
@@ -618,6 +621,47 @@ test.describe('Session Search', () => {
     await page.waitForTimeout(500)
     expect(searchCalled).toBeFalsy()
     await expect(page.locator('.top-nav')).toHaveCount(0)
+  })
+})
+
+// ─────────────────────────────────────────────────────────
+// Desktop - Signal Watcher form（V189 脚本探针）
+// ─────────────────────────────────────────────────────────
+test.describe('Desktop - Signal watcher form', () => {
+  test('探针类型切换分流：HTTP 区与脚本区互斥显示', async ({ page }) => {
+    await mockLoggedInDesktopApi(page)
+    await page.goto('/settings/automation?tab=signal')
+    await expect(page.getByRole('heading', { name: '信号哨兵' })).toBeVisible({ timeout: 15_000 })
+
+    // 新建对话框。自动化页同时挂着定时任务与信号哨兵两个子页（v-show），两边都有 .create-btn。
+    await page.getByRole('button', { name: '新建哨兵' }).click()
+    const dialog = page.locator('.signal-dialog')
+    await expect(dialog).toBeVisible()
+
+    // 默认 HTTP：探测地址可见、脚本区不可见、状态码判定可选
+    expect(dialog.locator('input[placeholder^="http://"]')).toBeVisible()
+    await expect(dialog.getByText('脚本路径')).toHaveCount(0)
+    await expect(dialog.locator('.el-radio:has(input[value="STATUS_CODE"])')).toBeVisible()
+
+    // 切到 Shell 脚本：HTTP 区隐藏、脚本区出现（路径 + 选择按钮 + 超时）、状态码选项移除
+    await dialog.locator('.el-radio:has(input[value="SCRIPT"])').click()
+    await expect(dialog.locator('input[placeholder^="http://"]')).toHaveCount(0)
+    await expect(dialog.locator('.script-path-row')).toBeVisible()
+    await expect(dialog.locator('.script-pick-btn')).toBeVisible()
+    await expect(dialog.locator('.el-radio:has(input[value="STATUS_CODE"])')).toHaveCount(0)
+
+    // 切回 HTTP：恢复
+    await dialog.locator('.el-radio:has(input[value="HTTP"])').click()
+    expect(dialog.locator('input[placeholder^="http://"]')).toBeVisible()
+    await expect(dialog.locator('.script-path-row')).toHaveCount(0)
+
+    // 触发方式第三态（V197）：指定会话出现执行会话下拉，其余模式收起
+    await expect(dialog.locator('.el-radio:has(input[value="SPECIFIED_SESSION"])')).toBeVisible()
+    await dialog.locator('.el-radio:has(input[value="SPECIFIED_SESSION"])').click()
+    // el-select 占位符渲染为 .el-select__placeholder 文本节点而非 input placeholder（同 admin.spec.ts）
+    await expect(dialog.locator('.el-select__placeholder', { hasText: '请先选择 Agent，再搜索用户消息' })).toBeVisible()
+    await dialog.locator('.el-radio:has(input[value="NEW_SESSION"])').click()
+    await expect(dialog.locator('.el-select__placeholder', { hasText: '请先选择 Agent，再搜索用户消息' })).toHaveCount(0)
   })
 })
 
@@ -873,6 +917,8 @@ test.describe('Memory Settings', () => {
     // 默认关闭：关闭状态下现有功能零影响，开启是用户显式动作
     let autoCapture = false
     let nextId = 2
+    let rules: Array<{ id: number; content: string; enabled: boolean; createdAt: string; updatedAt: string }> = []
+    let nextRuleId = 1
 
     await page.addInitScript(() => {
       localStorage.setItem('token', 'test-access-token')
@@ -895,6 +941,28 @@ test.describe('Memory Settings', () => {
       } else if (pathname === '/api/v1/memory/settings' && method === 'PATCH') {
         autoCapture = (request.postDataJSON() as { autoCaptureEnabled: boolean }).autoCaptureEnabled
         data = { autoCaptureEnabled: autoCapture }
+      } else if (pathname === '/api/v1/memory/rules' && method === 'GET') {
+        data = { rules }
+      } else if (pathname === '/api/v1/memory/rules' && method === 'POST') {
+        const payload = request.postDataJSON() as { content: string }
+        const created = {
+          id: nextRuleId++,
+          content: payload.content,
+          enabled: true,
+          createdAt: '2026-12-23 10:00:00',
+          updatedAt: '2026-12-23 10:00:00'
+        }
+        rules = [...rules, created]
+        data = created
+      } else if (/^\/api\/v1\/memory\/rules\/\d+$/.test(pathname) && method === 'PATCH') {
+        const id = Number(pathname.split('/').pop())
+        const payload = request.postDataJSON() as { content?: string; enabled?: boolean }
+        rules = rules.map(rule => rule.id === id ? { ...rule, ...payload } : rule)
+        data = rules.find(rule => rule.id === id)
+      } else if (/^\/api\/v1\/memory\/rules\/\d+$/.test(pathname) && method === 'DELETE') {
+        const id = Number(pathname.split('/').pop())
+        rules = rules.filter(rule => rule.id !== id)
+        data = null
       } else if (/^\/api\/v1\/memory\/\d+$/.test(pathname) && method === 'DELETE') {
         const id = Number(pathname.split('/').pop())
         items = items.filter(item => item.id !== id)
@@ -936,6 +1004,22 @@ test.describe('Memory Settings', () => {
     await expect.poll(() => autoCapture).toBe(true)
     await page.reload()
     await expect(page.locator('.memory-toolbar .el-switch.is-checked')).toBeVisible()
+
+    // 采集规则：默认折叠，展开后新增 / 停用 / 删除
+    await expect(page.locator('.rule-body')).toHaveCount(0)
+    await page.locator('.rule-section-toggle').click()
+    await expect(page.locator('.rule-body')).toBeVisible()
+    await expect(page.locator('.rule-empty')).toBeVisible()
+    await page.locator('.rule-input input').fill('别记分支名')
+    await page.locator('.rule-add-btn').click()
+    await expect(page.locator('.rule-row')).toHaveCount(1)
+    await expect(page.locator('.rule-row .rule-text')).toHaveText('别记分支名')
+    await page.locator('.rule-row .el-switch').click()
+    await expect.poll(() => rules[0]?.enabled).toBe(false)
+    await page.locator('.rule-row').getByRole('button', { name: '删除' }).click()
+    await page.locator('.rule-row').getByRole('button', { name: '确认删除' }).click()
+    await expect(page.locator('.rule-row')).toHaveCount(0)
+    await expect(page.locator('.rule-count')).toHaveText('0 条')
   })
 })
 

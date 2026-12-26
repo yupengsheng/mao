@@ -146,6 +146,18 @@
           :sending="agentRunning"
           @locate="onRoundLocate"
         />
+        <!-- 回到最新：消息列表滚动条是隐藏的，上滑后新内容在视口外产生，用户既看不到
+             滚动位置也收不到「有更新」的提示（终端面板早有同款按钮）。 -->
+        <button
+          v-if="userScrolledUp"
+          type="button"
+          class="scroll-bottom-btn"
+          aria-label="回到最新"
+          title="回到最新"
+          @click="resumeFollow"
+        >
+          <el-icon :size="14"><ArrowDown /></el-icon>
+        </button>
         </div>
 
       <QueuePanel
@@ -259,10 +271,11 @@
 <script setup lang="ts">
 import { ref, computed, inject, provide, watch, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, type Ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ChatDotRound, Loading, WarningFilled } from '@element-plus/icons-vue'
+import { ChatDotRound, Loading, WarningFilled, ArrowDown } from '@element-plus/icons-vue'
 import { useChat, normalizeMessageRole, type ChatMessage, type PendingUploadFile } from '../../composables/useChat'
 import { canEditUserMessage } from '../../composables/chatSessionActions'
 import { runIndicatorStatus, shouldShowRunIndicator } from './runIndicator'
+import { isMainBusy } from '../../utils/sessionRunState'
 import RunIndicator from './RunIndicator.vue'
 import { useChatScroll } from '../../composables/useChatScroll'
 import { useChatQueue } from '../../composables/useChatQueue'
@@ -488,7 +501,7 @@ const loadingNewerMessages = computed(() => {
 })
 
 const {
-  userScrolledUp, scrollToBottom, pauseFollow, prefetchNewer, beginRestore, completeRestore, restoreAfterActivate, cancelRestoreAfterActivate,
+  userScrolledUp, scrollToBottom, resumeFollow, pauseFollow, prefetchNewer, beginRestore, completeRestore, restoreAfterActivate, cancelRestoreAfterActivate,
   handleMarkdownRendered, handleWheel, handleTouchStart, handleTouchMove, handlePointerDown, handleKeyDown, handleScroll, cancelRestore, resetScrollBaseline, dispose: disposeScroll,
 } = useChatScroll(messagesContainer, {
   loadOlder: loadOlderMessages,
@@ -523,7 +536,8 @@ function restoreForActiveSession(newSid: string | null) {
   }
   if (newSid === sessionId.value) return
   const scrollGeneration = beginRestore()
-  const session = sessionStore.sessions.find(s => String(s.id) === String(newSid))
+  const session = sessionStore.getSessionEntity(String(newSid))
+    ?? sessionStore.sessions.find(s => String(s.id) === String(newSid))
   const mode = session?.executionMode || executionMode.value
   const ws = session?.workspace || undefined
   restoreSession(newSid, mode, ws).finally(() => {
@@ -631,11 +645,11 @@ function openBudgetDrawer() {
 }
 
 const ACTIVE_PHASES: TaskPhase[] = ['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING']
-const agentRunning = computed(() => {
-  if (dispatch.value) return dispatch.value.mainState !== 'IDLE'
-  const phase = sessionId.value ? sessionStore.getSessionPhase(sessionId.value) : null
-  return sending.value || (phase != null && ACTIVE_PHASES.includes(phase))
-})
+const agentRunning = computed(() => isMainBusy({
+  dispatch: dispatch.value,
+  sending: sending.value,
+  phase: sessionId.value ? sessionStore.getSessionPhase(sessionId.value) : null,
+}))
 
 /** 会话处于 CANCELLED 终态且未在执行时，输入框为空显示「继续」按钮（续跑语义同重试） */
 const canContinue = computed(() => {
@@ -653,6 +667,7 @@ const runStatus = computed(() => runIndicatorStatus({
   messages: messages.value,
   pendingApprovals: activePendingApprovals.value.length,
   pendingQuestions: activePendingQuestions.value.length,
+  phase: sessionId.value ? sessionStore.getSessionPhase(sessionId.value) : null,
 }))
 
 const showTypingIndicator = computed(() => shouldShowRunIndicator({
@@ -932,6 +947,7 @@ async function handlePermissionLevelChange(level: string) {
 }
 
 function handleNewTaskModeChange(mode: string) {
+  // 本地模式始终可切换：没有可用设备时由工作区面板展示设备在线 / 离线状态，不在此拦回云端。
   newTaskMode.value = mode as 'CLOUD' | 'LOCAL'
   // 模式互斥：本地目录与云端工作区来源各只对自己模式有意义，切换即清空对面选择
   //（CLOUD 带入的显式工作区是服务器路径，不能留作本地目录候选；反之本地路径也不能用于 CLOUD）
@@ -993,6 +1009,36 @@ async function handleNewTaskAgentChange(id: string | null) {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.scroll-bottom-btn {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 12px;
+  z-index: var(--aw-z-sticky);
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--panel-line);
+  border-radius: var(--aw-radius-pill);
+  background: var(--panel-surface);
+  color: var(--panel-ink-2);
+  box-shadow: var(--aw-shadow-menu);
+  cursor: pointer;
+  transition: background var(--aw-motion-fast) ease, color var(--aw-motion-fast) ease;
+}
+
+.scroll-bottom-btn:hover {
+  background: var(--panel-hover);
+  color: var(--panel-ink);
+}
+
+.scroll-bottom-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--aw-primary-ring);
 }
 
 .chat-panel {

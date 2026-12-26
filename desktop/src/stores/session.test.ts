@@ -297,6 +297,90 @@ describe('session store 实体/投影模型', () => {
     expect(store.getSessionEntity('1')?.running).toBe(true)
   })
 
+  it('点开已在列表中的会话时，详情快照不改写排序时间', () => {
+    const store = useSessionStore()
+    store.updateSession('2', makeSession('2', {
+      updatedAt: '2026-12-07T13:11:00',
+      phase: 'RUNNING',
+      running: true,
+    }))
+    const phaseAtRequest = store.getSessionEntity('2')?.phase
+
+    store.updateSessionFromSnapshot('2', makeSession('2', {
+      title: '详情标题',
+      workspace: '/tmp/web',
+      updatedAt: '2026-12-07T13:46:00',
+      createdAt: '2026-12-01T00:00:00',
+      phase: 'RUNNING',
+      running: true,
+    }), phaseAtRequest)
+
+    const entity = store.getSessionEntity('2')
+    expect(entity?.updatedAt).toBe('2026-12-07T13:11:00')
+    expect(entity?.createdAt).toBe('2026-08-01T00:00:00')
+    expect(entity?.title).toBe('详情标题')
+    expect(entity?.workspace).toBe('/tmp/web')
+    expect(entity?.phase).toBe('RUNNING')
+  })
+
+  it('列表里还没有的会话仍采用详情里的排序时间', () => {
+    const store = useSessionStore()
+    store.updateSessionFromSnapshot('8', makeSession('8', {
+      updatedAt: '2026-12-07T13:46:00',
+    }))
+    expect(store.getSessionEntity('8')?.updatedAt).toBe('2026-12-07T13:46:00')
+  })
+
+  it('详情快照会记下上下文水位，预览外会话刷新列表后仍能插回投影', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({
+      data: { groups: [{ key: 'CLOUD:临时工作区', label: '临时工作区', total: 1, hasMore: false, sessions: [makeSession('1')] }] },
+    })
+    await store.fetchSessions()
+
+    store.updateSessionFromSnapshot('2696', makeSession('2696', {
+      executionMode: 'CLOUD',
+      contextTokens: 185052,
+    }))
+    expect(store.getContextWindow('2696')?.estimated).toBe(185052)
+    expect(store.sessions.map(s => s.id)).toContain('2696')
+
+    store.setActiveSession('2696')
+    mockGet.mockResolvedValueOnce({
+      data: { groups: [{ key: 'CLOUD:临时工作区', label: '临时工作区', total: 1, hasMore: false, sessions: [makeSession('1')] }] },
+    })
+    await store.fetchSessions()
+    expect(store.sessions.map(s => s.id)).toContain('2696')
+
+    store.setActiveSession(null)
+    mockGet.mockResolvedValueOnce({
+      data: { groups: [{ key: 'CLOUD:临时工作区', label: '临时工作区', total: 1, hasMore: false, sessions: [makeSession('1')] }] },
+    })
+    await store.fetchSessions()
+    expect(store.sessions.map(s => s.id)).not.toContain('2696')
+
+    store.ensureSessionInStandardProjection('2696')
+    expect(store.sessions.map(s => s.id)).toContain('2696')
+  })
+
+  it('fetchSession 重拉已在列表中的会话时不改写排序时间', async () => {
+    const store = useSessionStore()
+    store.updateSession('2', makeSession('2', {
+      updatedAt: '2026-12-07T13:11:00',
+    }))
+    mockGet.mockResolvedValueOnce({
+      data: makeSession('2', {
+        title: '刷新后的标题',
+        updatedAt: '2026-12-07T13:46:00',
+      }),
+    })
+
+    await store.fetchSession('2')
+
+    expect(store.getSessionEntity('2')?.title).toBe('刷新后的标题')
+    expect(store.getSessionEntity('2')?.updatedAt).toBe('2026-12-07T13:11:00')
+  })
+
   // 新建会话首条消息：执行态（session_status RUNNING）常在 loadSession 的 GET 在途时落地，
   // 而快照读于执行启动前（IDLE）。TaskView.currentPhase（右侧「执行中」徽标）曾直接采用
   // data.phase，徽标被打回空态；现改用 updateSessionFromSnapshot 的返回值与实体同源。
@@ -1676,5 +1760,122 @@ describe('session store applyDeviceStatus（执行端在线态实时同步）', 
     expect(store.applyDeviceStatus('', false)).toBe(0)
     expect(store.applyDeviceStatus('dev-unknown', false)).toBe(0)
     expect(store.getSessionEntity('1')?.targetDeviceOnline).toBe(true)
+  })
+})
+
+
+describe('会话收藏（技术方案 2026-12-23）', () => {
+  const mockPatch = vi.mocked(api.patch)
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    mockGet.mockReset()
+    mockPatch.mockReset()
+  })
+
+  it('fetchFavoriteSessions 拉取收藏列表并写入投影', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({
+      data: { items: [makeSession('1', { isFavorite: true }), makeSession('2', { isFavorite: true })] },
+    })
+    await store.fetchFavoriteSessions()
+    expect(mockGet.mock.calls[0][0]).toBe('/sessions/favorites')
+    expect(store.favoriteSessionIds).toEqual(['1', '2'])
+    expect(store.favoriteSessions.map(s => s.id)).toEqual(['1', '2'])
+    expect(store.favoritesLoaded).toBe(true)
+    expect(store.getSessionEntity('1')?.isFavorite).toBe(true)
+  })
+
+  it('setSessionFavorite 收藏/取消收藏同步实体与收藏投影', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({ data: { items: [makeSession('1', { isFavorite: true })] } })
+    await store.fetchFavoriteSessions()
+
+    mockPatch.mockResolvedValueOnce({ data: { isFavorite: true } })
+    expect(await store.setSessionFavorite('2', true)).toBe(true)
+    expect(mockPatch).toHaveBeenCalledWith('/sessions/2', { favorite: true })
+    expect(store.getSessionEntity('2')?.isFavorite).toBe(true)
+    expect(store.favoriteSessionIds).toContain('2')
+
+    mockPatch.mockResolvedValueOnce({ data: { isFavorite: false } })
+    expect(await store.setSessionFavorite('1', false)).toBe(true)
+    expect(store.getSessionEntity('1')?.isFavorite).toBe(false)
+    expect(store.favoriteSessionIds).toEqual(['2'])
+  })
+
+  it('收藏过滤旁路表里的会话保留完整实体，不补残缺主表实体', async () => {
+    const store = useSessionStore()
+    store.ensureFilterEntities([makeSession('88', { title: '搜索命中的会话', isFavorite: true })])
+    expect(store.getSessionEntity('88')).toBeUndefined()
+    expect(store.findFilterEntity('88')?.title).toBe('搜索命中的会话')
+
+    mockPatch.mockResolvedValueOnce({ data: { isFavorite: true } })
+    expect(await store.setSessionFavorite('88', true)).toBe(true)
+    expect(store.getSessionEntity('88')?.title).toBe('搜索命中的会话')
+    expect(store.getSessionEntity('88')?.isFavorite).toBe(true)
+    expect(store.findFilterEntity('88')).toBeUndefined()
+  })
+
+  it('收藏按 updatedAt 倒序插入本地投影', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({
+      data: {
+        items: [
+          makeSession('1', { isFavorite: true, updatedAt: '2026-12-03 10:00:00' }),
+          makeSession('2', { isFavorite: true, updatedAt: '2026-12-01 10:00:00' }),
+        ],
+      },
+    })
+    await store.fetchFavoriteSessions()
+    mockPatch.mockResolvedValueOnce({ data: { isFavorite: true } })
+    await store.setSessionFavorite('3', true)
+    // 新会话实体 updatedAt 为默认的 2026-08-01（早于已收藏的 '1'/'2'）-> 排在末尾
+    expect(store.favoriteSessionIds).toEqual(['1', '2', '3'])
+  })
+
+  it('归档从收藏投影移除；恢复归档后重拉收藏', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({
+      data: { items: [makeSession('1', { isFavorite: true })] },
+    })
+    await store.fetchFavoriteSessions()
+    mockPut.mockResolvedValueOnce({ data: {} })
+    await store.archiveSession('1')
+    expect(store.favoriteSessionIds).toEqual([])
+
+    // 恢复归档：先静默重拉收藏（出现），再拉标准分组
+    mockPut.mockResolvedValueOnce({ data: {} })
+    mockGet.mockResolvedValueOnce({
+      data: { items: [makeSession('1', { isFavorite: true })] },
+    })
+    mockGet.mockResolvedValueOnce({ data: { groups: [] } })
+    await store.unarchiveSession('1')
+    await Promise.resolve()
+    expect(store.favoriteSessionIds).toEqual(['1'])
+  })
+
+  it('收藏列表在途响应不覆盖已成功的取消收藏', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({ data: { items: [makeSession('1', { isFavorite: true })] } })
+    await store.fetchFavoriteSessions()
+
+    let resolveList: (v: any) => void = () => {}
+    mockGet.mockImplementationOnce(() => new Promise((r) => { resolveList = r }))
+    const inflight = store.fetchFavoriteSessions(true)
+    mockPatch.mockResolvedValueOnce({ data: { isFavorite: false } })
+    expect(await store.setSessionFavorite('1', false)).toBe(true)
+
+    resolveList({ data: { items: [makeSession('1', { isFavorite: true })] } })
+    await inflight
+    expect(store.favoriteSessionIds).toEqual([])
+    expect(store.getSessionEntity('1')?.isFavorite).toBe(false)
+  })
+
+  it('setSessionFavorite 失败返回 false 且不改本地状态', async () => {
+    const store = useSessionStore()
+    mockGet.mockResolvedValueOnce({ data: { items: [makeSession('1', { isFavorite: true })] } })
+    await store.fetchFavoriteSessions()
+    mockPatch.mockRejectedValueOnce(new Error('network'))
+    expect(await store.setSessionFavorite('2', true)).toBe(false)
+    expect(store.favoriteSessionIds).toEqual(['1'])
   })
 })

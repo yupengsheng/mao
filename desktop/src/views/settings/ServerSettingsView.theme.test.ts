@@ -33,19 +33,17 @@ describe('设置 → 服务器：暗色主题下的状态卡底色', () => {
     expect(undefinedTokens).toEqual([])
   })
 
-  it('.server-status 底色用随主题切换的 --aw-canvas-parchment，不再是失效的 --aw-bg', () => {
-    const rule = view.slice(view.indexOf('.server-status {'))
+  it('.status-card 底色用随主题切换的 --aw-surface，不再是失效的 --aw-bg', () => {
+    const rule = view.slice(view.indexOf('.status-card {'))
     const body = rule.slice(0, rule.indexOf('}'))
-    expect(body).toContain('background: var(--aw-canvas-parchment)')
+    expect(body).toContain('background: var(--aw-surface)')
     expect(body).not.toMatch(/var\(\s*--aw-bg\b/)
   })
 
-  it('暗色默认强调色保留历史服务器卡的旧版亮蓝锚点', () => {
-    expect(view).toMatch(
-      /:root\[data-theme="dark"\]:not\(\[data-accent\]\) \.history-row\.current\s*\{[^}]*background:\s*rgba\(0, 102, 204, 0\.08\)[^}]*border-color:\s*rgba\(0, 102, 204, 0\.25\)/s
-    )
-    expect(view).toMatch(
-      /:root\[data-theme="dark"\]:not\(\[data-accent\]\) \.current-badge\s*\{[^}]*border-color:\s*rgba\(0, 102, 204, 0\.4\)/s
-    )
+  it('当前服务器强调色走主题强调令牌，不写死亮蓝', () => {
+    const badge = view.slice(view.indexOf('.badge-current {'))
+    expect(badge.slice(0, badge.indexOf('}'))).toContain('var(--aw-primary)')
+    const marker = view.slice(view.indexOf('.history-card.is-current::before {'))
+    expect(marker.slice(0, marker.indexOf('}'))).toContain('var(--aw-primary)')
   })
 })

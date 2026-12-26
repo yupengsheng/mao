@@ -16,6 +16,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 生产自托管：服务器、Nginx、HTTPS、升级、运维 | [reference/deploy.md](reference/deploy.md) |
 | 双域名合并为单域名 / 改 Nginx | 仓库 [docs/guides/single-domain-nginx-migration.md](../../docs/guides/single-domain-nginx-migration.md) |
 | 工作区规则（AGENTS.md）会话级冻结：改了不生效 / 前缀缓存塌陷 / 强制刷新 | 仓库 [docs/guides/workspace-rules-snapshot.md](../../docs/guides/workspace-rules-snapshot.md) |
+| 长期记忆会话级冻结：新记忆改了不生效 / 前缀缓存塌陷 / 强制刷新 | 仓库 [docs/guides/memory-snapshot.md](../../docs/guides/memory-snapshot.md) |
 | 环境变量、数据目录、默认账号、认证方式 | [reference/config.md](reference/config.md) |
 | 三级 Shell 环境变量（系统 / 用户 / 工作区） | [reference/env.md](reference/env.md) |
 | 管理后台怎么用 / Agent 头像与分组编辑 / 提示词版本与回滚 | [reference/admin.md](reference/admin.md) |
@@ -39,7 +40,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 钉钉互动卡片模板（卡片平台导入 JSON、变量契约、按钮可见性） | [template/README.md](template/README.md) |
 | 任务通知邮件渠道（SMTP 配置 / 用户选邮件推送） | [reference/settings.md](reference/settings.md#邮件通知配置notifyemail0.0.318-起) |
 | 会话搜索与左侧任务列表过滤（时间范围上限、扫描会话数、超时、并发阈值） | [reference/settings.md](reference/settings.md#会话搜索阈值sessionsearch2026-12-20-起)、[reference/desktop.md](reference/desktop.md#任务列表与任务面板) |
-| Electron LOCAL、工具审批、LOCAL 附件、托盘/通知/快捷键、打包与自动更新 | [reference/electron.md](reference/electron.md) |
+| Electron LOCAL、工具审批、LOCAL 附件、托盘/快捷键、打包与自动更新 | [reference/electron.md](reference/electron.md) |
 | 安卓壳、远程前端、APK OTA | [reference/android.md](reference/android.md) |
 | 审批规则（工具「总是允许」） | [reference/approval-rule.md](reference/approval-rule.md) |
 | 每日运营摘要（偏好与试发） | [reference/digest.md](reference/digest.md) |
@@ -60,6 +61,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 - 管理工具审批规则：本人规则增删改查、启停、会话级规则提升，以及管理端只读清单（见 [reference/approval-rule.md](reference/approval-rule.md)）
 - 配置每日运营摘要：读取 / 修改本人偏好，按 `Asia/Shanghai` 时间立即试发昨日摘要（见 [reference/digest.md](reference/digest.md)）
 - 管理 Agent 问题上报：管理端列表 / 详情 / 状态处置（需 `agent-report:read` / `agent-report:write`，见 [reference/agent-report.md](reference/agent-report.md)）
+- 发布客户端更新包：列出 / 上传 / 删除 releases 目录中的安装包与更新清单（需 `release:write`，见 [reference/release.md](reference/release.md)）
 - 管理自定义 HTTP 工具：清单 / 新建 / 编辑 / 启停 / 删除 / 试运行与调用统计（需 `http_tool:read` / `http_tool:write`，见 [reference/http-tool.md](reference/http-tool.md)）
 - 管理用量预算：全局 / 用户 / Agent 月度预算，金额或 token 口径，超额提醒或拦截（见 [reference/budget.md](reference/budget.md)）
 - 管理三级 Shell 环境变量：用户 `env user`、工作区 `env workspace`、系统全局 `env system`（见 [reference/env.md](reference/env.md)）
@@ -166,3 +168,5 @@ mao auth login --username <用户名> --password <密码>
 | 用量预算（全局 / 用户 / Agent 月度预算，超额提醒或拦截） | [reference/budget.md](reference/budget.md) |
 | Agent 问题上报（管理端） | [reference/agent-report.md](reference/agent-report.md) |
 | 客户端发布（releases 目录） | [reference/release.md](reference/release.md) |
+| 工具审批「总是允许」规则 | [reference/approval-rule.md](reference/approval-rule.md) |
+| 浏览器回放 | [reference/browser-replay.md](reference/browser-replay.md) |

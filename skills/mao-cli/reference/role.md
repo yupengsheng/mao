@@ -67,7 +67,7 @@ mao role update --id 2 --name 高级运营 --description '更新说明'
 mao role delete --id 3
 ```
 
-仅删除未绑定用户的角色，并一并清理该角色的权限绑定。角色下仍有用户时返回 `3057`，需先用 `mao user assign-roles` 把用户迁到其他角色；系统内置的 `ADMIN` / `USER` 角色不可删除（`3058`）。删除角色需要 `role:write`。
+仅删除未绑定用户的角色，并一并清理该角色的权限绑定。角色下仍有用户时返回 `3057`，需先用 `mao user assign-roles` 把用户迁到其他角色；系统内置的 `ADMIN` / `USER` 角色不可删除（`3058`）。删除角色需要 `role:write`。删除后该角色的技能授权与 Agent 可见范围里指向它的行会一并移除；若某 Agent 因此再无任何可见角色限制，则回到全员可见。管理后台角色页的「可见 Agent」页签只读列出限制可见且包含本角色的 Agent。
 
 ## 命令：role assign-permissions
 

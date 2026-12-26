@@ -145,6 +145,11 @@ export interface SessionFilterResult {
   scannedSessions: number;
 }
 
+/** 客户端选用 Agent 时的角色可见判定（V259）：只注入面，不依赖服务实现。 */
+export interface SessionAgentRoleVisibility {
+  isAgentVisibleToUser(userId: number, agent: AgentRef): Promise<boolean>;
+}
+
 export class SessionService {
   private readonly sessionRepo: SessionRepository;
   private readonly messageRepo: MessageRepository;
@@ -172,6 +177,8 @@ export class SessionService {
    * 装配时传 `() => settingService.getSessionSearchLimits()`；缺省（单测）回落代码默认值。
    */
   private readonly searchLimits?: () => Promise<SessionSearchRuntimeLimits>;
+  /** 客户端选用 Agent 时的角色可见判定（V259）。渠道内部 createSession 不走这道门。 */
+  private readonly agentRoleVisibility?: SessionAgentRoleVisibility;
 
   constructor(
     sessionRepo: SessionRepository,
@@ -220,6 +227,56 @@ export class SessionService {
     searchLimiter?: SearchConcurrencyLimiter,
     searchLimits?: () => Promise<SessionSearchRuntimeLimits>,
   );
+  /** 装配代码：角色可见判定追加在 searchLimits 之后（不带 modelLookup 的老口径）。 */
+  constructor(
+    sessionRepo: SessionRepository,
+    messageRepo: MessageRepository,
+    fileChangeRepo: FileChangeRepository,
+    agentLookup: AgentLookup,
+    pathSandbox: PathSandbox,
+    environmentInfoProvider: EnvironmentInfoProvider,
+    userCommandService: UserCommandLookup,
+    gitOperationService: GitOperationService,
+    sessionCompactionService: SessionCompactionService,
+    sessionCompactionEventService: SessionCompactionEventService,
+    todoRepo?: SessionTodoRepository,
+    cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    stopSessionBrowserLive?: (sessionId: number) => void,
+    closeSessionTerminals?: (sessionId: number) => void,
+    onSessionDeleted?: (sessionId: number) => Promise<void> | void,
+    deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
+    beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
+    experienceMount?: ExperienceMountService | null,
+    clearSessionMcpSnapshot?: (sessionId: number) => void,
+    searchLimiter?: SearchConcurrencyLimiter,
+    searchLimits?: () => Promise<SessionSearchRuntimeLimits>,
+    agentRoleVisibility?: SessionAgentRoleVisibility,
+  );
+  /** 单测口径：带 modelLookup 时把角色可见判定放在末位（不传 searchLimits）。 */
+  constructor(
+    sessionRepo: SessionRepository,
+    messageRepo: MessageRepository,
+    fileChangeRepo: FileChangeRepository,
+    agentLookup: AgentLookup,
+    modelLookup: LlmModelLookup,
+    pathSandbox: PathSandbox,
+    environmentInfoProvider: EnvironmentInfoProvider,
+    userCommandService: UserCommandLookup,
+    gitOperationService: GitOperationService,
+    sessionCompactionService: SessionCompactionService,
+    sessionCompactionEventService: SessionCompactionEventService,
+    todoRepo?: SessionTodoRepository,
+    cleanupRuntimeDir?: (userId: number, sessionId: number) => void,
+    stopSessionBrowserLive?: (sessionId: number) => void,
+    closeSessionTerminals?: (sessionId: number) => void,
+    onSessionDeleted?: (sessionId: number) => Promise<void> | void,
+    deleteSessionApprovalRules?: (sessionId: number) => Promise<void>,
+    beforeSessionDeleted?: (sessionId: number, tx: Db) => Promise<void>,
+    experienceMount?: ExperienceMountService | null,
+    clearSessionMcpSnapshot?: (sessionId: number) => void,
+    searchLimiter?: SearchConcurrencyLimiter,
+    agentRoleVisibility?: SessionAgentRoleVisibility,
+  );
   constructor(
     sessionRepo: SessionRepository,
     messageRepo: MessageRepository,
@@ -258,7 +315,15 @@ export class SessionService {
     this.experienceMount = values[13] as ExperienceMountService | null | undefined;
     this.clearSessionMcpSnapshot = values[14] as ((sessionId: number) => void) | undefined;
     this.searchLimiter = (values[15] as SearchConcurrencyLimiter | undefined) ?? new SearchConcurrencyLimiter();
-    this.searchLimits = values[16] as (() => Promise<SessionSearchRuntimeLimits>) | undefined;
+    // searchLimits 与 agentRoleVisibility 都排在末尾且都是可选参数：装配代码按
+    // 「searchLimits → agentRoleVisibility」传，单测常把 searchLimits 放末位，按值类型识别即可。
+    this.searchLimits = typeof values[16] === 'function'
+      ? values[16] as () => Promise<SessionSearchRuntimeLimits>
+      : undefined;
+    this.agentRoleVisibility = values.slice(16).find(
+      (value) => value != null
+        && typeof (value as { isAgentVisibleToUser?: unknown }).isAgentVisibleToUser === 'function',
+    ) as SessionAgentRoleVisibility | undefined;
   }
 
   /** 会话搜索阈值：每次搜索现读；路由层经 /v1/sessions/search-limits 透出给客户端做校验与文案。 */
@@ -294,8 +359,12 @@ export class SessionService {
     source?: SessionSource | null,
     targetDeviceId?: string | null,
     targetDeviceName?: string | null,
-    /** HTTP 客户端入口才启用模型可选性校验；内部通道保留配置模型的能力。 */
-    opts?: { enforceClientModel?: boolean },
+    /**
+     * 客户端入口加固（技术方案 2026-11-24 §6.3）：只有 HTTP 客户端路由传 true。
+     * 飞书/钉钉等内部通道用同一方法建会话、并把「机器人配置的模型」作为显式 modelId，
+     * 它们不受客户端可见性与角色可见性的限制（需求要求关掉可见性后渠道照常可用）。
+     */
+    opts?: { enforceClientModel?: boolean; enforceClientAgent?: boolean },
   ): Promise<Session> {
     let resolvedAgentId = parseEntityId(agentId);
     if (resolvedAgentId == null) {
@@ -307,6 +376,9 @@ export class SessionService {
     }
     if (agent.enabled === 0) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '该 Agent 已停用');
+    }
+    if (opts?.enforceClientAgent === true) {
+      await this.assertAgentClientUsable(agent, userId);
     }
     const resolvedModelId = parseEntityId(modelId);
     if (resolvedModelId != null && opts?.enforceClientModel === true) {
@@ -555,8 +627,8 @@ export class SessionService {
       const total = members.length;
       const preview = limit >= total ? members : members.slice(0, limit);
       const first = members[0];
-      const agentName = first.agentId != null ? agentMap.get(first.agentId)?.name : undefined;
-      const groupName = first.title != null && first.title !== '飞书Bot会话' ? first.title : undefined;
+      const agentName = first != null && first.agentId != null ? agentMap.get(first.agentId)?.name : undefined;
+      const groupName = first != null && first.title != null && first.title !== '飞书Bot会话' ? first.title : undefined;
       groups.push({ key, label: SessionGroupKey.formatLabel(key, agentName, groupName), total, hasMore: total > limit, sessions: [...preview] });
     }
     return groups;
@@ -667,7 +739,7 @@ export class SessionService {
   }
 
   /** 递归列出根主会话树下的全部后代边路任务（updated_at 降序平铺），归档子树隐藏、孤儿不可达。 */
-  async listDescendantSideTaskSessions(rootId: number, userId: number): Promise<Session[]> {
+  listDescendantSideTaskSessions(rootId: number, userId: number): Promise<Session[]> {
     return this.sessionRepo.listDescendantSideTasks(rootId, userId);
   }
 
@@ -1254,6 +1326,8 @@ export class SessionService {
       // 工作区规则快照同属会话级资源：本路径不走 onSessionDeleted，需在同一事务内回收，
       // 否则边路会话每提升一次就泄漏一行（技术方案 §4.6 评审补充）。
       await tx.execute('DELETE FROM session_workspace_rules WHERE session_id = ?', [sideSessionId]);
+      // 长期记忆快照同理（V260），同事务回收，避免随提升泄漏。
+      await tx.execute('DELETE FROM session_memory_snapshot WHERE session_id = ?', [sideSessionId]);
       // 通道会话映射同样以 session_id 为归属：提升后旧边路会话不再可达，
       // 不回收会留下指向已删除会话的孤儿映射（微信对端 / 飞书话题 / 飞书通道绑定）。
       await tx.execute('DELETE FROM weixin_session_peer WHERE session_id = ?', [sideSessionId]);
@@ -2271,6 +2345,22 @@ export class SessionService {
     return groupFileChanges(await this.fileChangeRepo.listSummaryByMessageIds(sessionId, messageIds));
   }
 
+  /** 历史消息摘要模式：带 diffMode / patchTruncated / diffUnavailableReason 的独立投影（不读 MEDIUMTEXT）。 */
+  async getFileChangeVoSummariesByMessageIds(sessionId: number, messageIds: number[] | null): Promise<Map<number, FileChange[]>> {
+    if (messageIds == null || messageIds.length === 0) {
+      return new Map();
+    }
+    return groupFileChanges(await this.fileChangeRepo.listVoSummaryByMessageIds(sessionId, messageIds));
+  }
+
+  /** 按变更记录 id 取完整 diff（懒加载详情）；调用方已校验会话归属。 */
+  async getFileChangesByIds(sessionId: number, ids: number[]): Promise<FileChange[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    return this.fileChangeRepo.listByIds(sessionId, ids);
+  }
+
   /**
    * 管理端按需读取工具附件字节：图片 base64 存在 message.metadata.attachments[index].data_uri，
    * 列表接口（compact）不再内联返回，前端展开工具卡片时才取这一张图。
@@ -2464,6 +2554,40 @@ export class SessionService {
     await this.sessionRepo.updateFields(sessionId, { projectKey: slug });
   }
 
+  /** 收藏 / 取消收藏（V256，技术方案 2026-12-23）。仅主会话可收藏，子代理 / 边路任务不参与列表，拒绝。 */
+  async updateFavorite(sessionId: number, favorite: boolean): Promise<void> {
+    const session = await this.getSession(sessionId);
+    if (session.sessionType === 'SUBAGENT' || session.sessionType === 'SIDE_TASK') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '仅主会话支持收藏');
+    }
+    await this.sessionRepo.updateFavorite(sessionId, favorite);
+  }
+
+  /** 客户端入口：按当前用户校验会话归属后再写收藏标记。 */
+  async updateFavoriteForUser(sessionId: number, userId: number, favorite: boolean): Promise<void> {
+    const session = await this.getSession(sessionId);
+    if (session.userId !== userId) {
+      throw new BusinessException(ErrorCode.FORBIDDEN, '无权操作该会话');
+    }
+    if (session.sessionType === 'SUBAGENT' || session.sessionType === 'SIDE_TASK') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '仅主会话支持收藏');
+    }
+    await this.sessionRepo.updateFavorite(sessionId, favorite);
+  }
+
+  /**
+   * 收藏视图：当前用户全部已收藏的 ACTIVE 主会话，按 updated_at 倒序（与标准分组列表同口径：
+   * 后代子代理结果回传会刷新主会话 updated_at，后台在跑的收藏会话自然上浮）。不分页。
+   */
+  async listFavoriteSessions(userId: number): Promise<Session[]> {
+    const { whereSql, params } = this.baseSessionListQuery(userId, null, 'ACTIVE');
+    return this.sessionRepo.list(
+      `${whereSql} AND is_favorite = 1`,
+      params,
+      'ORDER BY updated_at DESC, id DESC',
+    );
+  }
+
   async updateTitle(sessionId: number, title: string): Promise<void> {
     await this.getSession(sessionId);
     await this.sessionRepo.updateFields(sessionId, { title });
@@ -2518,7 +2642,7 @@ export class SessionService {
   }
 
   /** 会话绑定 Agent 的目标校验（切换 / 重开共用）：存在 + 启用 + 客户端可选，口径与新建会话一致。 */
-  async assertAgentSwitchable(agentId: number): Promise<void> {
+  async assertAgentSwitchable(agentId: number, userId?: number): Promise<void> {
     const agent = await this.agentLookup.findById(agentId);
     if (agent == null) {
       throw new BusinessException(ErrorCode.AGENT_NOT_FOUND);
@@ -2528,6 +2652,24 @@ export class SessionService {
     }
     if (agent.clientVisible === 0) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, '该 Agent 不对客户端开放');
+    }
+    if (userId != null) {
+      await this.assertAgentRoleVisible(agent, userId);
+    }
+  }
+
+  /** 客户端创建门：clientVisible=0 与角色不可见都拒绝。 */
+  private async assertAgentClientUsable(agent: AgentRef, userId: number): Promise<void> {
+    if (agent.clientVisible === 0) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '该 Agent 不对客户端开放');
+    }
+    await this.assertAgentRoleVisible(agent, userId);
+  }
+
+  private async assertAgentRoleVisible(agent: AgentRef, userId: number): Promise<void> {
+    if (this.agentRoleVisibility == null) return;
+    if (!(await this.agentRoleVisibility.isAgentVisibleToUser(userId, agent))) {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, '该 Agent 对当前账号不可用');
     }
   }
 
@@ -2540,7 +2682,7 @@ export class SessionService {
 
   async updateSessionAgent(sessionId: number, agentId: number): Promise<void> {
     const session = await this.getSession(sessionId);
-    await this.assertAgentSwitchable(agentId);
+    await this.assertAgentSwitchable(agentId, session.userId ?? undefined);
     await this.sessionRepo.updateFields(sessionId, { agentId });
     // 切换即预热（fire-and-forget，不阻断 PATCH；异常由监听器内部消化）
     if (this.onAgentSwitched != null && session?.userId != null) {

@@ -11,10 +11,10 @@ export interface TrendSeries {
   fails: number[]
   /** 取消数（用户点停止）：不计入 fails，tooltip 单列一档 */
   cancels: number[]
-  /** 缓存命中率趋势（%）：桶内 promptTokens 为 0（无调用）时置 null，折线断开不画到 0 */
+  /** 缓存命中率趋势（%）：桶内 promptTokens 为 0（无调用）时置 null，tooltip 显示 -，折线跨空隙连续绘制 */
   hitRates: Array<number | null>
   /** 输出速度趋势（tok/s，技术方案 2026-10-27-llm-output-speed §5.2）：
-   *  桶内 decodeMs 为 0（无流式调用）时置 null，折线断开 */
+   *  桶内 decodeMs 为 0（无流式调用）时置 null，tooltip 显示 -，折线跨空隙连续绘制 */
   tps: Array<number | null>
   totalTokens: number
   totalCost: number

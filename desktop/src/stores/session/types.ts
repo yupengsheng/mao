@@ -28,6 +28,8 @@ export interface CloudProject {
   sizeBytes?: number | null
   activeSessions?: number | null
   archivedSessions?: number | null
+  /** 最近使用时间（总览 / 共享工作区列表提供）：会话最近 updated_at，选择器按它倒序 */
+  lastUsedAt?: string | null
 }
 
 export interface Session {
@@ -38,6 +40,8 @@ export interface Session {
   title: string
   executionMode: 'CLOUD' | 'LOCAL'
   status: SessionStatus
+  /** 是否已收藏（服务端标记，跟随账号）。 */
+  isFavorite?: boolean
   createdAt: string
   updatedAt: string
   startedAt?: string
@@ -50,6 +54,7 @@ export interface Session {
   elapsedMs: number
   steps?: TaskStep[]
   projectKey?: string
+  userId?: number
   workspace?: string
   /** 会话来源：web / embed，embed 会话在任务列表归入独立分组 */
   source?: string
@@ -91,6 +96,9 @@ export interface Session {
   /** 仅会话详情返回：当前执行仍未处理的等待；列表 / dashboard / search 不返回。 */
   pendingWait?: TaskWaitVO | null
   runtimeStatus?: SessionRuntimeStatus
+  sharedWorkspaceId?: number | null
+  sharedWorkspaceRole?: 'ADMIN' | 'MEMBER' | null
+  creator?: { id: number; displayName: string | null; avatarUrl: string | null } | null
 }
 
 export interface SessionRuntimeStatus {

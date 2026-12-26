@@ -198,7 +198,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, onActivated, nextTick, inject } from 'vue'
 import { ElMessage } from 'element-plus'
 import { shouldDeferFocusToSearchJump } from '../../composables/searchJumpFocus'
-import { useEditor, EditorContent } from '@tiptap/vue-3'
+import { useEditor, EditorContent, type Editor } from '@tiptap/vue-3'
 import { markedTextToEditorHtml } from '../../utils/editor-tags'
 import StarterKit from '@tiptap/starter-kit'
 import type { SessionDispatchSnapshot } from '@mao/contracts'
@@ -726,18 +726,31 @@ const {
 
 // ===== Draft (per-session input draft) =====
 
+/**
+ * 取当前存活的编辑器实例。tiptap destroy() 会把 schema / commandManager 置空，
+ * 之后读 `.commands` 会抛 TypeError（KeepAlive 激活钩子晚于卸载清理到达时会命中死实例）。
+ * 注意不能用 isDestroyed：视图还没挂上时它也是 true，而 schema 还在、setContent 等命令可用。
+ */
+function liveEditor(): Editor | undefined {
+  const ed = editor.value
+  return ed?.schema ? ed : undefined
+}
+
+function readLiveEditorHtml(): string | null {
+  const ed = liveEditor()
+  if (!ed) return null
+  try {
+    return ed.getHTML()
+  } catch {
+    // 编辑器在卸载边界失效时，resolveDraftHtml 会选择同文旧 HTML 或安全转换。
+    return null
+  }
+}
+
 function buildCurrentDraft(key?: string | null): DraftEntry {
   const plainText = editorContent.value
   const current = draftStore.getDraft(key || '')
-  let liveHtml: string | null = null
-  const ed = editor.value
-  if (ed && !ed.isDestroyed) {
-    try {
-      liveHtml = ed.getHTML()
-    } catch {
-      // 编辑器在卸载边界失效时，resolveDraftHtml 会选择同文旧 HTML 或安全转换。
-    }
-  }
+  const liveHtml = readLiveEditorHtml()
   return {
     html: resolveDraftHtml({
       liveHtml,
@@ -762,20 +775,21 @@ function saveDraft(key?: string | null) {
  * 恢复的文件都是本地已选定的 File，不存在上传中状态。
  */
 function restoreDraft(key?: string | null) {
-  if (!editor.value) return
+  const ed = liveEditor()
+  if (!ed) return
   restoringDraft = true
   let restoredNonEmpty = false
   try {
     const d = key ? draftStore.getDraft(key) : undefined
     if (d) {
-      editor.value.commands.setContent(coerceDraftHtml(d.html || '', d.text || ''))
+      ed.commands.setContent(coerceDraftHtml(d.html || '', d.text || ''))
       editorContent.value = d.text
       // 浅拷贝隔离 store 快照：移除待发文件时的 splice/revoke 不影响草稿槽位
       pendingFiles.value = d.files.map((item) => ({ ...item }))
       replyQuotes.value = (d.quotes ?? []).map(quote => ({ ...quote }))
       restoredNonEmpty = d.text.trim().length > 0 || d.files.length > 0 || (d.quotes ?? []).length > 0
     } else {
-      editor.value.commands.clearContent()
+      ed.commands.clearContent()
       editorContent.value = ''
       pendingFiles.value = []
       replyQuotes.value = []
@@ -1003,7 +1017,8 @@ function handleRefDrop(e: DragEvent) {
 // ===== Send =====
 
 async function handleSend() {
-  if (props.disabled || !canSend.value || !editor.value) return
+  const ed = liveEditor()
+  if (props.disabled || !canSend.value || !ed) return
   if (props.executionMode === 'LOCAL' && !isElectronClient && props.isNewTask) {
     // 浏览器不能新建 LOCAL 会话：本地任务必须在桌面端创建；
     // 已有 LOCAL 会话允许浏览器接管对话（执行端仍是绑定设备）。
@@ -1022,7 +1037,7 @@ async function handleSend() {
   const pendingUploads: LocalPendingFile[] = pendingFiles.value
     .filter((item) => !item.file.type.startsWith('image/'))
     .map((item) => ({ file: item.file, localPath: item.localPath ?? '' }))
-  const body = editor.value.getText({ blockSeparator: '\n' }).trim()
+  const body = ed.getText({ blockSeparator: '\n' }).trim()
   const text = `${serializeReplyQuotes(replyQuotes.value)}${body}`.trim()
   if (!text && imageFiles.length === 0 && pendingUploads.length === 0) return
 
@@ -1074,10 +1089,14 @@ async function selectWorkspace() {
   const api = (window as any).electronAPI
   if (api?.selectDirectory) {
     const dir = await api.selectDirectory()
-    if (dir) emit('update:workspace', dir)
-  } else {
-    ElMessage.warning('浏览器端不能选择本地目录，请使用桌面客户端')
+    if (dir) {
+      emit('update:workspace', dir)
+      return true
+    }
+    return false
   }
+  ElMessage.warning('浏览器端不能选择本地目录，请使用桌面客户端')
+  return false
 }
 
 // Auto-fill suggestion text for git workspace mode
@@ -1091,13 +1110,13 @@ function focusInput() {
   // 输入框本身已在当前视口内时，不要让 ProseMirror 再滚动祖先容器。
   // 移动端聚焦期间 visualViewport 会变化，默认 scrollIntoView 会与键盘避让
   // 同时改写中心态滚动位置，表现为背景被额外推一下。
-  nextTick(() => editor.value?.commands.focus(undefined, { scrollIntoView: false }))
+  nextTick(() => liveEditor()?.commands.focus(undefined, { scrollIntoView: false }))
 }
 
 /** 快捷起步：把文案填入编辑器（追加到现有内容后），不自动发送。 */
 function insertText(text: string) {
-  if (props.disabled || !editor.value || !text) return
-  const ed = editor.value
+  const ed = liveEditor()
+  if (props.disabled || !ed || !text) return
   const current = ed.getText({ blockSeparator: '\n' }).trim()
   if (current) {
     const endPos = ed.state.doc.content.size
@@ -1111,7 +1130,7 @@ function insertText(text: string) {
 }
 
 watch(() => props.disabled, (disabled) => {
-  editor.value?.setEditable(!disabled)
+  liveEditor()?.setEditable(!disabled)
   if (disabled) {
     panels.closeAll()
   }
@@ -1119,7 +1138,7 @@ watch(() => props.disabled, (disabled) => {
 
 watch(() => props.isNewTask, (val) => {
   if (val && !props.disabled) {
-    nextTick(() => editor.value?.commands.focus(undefined, { scrollIntoView: false }))
+    nextTick(() => liveEditor()?.commands.focus(undefined, { scrollIntoView: false }))
   }
 })
 
@@ -1127,19 +1146,20 @@ watch(() => props.isNewTask, (val) => {
 watch(
   [() => props.workspaceMode, () => props.gitCloneUrl],
   ([mode, url], [oldMode]) => {
-    if (!editor.value || !props.isNewTask) return
+    const ed = liveEditor()
+    if (!ed || !props.isNewTask) return
 
     if (mode === 'git' && url) {
       // When git mode with URL entered and editor is empty, auto-fill suggestion
-      if (editor.value.isEmpty) {
-        editor.value.commands.setContent(`<p>${GIT_SUGGEST_TEXT}</p>`)
+      if (ed.isEmpty) {
+        ed.commands.setContent(`<p>${GIT_SUGGEST_TEXT}</p>`)
         editorContent.value = GIT_SUGGEST_TEXT
       }
     } else if (oldMode === 'git') {
       // When switching away from git mode, clear the suggestion text if present
-      const text = editor.value.getText({ blockSeparator: '\n' }).trim()
+      const text = ed.getText({ blockSeparator: '\n' }).trim()
       if (text === GIT_SUGGEST_TEXT) {
-        editor.value.commands.clearContent()
+        ed.commands.clearContent()
         editorContent.value = ''
       }
     }
@@ -1192,8 +1212,8 @@ function insertFileRangeQuote(quote: FileRangeQuotePayload) {
 }
 
 function insertFileNode(attrs: Record<string, unknown>) {
-  if (!editor.value || props.disabled) return
-  const ed = editor.value
+  const ed = liveEditor()
+  if (!ed || props.disabled) return
   const { state, dispatch } = ed.view
   const nodeType = state.schema.nodes.fileReference
   if (!nodeType) return
@@ -1209,8 +1229,8 @@ function insertFileNode(attrs: Record<string, unknown>) {
 }
 
 function refreshFileQuoteStale() {
-  const ed = editor.value
-  if (!ed || ed.isDestroyed) return
+  const ed = liveEditor()
+  if (!ed) return
   const workspace = props.workspace || ''
   refreshFileQuoteStaleFlags(ed, (filePath) =>
     workspace && sessionStore.fileQuoteRevision ? sessionStore.fileQuoteRevision(workspace, filePath) : 0)
@@ -1220,13 +1240,14 @@ watch(() => sessionStore.fileQuoteRevisions, () => refreshFileQuoteStale())
 watch(() => props.workspace, () => refreshFileQuoteStale())
 
 function getPlainText(): string {
-  const body = editor.value?.getText({ blockSeparator: '\n' }).trim() ?? ''
+  const body = liveEditor()?.getText({ blockSeparator: '\n' }).trim() ?? ''
   return `${serializeReplyQuotes(replyQuotes.value)}${body}`.trim()
 }
 
 function clearInput() {
-  if (editor.value) {
-    editor.value.commands.clearContent()
+  const ed = liveEditor()
+  if (ed) {
+    ed.commands.clearContent()
     editorContent.value = ''
   }
   replyQuotes.value = []
@@ -1256,6 +1277,9 @@ onActivated(() => {
     activatedOnce.value = true
     return
   }
+  // Vue 把 KeepAlive 激活钩子延后到 post-flush，与卸载清理（从 KeepAlive 根钩子表移除）
+  // 同轮时可能晚于销毁到达本实例：此时编辑器已 destroy，不能碰。
+  if (!liveEditor()) return
   dirty = false
   restoreDraft(props.draftKey)
 })
@@ -1275,7 +1299,7 @@ function restoreContent(
   clearInput()
   replyQuotes.value = kept
   if (text) {
-    editor.value?.commands.setContent(`<p>${markedTextToEditorHtml(text)}</p>`)
+    liveEditor()?.commands.setContent(`<p>${markedTextToEditorHtml(text)}</p>`)
     editorContent.value = text
   }
   for (const file of files) {

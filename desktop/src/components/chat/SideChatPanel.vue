@@ -67,6 +67,7 @@
           :messages="displayMessages"
           :sending="mainRunning"
           :session-id="hasRealSession ? String(realSessionId) : ''"
+          :file-change-session-id="forkPreviewSelected ? sourceSession : undefined"
           :editing-message-id="editingMessageId"
           :can-edit-message="canEditMessage"
           :compaction-events="compactionEvents"
@@ -103,6 +104,18 @@
         />
       </div>
 
+      <!-- 回到最新：边路消息条同样隐藏滚动条，上滑后新内容在视口外生成，用户既看不到
+           位置也收不到「有更新」提示（与主会话 ChatPanel 同款，终端面板早有同款按钮）。 -->
+      <button
+        v-if="userScrolledUp"
+        type="button"
+        class="scroll-bottom-btn"
+        aria-label="回到最新"
+        title="回到最新"
+        @click="resumeFollow"
+      >
+        <el-icon :size="14"><ArrowDown /></el-icon>
+      </button>
     </div>
 
     <!-- 消息队列面板 -->
@@ -196,12 +209,13 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, onActivated, onDeactivated, inject, provide, type Ref } from 'vue'
-import { Opportunity, Loading, Connection } from '@element-plus/icons-vue'
+import { Opportunity, Loading, Connection, Warning, ArrowDown } from '@element-plus/icons-vue'
 import { useSessionStore } from '../../stores/session'
 import { useDraftStore } from '../../stores/draft'
 import { useBrowserLiveStore } from '../../stores/browserLive'
 import { useStreamWS } from '../../composables/useStreamWS'
 import { api } from '../../api'
+import { fetchSessionMessagePage } from '../../api/session-messages'
 import { cloudProjectKeyForNewTask } from '../../utils/cloud-project'
 import { mapMessagesWithFileChanges, mapCompactionEvents, mapProgressNotes } from '../../utils/chatMessage'
 import { shouldPreserveLiveStreamOnFetch } from '../../utils/preserve-live-stream'
@@ -212,6 +226,7 @@ import { nowDateTime } from '../../utils/datetime'
 import { claimSessionListUserPreview, type SessionListPreviewClaim } from '../task/sidebarVisual'
 import { normalizeMessageRole } from '../../types/chat'
 import { runIndicatorStatus, shouldShowRunIndicator } from './runIndicator'
+import { isMainBusy } from '../../utils/sessionRunState'
 import { shouldSyncSendingFromSideMeta } from './sideMetaSending'
 import { shouldRefetchMessagesAfterTurn } from '../../utils/sessionDispatch'
 import RunIndicator from './RunIndicator.vue'
@@ -665,7 +680,11 @@ const sideCompacting = computed(() => {
 })
 
 const dispatch = computed(() => sessionStore.getSessionDispatch(String(realSessionId.value)))
-const mainRunning = computed(() => dispatch.value ? dispatch.value.mainState !== 'IDLE' : sending.value)
+const mainRunning = computed(() => isMainBusy({
+  dispatch: dispatch.value,
+  sending: sending.value,
+  phase: hasRealSession.value ? sessionStore.getSessionPhase(String(realSessionId.value)) : null,
+}))
 
 /** 执行期间常驻的状态行：running 期间恒定显示（固定高度），不再随流式/工具/间隙闪现。 */
 const showTypingIndicator = computed(() => shouldShowRunIndicator({
@@ -684,6 +703,7 @@ const runStatus = computed(() => {
     messages: displayMessages.value,
     pendingApprovals: sidePendingApprovals.value.length,
     pendingQuestions: sidePendingQuestions.value.length,
+    phase: hasRealSession.value ? sessionStore.getSessionPhase(String(realSessionId.value)) : null,
   })
 })
 
@@ -878,7 +898,7 @@ async function fetchMessages() {
   sideHistoryLoading.value = true
   sessionStore.clearMessagePageState(sid)
   try {
-    const { data } = await api.get(`/sessions/${sid}/messages`, { params: { roundLimit: 5 } })
+    const { data } = await fetchSessionMessagePage(sid, { roundLimit: 5 })
     if (sessionStore.historyAnchorEpochOf(sid) !== anchorEpoch) return
     const raw: Array<Record<string, unknown>> = data?.messages || []
     const { messages, allChanges } = mapMessagesWithFileChanges(raw)
@@ -938,9 +958,7 @@ async function loadOlderMessages(): Promise<boolean> {
   if (loading || !hasMore || !nextBeforeId) return false
   sessionStore.setLoadingOlderMessages(sid, true)
   try {
-    const { data } = await api.get(`/sessions/${sid}/messages`, {
-      params: { roundLimit: 5, beforeMessageId: nextBeforeId }
-    })
+    const { data } = await fetchSessionMessagePage(sid, { roundLimit: 5, beforeMessageId: nextBeforeId })
     const raw: Array<Record<string, unknown>> = data?.messages || []
     const { messages: olderMessages, allChanges } = mapMessagesWithFileChanges(raw)
     sessionStore.prependMessages(sid, olderMessages)
@@ -966,9 +984,7 @@ async function loadNewerMessages(): Promise<boolean> {
   if (sessionStore.getMessageLoadingNewer(sid) || !sessionStore.getMessageHasNewer(sid) || !afterId) return false
   sessionStore.setLoadingNewerMessages(sid, true)
   try {
-    const { data } = await api.get(`/sessions/${sid}/messages`, {
-      params: { roundLimit: 5, afterMessageId: afterId },
-    })
+    const { data } = await fetchSessionMessagePage(sid, { roundLimit: 5, afterMessageId: afterId })
     const raw: Array<Record<string, unknown>> = data?.messages || []
     const { messages: newerMessages, allChanges } = mapMessagesWithFileChanges(raw)
     sessionStore.appendMessages(sid, newerMessages)
@@ -1471,6 +1487,45 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
   overflow: hidden;
   background: var(--aw-canvas);
   padding: 0 20px;
+}
+
+/* 回到最新的定位宿主：absolute 挂滚动容器 .messages 内会随内容滚走 */
+.messages-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-bottom-btn {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 12px;
+  z-index: var(--aw-z-sticky);
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--panel-line);
+  border-radius: var(--aw-radius-pill);
+  background: var(--panel-surface);
+  color: var(--panel-ink-2);
+  box-shadow: var(--aw-shadow-menu);
+  cursor: pointer;
+  transition: background var(--aw-motion-fast) ease, color var(--aw-motion-fast) ease;
+}
+
+.scroll-bottom-btn:hover {
+  background: var(--panel-hover);
+  color: var(--panel-ink);
+}
+
+.scroll-bottom-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--aw-primary-ring);
 }
 
 .messages {

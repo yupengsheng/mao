@@ -11,6 +11,8 @@ export interface Session {
   agentId?: number | null;
   title?: string | null;
   status?: string | null;
+  /** 会话收藏标记（1=收藏），技术方案 2026-12-23 会话收藏。 */
+  isFavorite?: number | boolean | null;
   executionMode?: string | null;
   workspace?: string | null;
   permissionLevel?: string | null;

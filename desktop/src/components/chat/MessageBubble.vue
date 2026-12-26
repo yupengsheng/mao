@@ -9,7 +9,7 @@
   >
     <div class="message-content">
       <div v-if="showTime" class="message-time-top">
-        <span class="message-time">{{ formatDateTime(message.createdAt) }}</span>
+        <span class="message-time" :title="formatDateTime(message.createdAt)">{{ formatDateTime(message.createdAt) }}</span>
       </div>
 
       <!-- 后台子代理失败通知卡片：完成/取消的通知整条不展示 -->
@@ -144,13 +144,13 @@
           <ThinkingBlock
             v-if="seg.type === 'thinking' && seg.content"
             :thinking="seg.content"
-            :streaming="isAssistantRunning && sessionThinkingActive && idx === lastThinkingIdx && lastRenderIsThinking"
+            :streaming="replyLive && sessionThinkingActive && idx === lastThinkingIdx && lastRenderIsThinking"
           />
           <MarkdownContent
             v-else-if="seg.type === 'text'"
             :content="seg.content"
             :cite-map="citeMap"
-            :streaming="isAssistantRunning"
+            :streaming="replyLive"
             body-class="assistant-text markdown-body"
             code-block-enhance
           />
@@ -182,7 +182,7 @@
           v-if="message.content && !isBackgroundNotice"
           :content="message.content"
           :cite-map="citeMap"
-          :streaming="isAssistantRunning"
+          :streaming="replyLive"
           body-class="assistant-text markdown-body"
           code-block-enhance
         />
@@ -202,6 +202,7 @@
       <FileChangePanel
         v-if="!hideFileChanges && message.fileChanges && message.fileChanges.length > 0"
         :changes="message.fileChanges"
+        :session-id="fileChangeSessionId || sessionId"
         mode="history"
       />
 
@@ -215,9 +216,8 @@
         <span class="llm-retry-spinner"></span>
         <span class="llm-retry-text">上游响应异常{{ llmRetry.statusCode ? `（HTTP ${llmRetry.statusCode}）` : '' }}，正在第 {{ llmRetry.attempt }}/{{ llmRetry.maxRetries }} 次重试，{{ llmRetry.delaySeconds }} 秒后继续…</span>
       </div>
-
-      <div v-if="displayText && showCopy && !isAssistantRunning && !isEditing" class="message-footer">
-        <button v-if="canEdit" class="edit-btn" @click="$emit('edit')" title="编辑消息">
+      <div v-if="displayText && showCopy && !replyLive && !isEditing" class="message-footer">
+        <button v-if="canEdit" class="edit-btn" @click="$emit('edit')" title="编辑消息" aria-label="编辑消息">
           <el-icon :size="12"><Edit /></el-icon>
         </button>
         <button v-if="role === 'user'" class="add-command-btn" @click="$emit('addToCommand', userText)" title="添加到我的指令">
@@ -343,6 +343,7 @@ import { formatDateTime } from '../../utils/datetime'
 import { copyText } from '../../utils/clipboard'
 import CompactionMarker from './CompactionMarker.vue'
 import { isActiveSessionPhase } from '../../utils/sessionPhase'
+import { isReplyLive } from '../../utils/sessionRunState'
 import { useSessionStore } from '../../stores/session'
 import { useCenterTabs } from '../../composables/useCenterTabs'
 import { READONLY_CHAT_LINKS_KEY, resolveChatLinkTarget } from '../../utils/chat-links'
@@ -381,6 +382,8 @@ const props = withDefaults(defineProps<{
   hideFileChanges?: boolean
   /** 消息所属会话 ID；用于读取该会话自身的 LLM 重试状态（多会话场景，缺省回退主会话） */
   sessionId?: string
+  /** 文件变更数据所属会话（历史摘要按 id 懒加载详情）；缺省回退 sessionId */
+  fileChangeSessionId?: string
   /** 是否启用点踩按钮（主聊天/边路会话传入 true；子代理面板不传则不显示） */
   dislikeEnabled?: boolean
   /** 是否显示「Fork 到边路任务」按钮（仅主聊天传入 true） */
@@ -423,6 +426,7 @@ const editEditorRef = ref<InstanceType<typeof MessageEditEditor> | null>(null)
 // 编辑态被移除的图片集合：只影响本次重发载荷，历史消息与已落库图片不受影响（D2 不二次确认，tooltip 明示）
 const removedImages = ref<Set<string>>(new Set())
 const userCollapsed = ref(true)
+const sessionStore = useSessionStore()
 const copied = ref(false)
 const rootEl = ref<HTMLElement | null>(null)
 const quoteFloat = ref<{ top: number; left: number; text: string } | null>(null)
@@ -457,7 +461,6 @@ function handleConfirm() {
   }
 }
 
-const sessionStore = useSessionStore()
 const locateFlashId = inject(LOCATE_FLASH_KEY, ref<string | null>(null))
 const messageDomId = computed(() => {
   const id = props.message.id
@@ -513,7 +516,8 @@ const isAssistantRunning = computed(() => {
   if (role.value !== 'assistant') return false
   if (props.message.toolCalls?.some(tc => tc.status === 'pending' || tc.status === 'running')) return true
   if (!props.isLast) return false
-  // 按消息所属会话读取流式/思考状态，避免边路/子代理会话重试时漏显
+  // 按消息所属会话读取流式/思考状态，避免边路/子代理会话重试时漏显。
+  // 首轮即被限流时没有流式/思考事件，只有活动相位能撑起重试条。
   if (props.sessionId) {
     return sessionStore.isSessionStreaming(props.sessionId)
       || sessionStore.isSessionThinking(props.sessionId)
@@ -524,7 +528,18 @@ const isAssistantRunning = computed(() => {
     || isActiveSessionPhase(sessionStore.activeSession?.phase)
 })
 
-
+/** 本条回复是否还在生成。复制栏和 Markdown 收尾跟它走，不跟会话相位。 */
+const replyLive = computed(() => {
+  const sid = props.sessionId
+  return isReplyLive({
+    role: role.value,
+    isLast: props.isLast,
+    messageId: props.message.id,
+    streaming: sid ? sessionStore.isSessionStreaming(sid) : sessionStore.activeStreaming,
+    thinking: sid ? sessionStore.isSessionThinking(sid) : sessionStore.activeThinking,
+    hasRunningTool: props.message.toolCalls?.some(tc => tc.status === 'pending' || tc.status === 'running'),
+  })
+})
 
 /** 当前会话是否处于思考阶段（thinking_start ~ thinking_end），用于区分“正在流式”与“已流完”的思考段 */
 const sessionThinkingActive = computed(() =>
@@ -901,7 +916,7 @@ function elementFromNode(node: Node | null): Element | null {
 }
 
 function captureQuoteSelection() {
-  if (!quoteReplyToChat || isAndroidCapacitor() || role.value !== 'assistant' || isAssistantRunning.value) {
+  if (!quoteReplyToChat || isAndroidCapacitor() || role.value !== 'assistant' || replyLive.value) {
     hideQuoteFloat()
     return
   }
@@ -1062,13 +1077,24 @@ async function copyMessage() {
 }
 
 .message-time-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   margin-bottom: 4px;
 }
 
+/* 用户气泡右对齐，时间戳跟着贴右（与气泡同侧），不再悬在气泡左上方 */
+.message-bubble.user .message-time-top {
+  justify-content: flex-end;
+  text-align: right;
+}
+
 .message-time {
+  flex-shrink: 0;
   font-size: var(--aw-text-fine);
   color: var(--aw-ink-muted-48);
   letter-spacing: -0.12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .bg-subagent-card {

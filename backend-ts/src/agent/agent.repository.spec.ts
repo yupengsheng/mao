@@ -251,6 +251,8 @@ describe('permission repositories', () => {
     const repo = new MysqlRoleRepository(unbound as never);
     expect(await repo.deleteIfUnused(9)).toBe('deleted');
     expect(unbound.execute).toHaveBeenCalledWith('DELETE FROM role_permission WHERE role_id = ?', [9]);
+    expect(unbound.execute).toHaveBeenCalledWith('DELETE FROM role_skill_grant WHERE role_id = ?', [9]);
+    expect(unbound.execute).toHaveBeenCalledWith('DELETE FROM agent_role_visibility WHERE role_id = ?', [9]);
     expect(unbound.execute).toHaveBeenCalledWith('DELETE FROM role WHERE id = ?', [9]);
   });
 });

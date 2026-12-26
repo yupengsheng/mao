@@ -511,6 +511,11 @@ describe('SessionService archive', () => {
       expect.stringContaining('DELETE FROM session_workspace_rules WHERE session_id = ?'),
       [20],
     );
+    // 长期记忆快照（V260）同属会话级资源，同一事务内回收
+    expect(txDb.execute).toHaveBeenCalledWith(
+      expect.stringContaining('DELETE FROM session_memory_snapshot WHERE session_id = ?'),
+      [20],
+    );
   });
 
   it('rejectsDeleteWhenSessionRunning', async () => {
@@ -1391,6 +1396,7 @@ describe('SessionService embed source', () => {
     expect(updated.source).toBe('embed');
     expect(sessionRepo.updateFields).not.toHaveBeenCalled();
   });
+
 
   it('rejects non-embed target and foreign owner', async () => {
     const { service, sessionRepo } = makeService();

@@ -1,4 +1,5 @@
 import type { Db } from '../db/db.js';
+import type { DefaultUserAvatarFactory } from '../user/default-avatar.js';
 import type { User } from '../user/types.js';
 import { lockUserIdentityWrites } from '../user/user-email.js';
 import { isActiveAccount } from '../permission/permission.service.js';
@@ -12,7 +13,11 @@ export type EcpAssociationAction = 'created' | 'bound' | 'existing';
 const AVATAR_URL_PATTERN = /^(?=.{1,512}$)(?:https?:\/\/|\/)[^\s]+$/;
 
 export class EcpIdentityRepository {
-  constructor(private readonly db: Db) {}
+  constructor(
+    private readonly db: Db,
+    /** 首次建号 ECP 未返回头像时生成默认头像，缺省不生成。 */
+    private readonly defaultAvatar?: DefaultUserAvatarFactory,
+  ) {}
 
   async resolve(identity: EcpSessionUser): Promise<{ user: User; action: EcpAssociationAction }> {
     for (let attempt = 0; ; attempt++) {
@@ -58,8 +63,9 @@ export class EcpIdentityRepository {
         }
         const role = await tx.queryOne<{ id: number }>('SELECT id FROM role WHERE code = ? AND deleted = 0 FOR UPDATE', ['USER']);
         if (!role) throw new EcpError('ECP 登录服务暂不可用');
+        const username = await buildUniqueUsername(identity.email, { prefix: 'ecp', seed: subject }, usernameTaken(tx));
         user = {
-          username: await buildUniqueUsername(identity.email, { prefix: 'ecp', seed: subject }, usernameTaken(tx)),
+          username,
           displayName: identity.displayName,
           email: identity.email,
           passwordHash: null,
@@ -67,8 +73,12 @@ export class EcpIdentityRepository {
           deleted: 0,
         };
         // 只在首次建号时写入，bound / existing 不覆盖用户自行维护的头像。
-        const avatarUrl = typeof identity.avatarUrl === 'string' ? identity.avatarUrl.trim() : undefined;
-        if (avatarUrl !== undefined && AVATAR_URL_PATTERN.test(avatarUrl)) user.avatarUrl = avatarUrl;
+        // 外部头像需过本地白名单校验，缺失或不合规时退回默认头像工厂（未注入则不写）。
+        const rawAvatar = typeof identity.avatarUrl === 'string' ? identity.avatarUrl.trim() : undefined;
+        const avatarUrl = rawAvatar !== undefined && AVATAR_URL_PATTERN.test(rawAvatar)
+          ? rawAvatar
+          : this.defaultAvatar?.(username, identity.displayName);
+        if (avatarUrl !== undefined) user.avatarUrl = avatarUrl;
         user.id = await tx.insert('user', user);
         await tx.insert('user_role', { userId: user.id, roleId: role.id });
       }

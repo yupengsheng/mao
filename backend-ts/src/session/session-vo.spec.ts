@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseContextManifest, parseFailureReason, toAdminSessionVO, toSessionVO, userMessagePreview } from './session-vo.js';
+import { parseContextManifest, parseFailureReason, toAdminSessionVO, toFileChangeVO, toSessionVO, userMessagePreview } from './session-vo.js';
 
 describe('parseContextManifest', () => {
   it('parses a stored snapshot and drops broken json', () => {
@@ -201,5 +201,33 @@ describe('userMessagePreview', () => {
     ]);
     expect(userMessagePreview(raw)).toBe('看这张图');
     expect(userMessagePreview(JSON.stringify([{ type: 'image_url', image_url: { url: 'https://a/b.png' } }]))).toBe('图片');
+  });
+});
+
+describe('toFileChangeVO', () => {
+  it('透传变更记录 id，空文件 SNAPSHOT 的空字符串内容不被丢掉', () => {
+    const vo = toFileChangeVO({
+      id: 9, messageId: 1, sessionId: 1, filePath: 'a.ts', changeType: 'MODIFIED',
+      diffMode: 'SNAPSHOT', beforeContent: '', afterContent: '', patchTruncated: 0,
+    } as never);
+    expect(vo.id).toBe(9);
+    expect(vo.beforeContent).toBe('');
+    expect(vo.afterContent).toBe('');
+    expect('contentOmitted' in vo).toBe(false);
+  });
+
+  it('摘要模式带 contentOmitted 标记，序列化时不含内容字段', () => {
+    const vo = toFileChangeVO({
+      id: 10, messageId: 1, sessionId: 1, filePath: 'a.ts', changeType: 'MODIFIED',
+      diffMode: 'PATCH', patchTruncated: 1,
+    } as never, { contentOmitted: true });
+    expect(vo.contentOmitted).toBe(true);
+    expect(vo.patchTruncated).toBe(true);
+    const json = JSON.stringify(vo);
+    expect(json).not.toContain('beforeContent');
+    expect(json).not.toContain('afterContent');
+    expect(json).not.toContain('patchContent');
+    expect(json).toContain('"id":10');
+    expect(json).toContain('"contentOmitted":true');
   });
 });

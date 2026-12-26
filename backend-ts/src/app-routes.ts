@@ -122,6 +122,7 @@ import { registerPermissionRoutes } from './permission/permission.routes.js';
 import { registerAdminGitCredentialRoutes, registerGitCredentialRoutes } from './user/git-credential.routes.js';
 import { registerSystemGitCredentialRoutes } from './user/system-git-credential.routes.js';
 import type { SystemGitCredentialService } from './user/system-git-credential.service.js';
+import type { DefaultUserAvatarFactory } from './user/default-avatar.js';
 import { registerAdminEnvVariableRoutes, registerEnvVariableRoutes } from './env/env-variable.routes.js';
 
 import { registerAdminHttpToolRoutes } from './http-tool/http-tool-admin.routes.js';
@@ -145,6 +146,8 @@ import { ReadinessService } from './settings/readiness.service.js';
 import { registerReadinessRoutes } from './settings/readiness.routes.js';
 import { registerToolRoutes } from './tool/tool.routes.js';
 import { registerAuditLogRoutes } from './audit/audit.routes.js';
+import { registerInboxRoutes } from './inbox/inbox.routes.js';
+import { registerDigestRoutes } from './digest/routes.js';
 import { registerLlmCallRoutes } from './usage/llm-call.routes.js';
 import { registerLlmUsageAdminRoutes } from './usage/llm-usage-admin.routes.js';
 import { registerUploadRoutes } from './config/upload.routes.js';
@@ -185,8 +188,6 @@ import type { ReleaseService } from './release/release.service.js';
 import { registerMemoryRoutes } from './memory/memory.routes.js';
 import { registerApprovalRuleRoutes, type ApprovalRuleAuditInput } from './approval-rule/approval-rule.routes.js';
 import { registerApprovalRuleAdminRoutes } from './approval-rule/approval-rule.admin.routes.js';
-import { registerInboxRoutes } from './inbox/inbox.routes.js';
-import { registerDigestRoutes } from './digest/routes.js';
 import { registerBudgetRoutes } from './budget/budget.routes.js';
 import { registerAdminAnalyticsRoutes, registerAdminRuntimeRoutes } from './admin/admin.routes.js';
 import { registerAdminSystemCommandRoutes } from './command/admin-system-command.routes.js';
@@ -217,6 +218,8 @@ export interface RouteDeps {
   userService: UserService;
   userRepo: MysqlUserRepository;
   permissionService: PermissionService;
+  /** 新建用户无头像时生成默认头像；未注入时仅外部登录按原样落库。 */
+  defaultUserAvatar?: DefaultUserAvatarFactory;
   gitCredentials: GitCredentialService;
   systemGitCredentials: SystemGitCredentialService;
   envVariableService: EnvVariableService;
@@ -234,6 +237,7 @@ export interface RouteDeps {
   sendFileService: SendFileService;
   sendDownloadTickets: SendDownloadTicketService;
   agentService: AgentService;
+  roleVisibility?: import('./agent/agent-role-visibility.service.js').AgentRoleVisibilityService;
   experienceService: AgentExperienceService;
   experienceIndexService: ExperienceIndexService;
   suggestedQuestionService: AgentSuggestedQuestionService;
@@ -311,6 +315,8 @@ export interface RouteDeps {
   getExecutorClientType?: (userId: number, deviceId: string) => string | null;
   /** 因 402/403 失败会话的批量恢复：可选，未注入时管理端入口返回空清单/报错。 */
   failedSessionRecovery?: FailedSessionRecoveryService;
+  /** 会话创建成功后跨端广播（多端实时同步，2026-12-23）；缺省时静默跳过。 */
+  notifySessionCreated?: (userId: number, session: import('./session/session-vo.js').SessionVO) => void;
   treeSignalPublisher: SessionTreeSignalPublisher;
   workspaceBrowse: WorkspaceBrowseService;
   /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：workspace-download 的 LOCAL 分流走它。 */
@@ -406,7 +412,7 @@ export interface RouteDeps {
 export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
   const {
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
-    authService, feishu, ecpAuth, companySsoTokens, userService, userRepo, permissionService,
+    authService, feishu, ecpAuth, companySsoTokens, userService, userRepo, permissionService, defaultUserAvatar,
     gitCredentials, systemGitCredentials, envVariableService, sessionRepo,
     httpToolService, httpApiExecutor, httpToolStatsStore,
     httpToolValidator,
@@ -464,7 +470,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     registerAuthRoutes(api, authService, feishu, ecpAuth);
     registerEcpAuthRoutes(api, ecpAuth);
     registerCompanySsoRoutes(api, new CompanySsoService(
-      new CompanySsoClient(), new CompanySsoIdentityRepository(db), jwt, undefined, companySsoTokens,
+      new CompanySsoClient(), new CompanySsoIdentityRepository(db, defaultUserAvatar), jwt, undefined, companySsoTokens,
     ), settingService, async (event) => {
       await auditService.record({
         action: event.action === 'created' ? 'CREATE' : event.action === 'bound' ? 'UPDATE' : 'LOGIN',
@@ -491,7 +497,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
         runtimeModeOf: () => runtimeModeResolver.resolve(),
       });
     }
-    registerPermissionRoutes(api, permissionService, roleSkillGrantService);
+    registerPermissionRoutes(api, permissionService, roleSkillGrantService, deps.roleVisibility);
     registerGitCredentialRoutes(api, gitCredentials);
     registerAdminGitCredentialRoutes(api, { gitCredentialService: gitCredentials, permissionService });
     registerSystemGitCredentialRoutes(api, {
@@ -516,6 +522,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       agentService, experienceService, suggestedQuestionService, userRepo, mcpServerValidator: mcpValidator,
       httpToolValidator,
       permissionService,
+      roleVisibility: deps.roleVisibility,
     });
     registerAgentExperienceLibraryRoutes(api, {
       agentService, agentRepository: agentRepo, experienceIndexService, permissionService,
@@ -619,6 +626,8 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       hasDeviceConnection: deps.hasDeviceConnection,
       getExecutorClientType: deps.getExecutorClientType,
       executionWaitRepository,
+      // 多端实时同步新建会话（2026-12-23）：HTTP 建会话成功后由装配层注入广播，缺省静默跳过。
+      notifySessionCreated: deps.notifySessionCreated,
     });
     registerTaskRoutes(api, taskService);
     // 浏览器直播回放读取：本地热数据优先，已归档数据经后端对象存储代理读取，不向前端暴露签名 URL。

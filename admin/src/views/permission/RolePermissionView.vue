@@ -52,7 +52,7 @@
                 保存权限{{ dirtyPermissions ? '*' : '' }}
               </el-button>
               <el-button
-                v-else
+                v-else-if="rightTab === 'skills'"
                 :type="dirtySkills ? 'primary' : 'default'"
                 :disabled="!canSaveSkills"
                 :loading="savingSkills"
@@ -179,6 +179,12 @@
                 <el-button @click="addSkillGrant">添加</el-button>
               </div>
             </el-tab-pane>
+            <el-tab-pane label="可见 Agent" name="agents">
+              <p class="skill-hint">这里只列出限制可见且包含本角色的 Agent。全员可见的 Agent 不在此列出。要改可见范围，请到 Agent 管理编辑对应 Agent。</p>
+              <el-table :data="visibleAgents" v-loading="loadingVisibleAgents" size="small" empty-text="没有仅对该角色开放的 Agent。全员可见的 Agent 不在此列出。">
+                <el-table-column prop="name" label="Agent" min-width="160" />
+              </el-table>
+            </el-tab-pane>
           </el-tabs>
         </el-card>
       </el-col>
@@ -211,7 +217,7 @@ import { computed, nextTick, reactive, ref, watch, onActivated, onMounted, onUnm
 import { onBeforeRouteLeave } from 'vue-router'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api } from '../../api'
+import { api, apiGet } from '../../api'
 import { useAuthStore } from '../../stores/auth'
 import ResponsiveDialog from '../../components/ResponsiveDialog.vue'
 import RoleMemberDialog from './RoleMemberDialog.vue'
@@ -252,7 +258,10 @@ const dirtyPermissions = ref(false)
 const dirtySkills = ref(false)
 const skillGrantsReady = ref(false)
 const skillGrantsRoleId = ref<number | null>(null)
-const rightTab = ref<'permissions' | 'skills'>('permissions')
+const rightTab = ref<'permissions' | 'skills' | 'agents'>('permissions')
+const visibleAgents = ref<Array<{ id: number; name: string }>>([])
+const loadingVisibleAgents = ref(false)
+let visibleAgentLoadSeq = 0
 const skillGrants = ref<SkillGrant[]>([])
 const skillOptions = ref<{ name: string }[]>([])
 const agentOptions = ref<{ id: number; name: string; enabled: boolean }[]>([])
@@ -437,6 +446,23 @@ function selectRole(role: Role, opts: { permissions?: boolean; skills?: boolean 
     skillGrantsReady.value = false
     skillGrantsRoleId.value = null
     void loadSkillGrants(role.id)
+  }
+  void loadVisibleAgents(role.id)
+}
+
+async function loadVisibleAgents(roleId: number) {
+  const seq = ++visibleAgentLoadSeq
+  loadingVisibleAgents.value = true
+  try {
+    const data = await apiGet(`/roles/${roleId}/visible-agents`)
+    if (seq !== visibleAgentLoadSeq || currentRole.value?.id !== roleId) return
+    visibleAgents.value = (Array.isArray(data) ? data : [])
+      .map((row: { id?: number; name?: string }) => ({ id: Number(row.id), name: typeof row.name === 'string' ? row.name : '' }))
+      .filter((row) => Number.isInteger(row.id) && row.id > 0 && row.name !== '')
+  } catch {
+    if (seq === visibleAgentLoadSeq && currentRole.value?.id === roleId) visibleAgents.value = []
+  } finally {
+    if (seq === visibleAgentLoadSeq) loadingVisibleAgents.value = false
   }
 }
 
@@ -697,7 +723,7 @@ async function handleDeleteRole(role: Role) {
     : ''
   try {
     await ElMessageBox.confirm(
-      `确认删除角色「${role.name}」吗？删除后不可恢复。${dirtyHint}`,
+      `确认删除角色「${role.name}」（${role.code}）吗？删除后不可恢复，权限、技能授权以及 Agent 可见范围里指向该角色的配置会一并移除。${dirtyHint}`,
       '删除角色',
       {
         confirmButtonText: '删除',

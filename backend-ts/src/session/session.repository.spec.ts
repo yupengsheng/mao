@@ -172,7 +172,7 @@ describe('SessionRepository', () => {
     expect(sql).toContain('m.deleted = 0');
     expect(sql).toContain('m.created_at >= ? AND m.created_at < ?');
     expect(sql).toContain("m.content LIKE CONCAT('%', ?, '%') ESCAPE");
-    expect(sql).toContain('s.user_id = ? AND s.deleted = 0');
+    expect(sql).toContain('s.deleted = 0');
     for (const forbidden of ['MATCH', 'AGAINST', 'COUNT', 'GROUP BY', 'OFFSET', 'LIMIT']) {
       expect(sql.toUpperCase()).not.toContain(forbidden);
     }
@@ -571,6 +571,27 @@ describe('FileChangeRepository', () => {
     expect(summarySql).not.toContain('patch_content');
     await repo.listSummaryBySession(1, 99);
     expect(String(db.query.mock.calls.at(-1)?.[0])).toContain('m.source_session_id <> ?');
+
+    // 历史消息摘要投影：带 diff 轻量列，但绝不读三个 MEDIUMTEXT
+    expect(await repo.listVoSummaryByMessageIds(1, [])).toEqual([]);
+    await repo.listVoSummaryByMessageIds(1, [2, 3]);
+    const lastVoSummary = db.query.mock.calls.at(-1) as unknown as [string, unknown[]];
+    const voSummarySql = String(lastVoSummary[0]);
+    expect(voSummarySql).toContain('diff_mode');
+    expect(voSummarySql).toContain('patch_truncated');
+    expect(voSummarySql).toContain('diff_unavailable_reason');
+    expect(voSummarySql).not.toContain('before_content');
+    expect(voSummarySql).not.toContain('after_content');
+    expect(voSummarySql).not.toContain('patch_content');
+
+    // 按 id 懒加载详情：限定会话，跨会话 id 自然缺项
+    expect(await repo.listByIds(1, [])).toEqual([]);
+    await repo.listByIds(1, [9, 10]);
+    const lastDetail = db.query.mock.calls.at(-1) as unknown as [string, unknown[]];
+    const detailSql = String(lastDetail[0]);
+    expect(detailSql).toContain('session_id = ?');
+    expect(detailSql).toContain('id IN (?,?)');
+    expect(lastDetail[1]).toEqual([1, 9, 10]);
   });
 });
 

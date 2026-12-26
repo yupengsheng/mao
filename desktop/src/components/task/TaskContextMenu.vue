@@ -17,6 +17,16 @@
         <div class="context-menu-item" @click="menuShare">分享…</div>
         <div class="context-menu-item" @click="menuExportJsonl">导出 JSONL</div>
         <div class="context-menu-item" @click="menuEditTitle">编辑标题</div>
+        <div
+          v-if="menuToggleFavorite"
+          class="context-menu-item"
+          role="menuitem"
+          tabindex="-1"
+          :aria-pressed="contextSessionFavorite ? 'true' : undefined"
+          @click="menuToggleFavorite?.()"
+        >
+          {{ contextSessionFavorite ? '取消收藏' : '收藏' }}
+        </div>
         <!-- 多选模式下禁用单条归档入口：与底部批量操作条互斥，防两套归档语义混用（C13/C14） -->
         <div
           class="context-menu-item"
@@ -77,6 +87,10 @@ defineProps<{
   menuRenameGroup: () => void
   menuResetGroup: () => void
   hasGroupAlias: (key: string) => boolean
+  /** 会话收藏动作：右键菜单里切换收藏状态 */
+  menuToggleFavorite?: () => void
+  /** 当前右键会话是否已收藏（决定显示「收藏」还是「取消收藏」） */
+  contextSessionFavorite?: boolean
 }>()
 </script>
 

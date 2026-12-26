@@ -33,13 +33,26 @@
             </el-icon>
           </button>
           <button
+            class="refresh-btn mode-toggle-btn favorite-toggle-btn"
+            :class="{ active: listMode === 'favorite' }"
+            @click="toggleFavoriteMode"
+            :title="listMode === 'favorite' ? '返回工作区视图' : '查看收藏会话'"
+            :aria-label="listMode === 'favorite' ? '返回工作区视图' : '查看收藏会话'"
+            :aria-pressed="listMode === 'favorite' ? 'true' : 'false'"
+          >
+            <el-icon :size="15">
+              <StarFilled v-if="listMode === 'favorite'" />
+              <Star v-else />
+            </el-icon>
+          </button>
+          <button
             class="refresh-btn"
             title="刷新"
             aria-label="刷新任务列表"
             @click="refreshSessions"
-            :disabled="loading || focusLoading"
+            :disabled="loading || focusLoading || favoritesLoading"
           >
-            <el-icon :size="14" :class="{ 'is-loading': loading || focusLoading }"><Refresh /></el-icon>
+            <el-icon :size="14" :class="{ 'is-loading': loading || focusLoading || favoritesLoading }"><Refresh /></el-icon>
           </button>
         </div>
       </div>
@@ -88,12 +101,16 @@
           </el-icon>
         </button>
         <div id="mobile-history-list" :class="{ 'history-list-collapsed': mobile && !historyOpen }">
-        <template v-if="listMode === 'standard'">
+        <template v-if="listMode !== 'focus'">
+          <!-- 收藏视图空态 / 失败态：复用工作区分组列表渲染，收藏为空时给一句说明 -->
+          <div v-if="favoriteViewEmpty" class="panel-empty favorite-empty">
+            {{ favoriteError ? '收藏列表加载失败，请重试' : '还没有收藏的会话，右键会话可加入收藏' }}
+          </div>
           <TaskSessionGroupList
-            :loading="loading"
-            :grouped-sessions="groupedSessions"
-            :drag-over-index="dragOverIndex"
-            :drag-index="dragIndex"
+            :loading="displayedLoading"
+            :grouped-sessions="displayedGroupedSessions"
+            :drag-over-index="listMode === 'standard' ? dragOverIndex : null"
+            :drag-index="listMode === 'standard' ? dragIndex : null"
             :renaming-group-key="renamingGroupKey"
             v-model:renaming-value="renamingValue"
             :show-item-actions="showItemActions"
@@ -237,6 +254,8 @@
       :menu-rename-group="menuRenameGroup"
       :menu-reset-group="menuResetGroup"
       :has-group-alias="hasGroupAlias"
+      :menu-toggle-favorite="menuToggleFavorite"
+      :context-session-favorite="contextSessionFavorite"
     />
 
     <ShareDialog v-model="shareVisible" :session-id="shareSessionId" />
@@ -245,7 +264,7 @@
 
 <script setup lang="ts">
 import { computed, ref, reactive, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { Refresh, Bell, BellFilled, ChatLineRound, Close, ArrowDown, ArrowRight, Clock } from '@element-plus/icons-vue'
+import { Refresh, Bell, BellFilled, ChatLineRound, Close, ArrowDown, ArrowRight, Clock, Star, StarFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { useSessionStore, ACTIVE_PHASES, type Session, type TaskPhase } from '../../stores/session'
@@ -272,7 +291,7 @@ const props = defineProps<{
   mobile?: boolean
   /** 移动端抽屉是否展开；桌面端忽略 */
   drawerOpen?: boolean
-  listMode?: 'standard' | 'focus'
+  listMode?: 'standard' | 'focus' | 'favorite'
   /** 任务索引初始加载失败（TaskView 传入）：列表区顶部渲染错误条（静默失败可见化） */
   loadError?: boolean
 }>()
@@ -282,7 +301,7 @@ const emit = defineEmits<{
   close: []
   newTask: []
   retry: []
-  'update:listMode': [mode: 'standard' | 'focus']
+  'update:listMode': [mode: 'standard' | 'focus' | 'favorite']
   newTaskFromGroup: [payload: { agentId: string; executionMode: string; workspace?: string; reuseWorkspace?: boolean; cloudProjectKey?: string; permissionLevel?: string; modelId?: number }]
 }>()
 
@@ -319,6 +338,9 @@ const expandedCounts = ref<Map<string, number>>(new Map())
 const focusVisibleCount = ref(FOCUS_DEFAULT_VISIBLE)
 const focusError = ref(false)
 const historyCollapsed = ref(true)
+// 收藏视图状态（技术方案 2026-12-23）
+const favoriteError = ref(false)
+const favoritesLoading = computed(() => sessionStore.favoritesLoading)
 // 已归档区状态
 const archiveCollapsed = ref(true)
 
@@ -327,8 +349,8 @@ const selecting = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const batchArchiving = ref(false)
 const selectedCount = computed(() => selectedIds.value.size)
-/** 多选归档入口只在标准模式的会话右键菜单提供：聚焦模式与已在多选中都不出。 */
-const showSelectMultipleMenu = computed(() => props.listMode !== 'focus' && !selecting.value)
+/** 多选归档入口只在标准模式的会话右键菜单提供：聚焦 / 收藏模式与已在多选中都不出。 */
+const showSelectMultipleMenu = computed(() => props.listMode === 'standard' && !selecting.value)
 
 function enterSelectMode() {
   selecting.value = true
@@ -444,12 +466,26 @@ function toggleListMode() {
   emit('update:listMode', props.listMode === 'focus' ? 'standard' : 'focus')
 }
 
+/** 收藏视图入口：已在收藏视图时再点返回工作区视图。 */
+function toggleFavoriteMode() {
+  emit('update:listMode', props.listMode === 'favorite' ? 'standard' : 'favorite')
+}
+
 async function loadFocus() {
   focusError.value = false
   try {
     await sessionStore.fetchFocusSessions(true)
   } catch {
     focusError.value = true
+  }
+}
+
+async function loadFavorite() {
+  favoriteError.value = false
+  try {
+    await sessionStore.fetchFavoriteSessions()
+  } catch {
+    favoriteError.value = true
   }
 }
 
@@ -542,6 +578,22 @@ function menuExportJsonl() {
   const id = contextMenu.sessionId
   closeContextMenu()
   if (id) void downloadSessionJsonl(id)
+}
+
+/** 当前右键会话是否已收藏：决定菜单文案是「收藏」还是「取消收藏」。 */
+const contextSessionFavorite = computed(() => {
+  const id = contextMenu.sessionId
+  return id != null && !!sessionStore.getSessionEntity(String(id))?.isFavorite
+})
+
+async function menuToggleFavorite() {
+  const id = contextMenu.sessionId
+  if (!id) return
+  const next = !sessionStore.getSessionEntity(String(id))?.isFavorite
+  closeContextMenu()
+  const ok = await sessionStore.setSessionFavorite(String(id), next)
+  if (ok) ElMessage.success(next ? '已收藏' : '已取消收藏')
+  else ElMessage.error('操作失败，请稍后重试')
 }
 
 function hasGroupAlias(key: string): boolean {
@@ -773,13 +825,15 @@ function focusStatusClass(session: Session): string {
   return ''
 }
 
-// 进入聚焦模式时加载全量数据；已加载则静默刷新
+// 进入聚焦模式时加载全量数据；已加载则静默刷新。收藏视图同理（每次进入都拉一次最新收藏）
 watch(
   () => props.listMode,
   (mode) => {
     if (mode === 'focus') {
       focusVisibleCount.value = FOCUS_DEFAULT_VISIBLE
       void loadFocus()
+    } else if (mode === 'favorite') {
+      void loadFavorite()
     }
   }
 )
@@ -922,6 +976,14 @@ async function revealActiveSession(id: string | null) {
   if (!id || props.collapsed) return
   await nextTick()
   if (token !== revealToken) return
+
+  if (props.listMode === 'favorite') {
+    // 收藏视图不折叠分组，只要该会话在收藏里就滚到可见区；不在收藏里保持原样
+    const inFavorite = favoriteGroupedSessions.value.some((g) => g.sessions.some((s) => String(s.id) === String(id)))
+    if (!inFavorite) return
+    scrollSessionIntoView(id)
+    return
+  }
 
   if (props.listMode === 'focus') {
     const plan = planFocusReveal(
@@ -1084,6 +1146,32 @@ const groupedSessions = computed(() => {
   // 应用自定义排序
   return sortGroups(result)
 })
+
+/** 收藏视图：把已收藏会话按工作区分组，复用工作区分组列表渲染（不走自定义分组排序，收藏优先看会话本身）。 */
+const favoriteGroupedSessions = computed(() => {
+  const groups = new Map<string, Session[]>()
+  for (const s of sessionStore.favoriteSessions) {
+    const key = cloudGroupKey(s)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(s)
+  }
+  return Array.from(groups.entries()).map(([key, sessions]) => ({
+    key,
+    label: resolveGroupLabel(key, groupAliases.value, sessions[0]),
+    sessions,
+  }))
+})
+
+/** 分组列表实际渲染的数据源：标准模式看工作区，收藏模式看收藏分组。 */
+const displayedGroupedSessions = computed(() =>
+  props.listMode === 'favorite' ? favoriteGroupedSessions.value : groupedSessions.value
+)
+const displayedLoading = computed(() =>
+  props.listMode === 'favorite' ? favoritesLoading.value : loading.value
+)
+const favoriteViewEmpty = computed(() =>
+  props.listMode === 'favorite' && !favoritesLoading.value && favoriteGroupedSessions.value.length === 0
+)
 
 const SIDE_ACTIVE_PHASES = new Set<TaskPhase>(['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING'])
 
@@ -1250,6 +1338,10 @@ function sidebarRevealKey(): string {
     const inHistory = historySessions.value.some((s) => String(s.id) === String(id))
     return `focus:${id}:${inMain}:${inHistory}:${sessionStore.focusLoaded}`
   }
+  if (props.listMode === 'favorite') {
+    const inFavorite = favoriteGroupedSessions.value.some((g) => g.sessions.some((s) => String(s.id) === String(id)))
+    return `fav:${id}:${inFavorite}:${sessionStore.favoritesLoaded}`
+  }
   const inGroup = groupedSessions.value.some((g) => g.sessions.some((s) => String(s.id) === String(id)))
   const archived = sessionStore.getSessionEntity(id)?.status === 'ARCHIVED'
   return `std:${id}:${inGroup}:${archived}`
@@ -1296,6 +1388,7 @@ async function refreshSessions() {
       sessionStore.fetchSessions(),
       sessionStore.focusLoaded ? sessionStore.fetchFocusSessions(true) : Promise.resolve(),
       sessionStore.archivedLoaded ? sessionStore.fetchArchivedSessions(true) : Promise.resolve(),
+      sessionStore.favoritesLoaded ? sessionStore.fetchFavoriteSessions() : Promise.resolve(),
     ])
     if (results.some((r) => r.status === 'rejected')) {
       ElMessage.error('刷新任务列表失败，请稍后重试')
@@ -1337,6 +1430,8 @@ function hasPendingQuestion(sessionId: string): boolean {
 
 // Drag handlers
 function onGroupDragStart(e: DragEvent, index: number) {
+  // 收藏视图沿用工作区分组渲染，但拖拽排序只属于工作区视图
+  if (props.listMode !== 'standard') return
   dragIndex.value = index
   e.dataTransfer!.effectAllowed = 'move'
   e.dataTransfer!.setData('text/plain', String(index))
@@ -1354,6 +1449,11 @@ function onGroupDragLeave() {
 
 function onGroupDrop(e: DragEvent, toIndex: number) {
   e.preventDefault()
+  if (props.listMode !== 'standard') {
+    dragIndex.value = null
+    dragOverIndex.value = null
+    return
+  }
   const fromIndex = dragIndex.value
   if (fromIndex !== null && fromIndex !== toIndex) {
     const keys = groupedSessions.value.map(g => g.key)

@@ -572,6 +572,18 @@ export class SessionRepository {
     return 1;
   }
 
+  /**
+   * 写收藏标记。显式写 `updated_at = updated_at` 阻止 ON UPDATE CURRENT_TIMESTAMP：
+   * 收藏/取消收藏是元数据操作，不得把老会话在标准列表里顶到最前（技术方案 2026-12-23）。
+   */
+  async updateFavorite(id: number, favorite: boolean): Promise<number> {
+    const result = await this.db.execute(
+      'UPDATE `session` SET `is_favorite` = ?, `updated_at` = `updated_at` WHERE id = ? AND ' + notDeleted(),
+      [favorite ? 1 : 0, id],
+    );
+    return Number(result.affectedRows ?? 0);
+  }
+
   async updateWhere(fields: Record<string, unknown>, whereSql: string, params: unknown[]): Promise<number> {
     const row = toSnakeRow(fields);
     const keys = Object.keys(row);
@@ -1024,6 +1036,7 @@ export class SessionRepository {
   }
 
   /**
+   * 用户在指定工作区（精确或前缀命中）是否已有未删除会话（技术方案 2026-11-02）：
    * 群聊通道工作区的「参与」判定——本人有会话（含归档）落在该目录才算受管，
    * 未参与的群目录不出现在总览、也不能作为自建会话的工作区。
    */
@@ -1921,6 +1934,38 @@ export class FileChangeRepository {
        WHERE session_id = ? AND message_id IN (${placeholders})
        ORDER BY id ASC`,
       [sessionId, ...messageIds],
+    );
+  }
+
+  /**
+   * 历史消息摘要模式（2026-12-23 慢查询优化）：只读元数据 + 判定 diff 是否可打开的轻量列，
+   * 不碰三个 MEDIUMTEXT。与管理端 compact / 分享页共用的 listSummaryByMessageIds 保持独立，
+   * 避免给那两处响应追加字段。
+   */
+  listVoSummaryByMessageIds(sessionId: number, messageIds: number[]): Promise<FileChange[]> {
+    if (messageIds.length === 0) {
+      return Promise.resolve([]);
+    }
+    const placeholders = messageIds.map(() => '?').join(',');
+    return this.db.query<FileChange>(
+      `SELECT id, message_id, session_id, file_path, change_type, lines_added, lines_deleted,
+              diff_mode, patch_truncated, diff_unavailable_reason
+       FROM message_file_change
+       WHERE session_id = ? AND message_id IN (${placeholders})
+       ORDER BY id ASC`,
+      [sessionId, ...messageIds],
+    );
+  }
+
+  /** 按变更记录 id 取完整 diff（含 MEDIUMTEXT），限定在 session_id 内，跨会话 / 不存在的 id 自然缺项。 */
+  listByIds(sessionId: number, ids: number[]): Promise<FileChange[]> {
+    if (ids.length === 0) {
+      return Promise.resolve([]);
+    }
+    const placeholders = ids.map(() => '?').join(',');
+    return this.db.query<FileChange>(
+      `SELECT * FROM message_file_change WHERE session_id = ? AND id IN (${placeholders}) ORDER BY id ASC`,
+      [sessionId, ...ids],
     );
   }
 }

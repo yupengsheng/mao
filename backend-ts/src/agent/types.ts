@@ -92,8 +92,13 @@ export interface AgentRepository {
   selectGitAllowedDomainsById(id: number): Promise<{ domains: string | null } | null>;
   findById(id: number): Promise<Agent | null>;
   findDefault(): Promise<Agent | null>;
-  insert(agent: Agent): Promise<number>;
-  updateById(agent: Agent, operatorId: number, writePrompt: boolean): Promise<void>;
+  insert(agent: Agent, afterInsert?: (tx: import('../db/db.js').Db, id: number) => Promise<void>): Promise<number>;
+  updateById(
+    agent: Agent,
+    operatorId: number,
+    writePrompt: boolean,
+    afterUpdate?: (tx: import('../db/db.js').Db) => Promise<void>,
+  ): Promise<void>;
   deleteById(id: number): Promise<void>;
   updateEnabled(id: number, enabled: number): Promise<void>;
   updateExperienceLibraryEnabled(id: number, experienceLibraryEnabled: number): Promise<void>;

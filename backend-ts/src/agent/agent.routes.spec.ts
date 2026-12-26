@@ -122,12 +122,13 @@ describe('CRUD routes', () => {
     expect((await app.inject({
       method: 'POST', url: '/v1/agents', payload: { name: 'A', systemPrompt: 'p', avatarUrl: agent.avatarUrl },
     })).json().data.avatarUrl).toBe(agent.avatarUrl);
-    expect(agentService.createAgent.mock.calls[0]?.at(-5)).toBe(agent.avatarUrl);
-    expect(agentService.createAgent.mock.calls[0]?.at(-1)).toBeUndefined();
+    // 参数表末尾是 reportIssueEnabled、visibleRoleIds，avatarUrl 相应前移
+    expect(agentService.createAgent.mock.calls[0]?.at(-6)).toBe(agent.avatarUrl);
+    expect(agentService.createAgent.mock.calls[0]?.at(-2)).toBeUndefined();
     expect((await app.inject({
       method: 'PUT', url: '/v1/agents/1', payload: { name: 'B', avatarUrl: null },
     })).statusCode).toBe(200);
-    expect(agentService.updateAgent.mock.calls[0]?.at(-5)).toBeNull();
+    expect(agentService.updateAgent.mock.calls[0]?.at(-6)).toBeNull();
     expect((await app.inject({ method: 'DELETE', url: '/v1/agents/1' })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/v1/agents/1/experiences' })).statusCode).toBe(200);
     expect((await app.inject({
@@ -167,7 +168,7 @@ describe('CRUD routes', () => {
       const cleared = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { mcpServerIds: [] } });
       expect(cleared.statusCode).toBe(200);
       expect(agentService.updateAgent).toHaveBeenCalledWith(
-        7, 1, undefined, undefined, undefined, undefined, [], undefined, null, null, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        7, 1, undefined, undefined, undefined, undefined, [], undefined, null, null, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       );
       expect(mcpServerValidator.validateForAgent).not.toHaveBeenCalled();
 
@@ -184,6 +185,40 @@ describe('CRUD routes', () => {
       const untouched = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { name: 'B' } });
       expect(untouched.statusCode).toBe(200);
       expect(agentService.updateAgent.mock.calls.at(-1)?.at(6)).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('round-trips reportIssueEnabled（2026-11-27）：末位透传；VO 缺省 true、0 → false', async () => {
+    const agent = { id: 1, name: 'A', systemPrompt: 'p', isDefault: 0, reportIssueEnabled: 0 };
+    const agentService = {
+      getAgent: vi.fn(async () => agent),
+      createAgent: vi.fn(async () => agent),
+      updateAgent: vi.fn(async () => agent),
+      getAgentExperiences: vi.fn(async () => []),
+      getAgentSuggestedQuestions: vi.fn(async () => []),
+    };
+    const app = await appWithUser((f) => registerAgentRoutes(f, {
+      agentService: agentService as never,
+      experienceService: {} as never,
+      suggestedQuestionService: {} as never,
+      userRepo: { findById: vi.fn(async () => null) } as never,
+      mcpServerValidator: { validateForAgent: vi.fn(async (ids: number[]) => ids) } as never,
+      httpToolValidator: { validateForAgent: vi.fn(async (ids: number[]) => ids) } as never,
+      permissionService: { hasPermission: vi.fn(async () => true) },
+    }));
+    try {
+      // VO 输出：0 → false
+      expect((await app.inject({ method: 'GET', url: '/v1/agents/1' })).json().data.reportIssueEnabled).toBe(false);
+      // 创建：false 透传到末位参数
+      await app.inject({ method: 'POST', url: '/v1/agents', payload: { name: 'A', systemPrompt: 'p', reportIssueEnabled: false } });
+      expect(agentService.createAgent.mock.calls.at(-1)?.at(-2)).toBe(false);
+      // 更新：true 透传；未传 = undefined（不修改）
+      await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { reportIssueEnabled: true } });
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBe(true);
+      await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { name: 'B' } });
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -210,7 +245,7 @@ describe('CRUD routes', () => {
     }));
     try {
       await app.inject({ method: 'GET', url: '/v1/agents?includeDisabled=true' });
-      expect(agentService.listAgents).toHaveBeenCalledWith(7, undefined, false, false, false);
+      expect(agentService.listAgents).toHaveBeenCalledWith(7, undefined, false, true, false);
       expect((await app.inject({ method: 'PATCH', url: '/v1/agents/1/enabled', payload: { enabled: false } })).statusCode).toBe(403);
       expect(agentService.setEnabled).not.toHaveBeenCalled();
 
@@ -538,15 +573,15 @@ describe('CRUD routes', () => {
         payload: { gitAllowedDomains: ['https://Git.ACG.Team/foo', 'git.acg.team'] },
       });
       expect(normalized.statusCode).toBe(200);
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toEqual(['git.acg.team']);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-3)).toEqual(['git.acg.team']);
 
       // null 清空 / [] 显式禁止 / 未传不改
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { gitAllowedDomains: null } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBeNull();
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-3)).toBeNull();
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { gitAllowedDomains: [] } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toEqual([]);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-3)).toEqual([]);
       await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { name: 'B' } });
-      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-2)).toBeUndefined();
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-3)).toBeUndefined();
 
       const callsBefore = agentService.updateAgent.mock.calls.length;
       for (const payload of [
@@ -562,6 +597,51 @@ describe('CRUD routes', () => {
         expect(res.json().code, JSON.stringify(payload)).not.toBe(0);
       }
       expect(agentService.updateAgent.mock.calls.length).toBe(callsBefore);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('filters ordinary users and scope=client, and exposes role-options before :id', async () => {
+    const agent = { id: 1, name: 'A', systemPrompt: 'p', isDefault: 0 };
+    const agentService = {
+      listAgents: vi.fn(async () => [agent]),
+      getAgent: vi.fn(async () => agent),
+      getAgentExperiences: vi.fn(async () => []),
+      getAgentSuggestedQuestions: vi.fn(async () => []),
+      listAgentsPage: vi.fn(async () => ({ records: [agent], total: 1 })),
+    };
+    const permissionService = { hasPermission: vi.fn(async () => false) };
+    const roleVisibility = {
+      listRoleOptions: vi.fn(async () => [{ id: 3, name: '财务', code: 'FIN' }]),
+      visibilityFieldsByAgentIds: vi.fn(async () => new Map([[1, { visibleRoleIds: [3], visibleRoleNames: ['财务'] }]])),
+    };
+    const app = await appWithUser((f) => registerAgentRoutes(f, {
+      agentService: agentService as never,
+      experienceService: {} as never,
+      suggestedQuestionService: {} as never,
+      userRepo: { findById: vi.fn(async () => null) } as never,
+      mcpServerValidator: {} as never,
+      httpToolValidator: {} as never,
+      permissionService,
+      roleVisibility: roleVisibility as never,
+    }));
+    try {
+      await app.inject({ method: 'GET', url: '/v1/agents' });
+      expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, true, false);
+      expect((await app.inject({ method: 'GET', url: '/v1/agents' })).json().data[0].visibleRoleIds).toBeUndefined();
+      expect((await app.inject({ method: 'GET', url: '/v1/agents/role-options' })).statusCode).toBe(403);
+
+      permissionService.hasPermission.mockImplementation(async (_userId: number, code: string) => code === 'agent:read');
+      const managed = await app.inject({ method: 'GET', url: '/v1/agents' });
+      expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, false, false);
+      expect(managed.json().data[0].visibleRoleIds).toEqual([3]);
+
+      await app.inject({ method: 'GET', url: '/v1/agents?scope=client' });
+      expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, true, false);
+
+      const options = await app.inject({ method: 'GET', url: '/v1/agents/role-options' });
+      expect(options.json().data).toEqual([{ id: 3, name: '财务', code: 'FIN' }]);
     } finally {
       await app.close();
     }
@@ -592,7 +672,8 @@ describe('CRUD routes', () => {
     try {
       const list = await app.inject({ method: 'GET', url: '/v1/agents?missingGitDomains=true' });
       expect(list.json().data[0]).not.toHaveProperty('gitAllowedDomains');
-      expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, false, false);
+      // 无管理权限的调用方按客户端口径查询（scope=client 之外，权限也收窄到可见 Agent）
+      expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, true, false);
       const detail = await app.inject({ method: 'GET', url: '/v1/agents/1' });
       expect(detail.json().data).not.toHaveProperty('gitAllowedDomains');
 
@@ -602,6 +683,41 @@ describe('CRUD routes', () => {
       expect(agentService.listAgents).toHaveBeenLastCalledWith(7, undefined, false, false, true);
       await app.inject({ method: 'GET', url: '/v1/agents?pageNum=1&missingGitDomains=true' });
       expect(agentService.listAgentsPage).toHaveBeenLastCalledWith(7, undefined, false, false, 1, undefined, undefined, true, undefined);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps visibleRoleIds when PUT omits the field and passes through arrays', async () => {
+    const agent = { id: 1, name: 'A', systemPrompt: 'p', isDefault: 0 };
+    const agentService = {
+      getAgent: vi.fn(async () => agent),
+      updateAgent: vi.fn(async () => agent),
+      getAgentExperiences: vi.fn(async () => []),
+      getAgentSuggestedQuestions: vi.fn(async () => []),
+    };
+    const permissionService = { hasPermission: vi.fn(async () => true) };
+    const app = await appWithUser((f) => registerAgentRoutes(f, {
+      agentService: agentService as never,
+      experienceService: {} as never,
+      suggestedQuestionService: {} as never,
+      userRepo: { findById: vi.fn(async () => null) } as never,
+      mcpServerValidator: {} as never,
+      httpToolValidator: {} as never,
+      permissionService,
+    }));
+    try {
+      const omitted = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { name: 'B' } });
+      expect(omitted.statusCode).toBe(200);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toBeUndefined();
+
+      const cleared = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { visibleRoleIds: [] } });
+      expect(cleared.statusCode).toBe(200);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toEqual([]);
+
+      const written = await app.inject({ method: 'PUT', url: '/v1/agents/1', payload: { visibleRoleIds: [3, 4] } });
+      expect(written.statusCode).toBe(200);
+      expect(agentService.updateAgent.mock.calls.at(-1)?.at(-1)).toEqual([3, 4]);
     } finally {
       await app.close();
     }

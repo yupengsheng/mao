@@ -113,7 +113,7 @@ mao agent list --include-disabled --enabled false --page-num 2 --page-size 20 --
 
 返回元素含 `enabled`（布尔）。管理后台列表使用 `includeDisabled=true`。
 
-返回元素另含 `clientVisible`（布尔）：`false` 表示该 Agent 不出现在客户端「新建会话」的智能体列表里（对应管理后台 Agent 表单的「客户端可见」开关，当前仅支持在管理后台修改）。`GET /agents?scope=client` 只返回可见项，客户端新建会话用该参数；CLI 与其它入口不传 `scope`，仍是全量。默认 Agent 恒为可见，不可见的 Agent 也不能设为默认；关闭可见不影响已绑定会话继续对话。
+返回元素另含 `clientVisible`（布尔）：`false` 表示该 Agent 不出现在客户端「新建会话」的智能体列表里（对应管理后台 Agent 表单的「客户端可见」开关）。`GET /agents?scope=client` 只返回启用、客户端可见且当前账号角色可见的项。没有 `agent:read` / `agent:write` 的登录态即使不传 `scope`，也按同一客户端口径过滤；有管理权限且不传 `scope` 时仍是全量，返回体带 `visibleRoleIds` / `visibleRoleNames`（空数组 = 全员可见）。默认 Agent 恒为可见且必须全员可见；关闭可见或限制角色不影响已绑定会话继续对话。
 
 ---
 
@@ -145,7 +145,7 @@ mao agent set-enabled --id 3 --enabled true
 
 ### 用途
 
-按 ID 获取 Agent 详情（含 tags、skillNames、experiences、suggestedQuestions、enabled）。已停用的 Agent 仍可按 ID 查看。
+按 ID 获取 Agent 详情（含 tags、skillNames、experiences、suggestedQuestions、enabled、mcpServerIds、httpToolIds、gitAllowedDomains、reportIssueEnabled、experienceLibraryEnabled、clientVisible）。有 Agent 管理权限时还返回 `visibleRoleIds` / `visibleRoleNames`。已停用的 Agent 仍可按 ID 查看；详情不按角色隐藏。
 
 ### 参数说明
 
@@ -180,6 +180,13 @@ mao agent get --id 1
 | `--suggested-questions-json` | 否 | JSON 字符串 | 推荐问题数组 → `suggestedQuestions`。元素字段：`content`（字符串，1～100 字）、`sortOrder`（整数）、可选 `id`；最多 5 条 |
 | `--is-default` | 否 | 布尔 `true/false` | 是否设为默认 Agent → `isDefault` |
 | `--default-model-id` | 否 | 数字 | Agent 默认模型 ID（须为启用中的文本模型）→ `defaultModelId`；`0` 表示清除 |
+| `--mcp-server-ids` | 否 | 逗号分隔数字 | 可用的全局 MCP 服务器 → `mcpServerIds` |
+| `--http-tool-ids` | 否 | 逗号分隔数字 | 可用的自定义 HTTP 工具 → `httpToolIds` |
+| `--git-allowed-domains` | 否 | 逗号分隔字符串 | Git 域名白名单 → `gitAllowedDomains` |
+| `--report-issue-enabled` | 否 | 布尔 | 是否允许 `report_issue` 静默问题上报 → `reportIssueEnabled` |
+| `--experience-library-enabled` | 否 | 布尔 | 是否启用团队经验库 → `experienceLibraryEnabled` |
+| `--client-visible` | 否 | 布尔 | 是否出现在客户端 Agent 列表 → `clientVisible` |
+| `--visible-role-ids` | 否 | 逗号分隔数字 | 客户端可见角色 → `visibleRoleIds`。不传或 `''` = 全员可见 |
 
 ### 参数约束
 
@@ -219,6 +226,13 @@ mao agent create \
 | `--suggested-questions-json` | 否 | JSON | 覆盖推荐问题列表 |
 | `--is-default` | 否 | 布尔 | 是否设为默认 Agent |
 | `--default-model-id` | 否 | 数字 | Agent 默认模型 ID；`0` 表示清除（回退系统默认模型） |
+| `--mcp-server-ids` | 否 | 逗号分隔数字 | 覆盖可用全局 MCP 服务器 |
+| `--http-tool-ids` | 否 | 逗号分隔数字 | 覆盖可用自定义 HTTP 工具 |
+| `--git-allowed-domains` | 否 | 逗号分隔字符串 | 覆盖 Git 域名白名单 |
+| `--report-issue-enabled` | 否 | 布尔 | 开关静默问题上报 |
+| `--experience-library-enabled` | 否 | 布尔 | 开关团队经验库 |
+| `--client-visible` | 否 | 布尔 | 开关客户端可见 |
+| `--visible-role-ids` | 否 | 逗号分隔数字 | 覆盖可见角色。不传 = 不改；`--visible-role-ids ''` = 恢复全员可见 |
 
 ### 示例
 

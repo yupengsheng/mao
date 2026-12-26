@@ -1,11 +1,11 @@
 import { computed, ref } from 'vue'
 import { api } from '../../api'
 import { useDraftStore } from '../draft'
-import { useBrowserLiveStore } from '../browserLive'
 import { cloudGroupKey, formatCloudGroupLabel } from '../../utils/cloud-project'
 import { sortByFocusPriority, sessionToFocusCandidate } from '../../utils/focusSort'
-import { getLocalDeviceInfo } from '../../utils/device-info'
 import { clientSessionSource } from '../../utils/platform'
+import { useBrowserLiveStore } from '../browserLive'
+import { getLocalDeviceInfo } from '../../utils/device-info'
 import type { SessionDispatchSnapshot } from '@mao/contracts'
 import { normalizeId, normalizeSession, persistLastSession, LAST_SESSION_KEY, ACTIVE_PHASES, DEFAULT_GROUP_PREVIEW, DEFAULT_GROUP_PAGE_SIZE } from './types'
 import type { Session, SessionEnvironmentInfo, SessionGroupMeta, CloudProject, TaskPhase } from './types'
@@ -45,6 +45,13 @@ export function createSessionListModule(ctx: {
    */
   const sessionEntities = ref<Map<string, Session>>(new Map())
 
+  /**
+   * 列表过滤结果的旁路实体表：只服务过滤结果行的渲染，不进主实体表。
+   * 主实体表是「updateSession 深链注入」的门槛（!existing = 从未被本地感知），
+   * 过滤结果若混入会让深链注入永久失效，还会污染托盘菜单的会话遍历。
+   */
+  const filterEntities = ref<Map<string, Session>>(new Map())
+
   // 调度快照按会话独立于列表实体保存：订阅可能先到，子会话也不能凭空插入主列表。
   const dispatchBySession = ref(new Map<string, SessionDispatchSnapshot>())
 
@@ -64,6 +71,8 @@ export function createSessionListModule(ctx: {
   const archivedSessionIds = ref<string[]>([])
   /** 聚焦模式全量 ACTIVE 主会话投影：成员集合 + 后端基础顺序（排序由 focusedSessions computed 动态派生） */
   const focusSessionIds = ref<string[]>([])
+  /** 收藏视图投影：收藏的 ACTIVE 主会话 id，服务端顺序（updated_at 倒序）。 */
+  const favoriteSessionIds = ref<string[]>([])
 
   /** 兼容旧读取点：标准模式列表 = 投影 ID → 实体（只读 computed） */
   const sessions = computed<Session[]>(() =>
@@ -119,6 +128,15 @@ export function createSessionListModule(ctx: {
   /** 已归档区 / 聚焦数据是否已加载过（用于增量刷新与静默重拉判断） */
   const archivedLoaded = ref(false)
   const focusLoaded = ref(false)
+  const favoritesLoaded = ref(false)
+  const favoritesLoading = ref(false)
+
+  /** 收藏视图列表（只读 computed，顺序由服务端给出）。 */
+  const favoriteSessions = computed<Session[]>(() =>
+    favoriteSessionIds.value
+      .map(id => sessionEntities.value.get(id))
+      .filter((s): s is Session => !!s)
+  )
 
   const activeSession = computed(() => {
     const id = activeSessionId.value
@@ -134,6 +152,7 @@ export function createSessionListModule(ctx: {
   let fetchSessionsSeq = 0
   let fetchArchivedSeq = 0
   let fetchFocusSeq = 0
+  let fetchFavoriteSeq = 0
   /**
    * 标准分组列表的整体重建代次：fetchSessions **重建真正落地**时 +1（请求失败不重建、
    * 代次不动）。「展开更多」是分页追加，其 offset 以发起时刻的组 loadedCount 为准——
@@ -185,11 +204,13 @@ export function createSessionListModule(ctx: {
       standardListEpoch++
       standardSessionIds.value = ids
       groupMeta.value = meta
-
       for (const id of ids) {
         const s = sessionEntities.value.get(id)
         if (s) rememberPersistedContext(s)
       }
+      // 刷新会把投影重置成每组预览。当前正在看的主会话若不在预览里，重新插回去，
+      // 否则左侧定位和 ChatPanel 按列表查找都会丢目标。
+      if (activeSessionId.value) ensureSessionInStandardProjection(activeSessionId.value)
     } finally {
       if (seq === fetchSessionsSeq) loading.value = false
     }
@@ -299,21 +320,53 @@ export function createSessionListModule(ctx: {
    *  执行启动或终止，迟到落地会把「执行中」打回空闲。与 updateSessionFromSnapshot 同口径，
    *  收口到唯一写入口，避免每个 REST 调用点各写一遍守卫。 */
   function upsertSessionEntity(session: Session) {
-    const sid = String(session.id)
-    const normalized = normalizeSession(session)
-    normalized.id = sid
-    if (normalized.dispatch) {
-      applySessionDispatch(sid, normalized.dispatch)
-      delete normalized.dispatch // 只保留带版本守卫的单一读源
+    upsertSessionEntities([session])
+  }
+
+  /** 批量写实体：整表只复制一次 Map。聚焦首包 / 分页一次几十上百条时，逐条 upsert
+   *  会按 O(n²) 复制实体表，安卓端首次进入聚焦会明显卡顿。 */
+  function upsertSessionEntities(list: readonly Session[]) {
+    if (list.length === 0) return
+    const next = new Map(sessionEntities.value)
+    for (const session of list) {
+      const sid = String(session.id)
+      const normalized = normalizeSession(session)
+      normalized.id = sid
+      if (normalized.dispatch) {
+        applySessionDispatch(sid, normalized.dispatch)
+        delete normalized.dispatch // 只保留带版本守卫的单一读源
+      }
+      if (session.agentId != null) normalized.agentId = normalizeId(session.agentId)
+      const livePhase = getCtxSessionPhases().value.get(sid)
+      if (livePhase && normalized.phase !== livePhase) {
+        normalized.phase = livePhase
+        normalized.running = ACTIVE_PHASES.has(livePhase)
+      }
+      next.set(sid, normalized)
     }
-    if (session.agentId != null) normalized.agentId = normalizeId(session.agentId)
-    const livePhase = getCtxSessionPhases().value.get(sid)
-    if (livePhase && normalized.phase !== livePhase) {
-      normalized.phase = livePhase
-      normalized.running = ACTIVE_PHASES.has(livePhase)
+    sessionEntities.value = next
+  }
+
+  /**
+   * 列表过滤结果入库（旁路表）：只补过滤表里没有的会话（分组预览之外、其他工作区、已归档）。
+   * 已有实体（主表或旁路表）保留——WS 维护的实时状态与排序用的活跃时间不被搜索快照覆盖；
+   * 不动任何列表投影与主实体表，过滤结果由组件按命中 id 从两张表合并渲染。
+   */
+  function ensureFilterEntities(list: readonly Session[]) {
+    const missing = list.filter((session) => session.id != null
+      && !filterEntities.value.has(String(session.id))
+      && !sessionEntities.value.has(String(session.id)))
+    if (missing.length === 0) return
+    const next = new Map(filterEntities.value)
+    for (const session of missing) {
+      next.set(String(session.id), normalizeSession(session))
     }
-    sessionEntities.value.set(sid, normalized)
-    sessionEntities.value = new Map(sessionEntities.value)
+    filterEntities.value = next
+  }
+
+  /** 按 id 读取过滤旁路实体（不存在返回 undefined）。 */
+  function findFilterEntity(id: string): Session | undefined {
+    return filterEntities.value.get(String(id))
   }
 
   /** 按 id 读取会话实体（不存在返回 undefined）。 */
@@ -383,6 +436,7 @@ export function createSessionListModule(ctx: {
       // ACTIVE → ARCHIVED：从标准/聚焦投影移除，加入已归档投影
       standardSessionIds.value = standardSessionIds.value.filter(x => x !== sid)
       focusSessionIds.value = focusSessionIds.value.filter(x => x !== sid)
+      favoriteSessionIds.value = favoriteSessionIds.value.filter(x => x !== sid)
       if (!archivedSessionIds.value.includes(sid)) {
         archivedSessionIds.value = [sid, ...archivedSessionIds.value]
       }
@@ -434,6 +488,7 @@ export function createSessionListModule(ctx: {
       const done = new Set(succeeded)
       standardSessionIds.value = standardSessionIds.value.filter(x => !done.has(x))
       focusSessionIds.value = focusSessionIds.value.filter(x => !done.has(x))
+      favoriteSessionIds.value = favoriteSessionIds.value.filter(x => !done.has(x))
       archivedSessionIds.value = [...succeeded, ...archivedSessionIds.value]
       if (archivedLoaded.value) {
         try {
@@ -459,10 +514,18 @@ export function createSessionListModule(ctx: {
       if (entity) {
         upsertSessionEntity({ ...entity, status: 'ACTIVE' })
       }
-      // ARCHIVED → ACTIVE：从已归档投影移除；focus 已加载则加入聚焦投影
+      // ARCHIVED → ACTIVE：从已归档投影移除；focus 已加载则加入聚焦投影，
+      // 并静默重拉首包修正「已完成任务」总数与分页游标（恢复的会话通常落进已完成区）。
       archivedSessionIds.value = archivedSessionIds.value.filter(x => x !== sid)
-      if (focusLoaded.value && !focusSessionIds.value.includes(sid)) {
-        focusSessionIds.value = [sid, ...focusSessionIds.value]
+      if (focusLoaded.value) {
+        if (!focusSessionIds.value.includes(sid)) {
+          focusSessionIds.value = [sid, ...focusSessionIds.value]
+        }
+        void fetchFocusSessions(true).catch(() => {})
+      }
+      // 归档期间收藏标记保留，恢复后重新出现在收藏视图
+      if (favoritesLoaded.value) {
+        void fetchFavoriteSessions(true).catch(() => {})
       }
       // 恢复后静默刷新标准分组接口（服务端排序 + groupMeta 自动修正）
       await fetchSessions(true)
@@ -514,6 +577,34 @@ export function createSessionListModule(ctx: {
     }
   }
 
+  /**
+   * 收藏视图（技术方案 2026-12-23）：服务端返回全部已收藏 ACTIVE 主会话，
+   * 顺序即 updated_at 倒序；与其它列表共用实体缓存。
+   */
+  async function fetchFavoriteSessions(silent = false) {
+    const seq = ++fetchFavoriteSeq
+    if (!silent) favoritesLoading.value = true
+    try {
+      const { data } = await api.get('/sessions/favorites')
+      if (seq !== fetchFavoriteSeq) return
+      const items: Session[] = Array.isArray(data?.items) ? data.items.map(normalizeSession) : []
+      upsertSessionEntities(items)
+      for (const s of items) {
+        applyRuntimeStatus(s)
+        rememberPersistedContext(s)
+        reconcileSideTaskPendingCounts(
+          String(s.id),
+          s.treePendingApprovalCount,
+          s.treePendingQuestionCount
+        )
+      }
+      favoriteSessionIds.value = items.map(s => String(s.id))
+      favoritesLoaded.value = true
+    } finally {
+      if (seq === fetchFavoriteSeq) favoritesLoading.value = false
+    }
+  }
+
   /** 聚焦模式全量 ACTIVE 主会话（不带 groupKey）。 */
   async function fetchFocusSessions(silent = false) {
     const seq = ++fetchFocusSeq
@@ -544,7 +635,8 @@ export function createSessionListModule(ctx: {
       if (data) {
         const local = sessionEntities.value.get(String(id))
         const normalized = normalizeSession({ ...data, unread: local?.unread ?? data.unread })
-        updateSession(id, normalized)
+        // 已在列表中的会话不采用详情里的活跃时间，避免点开 / 重拉把这一行插到同档最前。
+        updateSession(id, snapshotKeepingListOrder(local, normalized))
         applyRuntimeStatus(normalized)
         rememberPersistedContext(normalized)
       }
@@ -564,7 +656,7 @@ export function createSessionListModule(ctx: {
     cloudProjectKey?: string,
     workspaceMode?: string,
     gitCloneUrl?: string,
-    gitBranch?: string
+    gitBranch?: string,
   ) {
     const payload: Record<string, unknown> = {
       agentId,
@@ -607,9 +699,16 @@ export function createSessionListModule(ctx: {
     const { data } = await api.post('/sessions', payload, {
       timeout: workspaceMode === 'git' ? 150_000 : undefined,
     })
+    // 新会话可能新建项目目录或克隆仓库：项目列表缓存作废，下次新建态重新拉取
+    invalidateCloudProjectsCache()
     if (data) {
       data.id = normalizeId(data.id)
       data.agentId = normalizeId(data.agentId)
+      // 创建响应可能缺 createdAt/updatedAt（后端 createSession 不回读 DB 默认值时）；
+      // 列表组内排序按 updatedAt DESC，缺省会让新会话沉到列表末尾再被「定位当前会话」
+      // 拉走视口。这里按「现在」兜底，与后端补齐（session.service.ts）双保险。
+      if (!data.createdAt) data.createdAt = new Date().toISOString()
+      if (!data.updatedAt) data.updatedAt = data.createdAt
       upsertSessionEntity(data)
       const sid = String(data.id)
       if (!standardSessionIds.value.includes(sid)) {
@@ -623,13 +722,41 @@ export function createSessionListModule(ctx: {
     return data
   }
 
+  /**
+   * cloud-projects 结果缓存（2026-12-05 §5.6）：新建态面板每次打开都重拉会让用户等骨架；
+   * 命中缓存直接回显。createSession 成功后失效（新项目/新克隆可能出现）。请求失败不缓存，
+   * 下次进入重试。
+   */
+  const cloudProjectsCache = ref<CloudProject[] | null>(null)
+
+  /**
+   * 缓存代次：reset()（登出/换号）自增。在途 GET 的旧响应据此作废——
+   * 否则 reset 失效后迟到的响应会把上一账号的项目列表写回缓存（换号串扰竞态）。
+   */
+  let cloudProjectsEpoch = 0
+
   async function fetchCloudProjects(): Promise<CloudProject[]> {
+    if (cloudProjectsCache.value) return cloudProjectsCache.value
+    const epoch = cloudProjectsEpoch
     try {
       const { data } = await api.get('/sessions/cloud-projects')
-      return (Array.isArray(data) ? data : []) as CloudProject[]
+      if (epoch !== cloudProjectsEpoch) {
+        // 请求在途期间登出/换号：不缓存、不返回上一账号的数据
+        return []
+      }
+      // 必须是数组：非数组载荷（旧后端 / 异常响应）落进缓存会一路传到新建态选择器的
+      // 排序 computed，[...非数组] 抛 TypeError 中断新建态整棵渲染树（中央区空白）。
+      const projects = (Array.isArray(data) ? data : []) as CloudProject[]
+      cloudProjectsCache.value = projects
     } catch {
       return []
     }
+    return cloudProjectsCache.value
+  }
+
+  /** 项目列表缓存失效：创建会话（可能新建项目/克隆仓库）后、或需要强制刷新时调用。 */
+  function invalidateCloudProjectsCache() {
+    cloudProjectsCache.value = null
   }
 
   function setActiveSession(id: string | null) {
@@ -656,26 +783,52 @@ export function createSessionListModule(ctx: {
     const existing = sessionEntities.value.get(sid)
     // 子会话（子代理 / 边路任务）只存在于各自缓存：凭空补写会让托盘菜单把它当普通任务。
     if (!existing && isChildSession?.(sid)) return
-    const next = normalizeSession({ ...(existing ?? { id: sid }), ...updates, id: sid })
+    // 过滤旁路表里命中的会话（不在当前分组预览）被更新时，以旁路完整实体为底：
+    // 否则只补出 { id, ...updates } 的残缺实体，过滤行优先读主表后标题 / 工作区会被抹掉。
+    const base = existing ?? filterEntities.value.get(sid) ?? { id: sid }
+    const next = normalizeSession({ ...base, ...updates, id: sid })
     if (updates.agentId != null) {
       next.agentId = normalizeId(updates.agentId)
     }
     upsertSessionEntity(next)
+    if (filterEntities.value.has(sid)) {
+      // 已更新进主表：旁路副本随之清除，避免残留旧快照（搜索命中也会因主表已有实体而跳过）
+      const nextFilter = new Map(filterEntities.value)
+      nextFilter.delete(sid)
+      filterEntities.value = nextFilter
+    }
     if (!existing && updates.executionMode && next.status !== 'ARCHIVED') {
       // Deep-link / loadSession for a session outside the current group preview：
       // 写入标准投影头部（原有行为），并登记分组元数据。已归档会话不进 ACTIVE 投影。
-      if (!standardSessionIds.value.includes(sid)) {
-        standardSessionIds.value = [sid, ...standardSessionIds.value]
-      }
-      const key = cloudGroupKey(next)
-      if (!groupMeta.value.has(key)) {
-        // 服务端列表尚未为该分组分页过；注入的这条不计入 loadedCount。
-        // label 走推导名而不是裸 key：SIGNAL 这类系统分组（如从收件箱/轮询记录深链点入）
-        // 会在服务端分页赶上之前闪一下原始 key。
-        groupMeta.value.set(key, { label: formatCloudGroupLabel(key, next), total: 1, hasMore: false, loadedCount: 0 })
-        groupMeta.value = new Map(groupMeta.value)
-      }
+      injectSessionIntoStandardProjection(next)
     }
+  }
+
+  /**
+   * 把预览外的主会话插进标准投影。深链首次写入走 updateSession；列表重建后实体还在、
+   * 投影已被预览覆盖时，由 loadSession / 定位再调一次。
+   */
+  function injectSessionIntoStandardProjection(session: Session) {
+    const sid = String(session.id)
+    if (session.status === 'ARCHIVED') return
+    if (session.sessionType && session.sessionType !== 'NORMAL') return
+    if (!standardSessionIds.value.includes(sid)) {
+      standardSessionIds.value = [sid, ...standardSessionIds.value]
+    }
+    const key = cloudGroupKey(session)
+    if (!groupMeta.value.has(key)) {
+      // 服务端列表尚未为该分组分页过；注入的这条不计入 loadedCount。
+      // label 走推导名而不是裸 key：SIGNAL 这类系统分组（如从收件箱/轮询记录深链点入）
+      // 会在服务端分页赶上之前闪一下原始 key。
+      groupMeta.value.set(key, { label: formatCloudGroupLabel(key, session), total: 1, hasMore: false, loadedCount: 0 })
+      groupMeta.value = new Map(groupMeta.value)
+    }
+  }
+
+  function ensureSessionInStandardProjection(id: string) {
+    const entity = sessionEntities.value.get(String(id))
+    if (!entity) return
+    injectSessionIntoStandardProjection(entity)
   }
 
   function updateSessionPhase(id: string, phase: TaskPhase, startedAt?: string) {
@@ -701,7 +854,7 @@ export function createSessionListModule(ctx: {
    * 只登记实时相位，不落主会话实体。
    * 子代理会话只存在于 subagentCache（右侧子代理列表 / 子代理 Tab），把它的相位写进
    * sessionEntities 会凭空造出一条无标题、无 sessionType 的主会话，托盘菜单与未读角标
-   * 都会把它当成普通任务统计。
+   * 都会把它当成普通任务统计（托盘「未读 → 未命名会话」即此来源）。
    */
   function markSessionPhaseOnly(id: string, phase: TaskPhase) {
     getCtxSessionPhases().value.set(String(id), phase)
@@ -745,6 +898,20 @@ export function createSessionListModule(ctx: {
   }
 
   /**
+   * 详情响应里的活跃时间不写回已在列表中的会话。
+   * 侧栏按 updatedAt / createdAt 排序；点开只拉这一条详情，写回最新心跳时间会让它插到
+   * 同档最前。列表顺序留到手动刷新，或执行态变化时再变。
+   * 列表里还没有的会话（深链）仍采用详情时间，否则新行没有排序键。
+   */
+  function snapshotKeepingListOrder(current: Session | undefined, snapshot: Partial<Session>): Partial<Session> {
+    if (!current) return snapshot
+    const patch: Partial<Session> = { ...snapshot }
+    if (current.updatedAt) delete patch.updatedAt
+    if (current.createdAt) delete patch.createdAt
+    return patch
+  }
+
+  /**
    * 合并请求期间可能已被 WS 更新的会话快照，避免迟到的 REST 响应覆盖实时 phase。
    * @returns 合并后实体上的最终 phase（实时 phase 优先）。调用方若有自己的 phase 镜像
    *          （如 TaskView.currentPhase 驱动的「执行中」徽标）必须采用该返回值，
@@ -753,16 +920,22 @@ export function createSessionListModule(ctx: {
   function updateSessionFromSnapshot(id: string, snapshot: Partial<Session>, phaseAtRequest?: TaskPhase): TaskPhase | undefined {
     const sid = String(id)
     const current = sessionEntities.value.get(sid)
+    const patch = snapshotKeepingListOrder(current, snapshot)
     const livePhase = getCtxSessionPhases().value.get(sid)
     const phaseChangedWhileFetching = phaseAtRequest !== undefined
       && current?.phase !== undefined
       && current.phase !== phaseAtRequest
     if (livePhase || phaseChangedWhileFetching) {
       const phase = livePhase ?? current!.phase
-      updateSession(id, { ...snapshot, phase, running: ACTIVE_PHASES.has(phase) })
+      updateSession(id, { ...patch, phase, running: ACTIVE_PHASES.has(phase) })
     } else {
-      updateSession(id, snapshot)
+      updateSession(id, patch)
     }
+    rememberPersistedContext({
+      id: sid,
+      contextTokens: snapshot.contextTokens,
+      contextManifest: snapshot.contextManifest,
+    })
     return sessionEntities.value.get(sid)?.phase
   }
 
@@ -789,6 +962,39 @@ export function createSessionListModule(ctx: {
     if (cached) return cached
     const session = sessions.value.find(s => String(s.id) === sid)
     return session?.phase ?? null
+  }
+
+  /** 收藏视图按 updated_at 倒序、id 倒序（与服务端 listFavoriteSessions 同序）插入本地投影。 */
+  function sortFavoriteIds(ids: string[]): string[] {
+    return [...ids].sort((a, b) => {
+      const ua = sessionEntities.value.get(a)?.updatedAt ?? ''
+      const ub = sessionEntities.value.get(b)?.updatedAt ?? ''
+      if (ua !== ub) return ub.localeCompare(ua)
+      return Number(b) - Number(a)
+    })
+  }
+
+  /** 收藏 / 取消收藏：PATCH 成功后同步实体与收藏投影。返回是否成功。 */
+  async function setSessionFavorite(id: string, favorite: boolean): Promise<boolean> {
+    const sid = String(id)
+    try {
+      const { data } = await api.patch(`/sessions/${sid}`, { favorite })
+      const isFavorite = data?.isFavorite != null ? !!data.isFavorite : favorite
+      updateSession(sid, { isFavorite })
+      if (isFavorite) {
+        if (!favoriteSessionIds.value.includes(sid)) {
+          favoriteSessionIds.value = sortFavoriteIds([sid, ...favoriteSessionIds.value])
+        }
+      } else {
+        favoriteSessionIds.value = favoriteSessionIds.value.filter(x => x !== sid)
+      }
+      // 使早于本次写入发出的收藏列表响应作废：旧快照不得把刚完成的收藏/取消收藏盖回去
+      fetchFavoriteSeq += 1
+      favoritesLoading.value = false
+      return true
+    } catch {
+      return false
+    }
   }
 
   async function renameSession(id: string, title: string) {
@@ -836,6 +1042,7 @@ export function createSessionListModule(ctx: {
       standardSessionIds.value = standardSessionIds.value.filter(x => x !== sid)
       archivedSessionIds.value = archivedSessionIds.value.filter(x => x !== sid)
       focusSessionIds.value = focusSessionIds.value.filter(x => x !== sid)
+      favoriteSessionIds.value = favoriteSessionIds.value.filter(x => x !== sid)
       sessionEntities.value.delete(sid)
       sessionEntities.value = new Map(sessionEntities.value)
       if (existing) {
@@ -856,6 +1063,7 @@ export function createSessionListModule(ctx: {
         viewingSideTaskId.value = null
       }
       useDraftStore().clearDraftAndMark(`s:${sid}`)
+      useDraftStore().clearDraftAndMark(`side:${sid}`)
       // 浏览器租约（方案 2026-12-14 §3.2/D7）：会话已删，显式收口其浏览器——LOCAL 由
       // hub 直停 sidecar（运行时目录在用户本机，只有前端能停）；CLOUD 是冗余兜底（后端
       // deleteSession 清理链已在 rmSync 前发过停止，后端对已删会话的补发帧静默处理，
@@ -917,6 +1125,9 @@ export function createSessionListModule(ctx: {
     archivedGroupMeta.value = new Map()
     archivedLoaded.value = false
     focusLoaded.value = false
+    favoriteSessionIds.value = []
+    favoritesLoaded.value = false
+    favoritesLoading.value = false
     archivingIds.value = new Set()
     deletingIds.value = new Set()
     loadingMoreGroups.value = new Set()
@@ -926,6 +1137,10 @@ export function createSessionListModule(ctx: {
     focusLoading.value = false
     // 登出/换号：清掉持久化的最后查看会话，避免 B 账号冷启动去 fetch A 的会话
     forgetLastSession()
+    // 项目/工作区缓存同样按账号残留（2026-12-06 BUG-4）：条目含上一账号工作区路径与会话数，
+    // 换号后选择器会直接回显 A 的项目列表；代次自增作废在途响应。
+    cloudProjectsCache.value = null
+    cloudProjectsEpoch += 1
   }
 
   return {
@@ -934,6 +1149,9 @@ export function createSessionListModule(ctx: {
     standardSessionIds,
     archivedSessionIds,
     focusSessionIds,
+    favoriteSessionIds,
+    favoritesLoaded,
+    favoritesLoading,
     groupMeta,
     archivedGroupMeta,
     activeSessionId,
@@ -949,6 +1167,7 @@ export function createSessionListModule(ctx: {
     sessions,
     archivedSessions,
     focusedSessions,
+    favoriteSessions,
     activeSession,
     // actions
     sessionsByAgent,
@@ -957,7 +1176,10 @@ export function createSessionListModule(ctx: {
     getGroupMeta,
     isGroupLoadingMore,
     upsertSessionEntity,
+    ensureFilterEntities,
+    findFilterEntity,
     getSessionEntity,
+    ensureSessionInStandardProjection,
     updateSessionTreeSignals,
     syncSessionPendingCount,
     isArchiving,
@@ -967,9 +1189,13 @@ export function createSessionListModule(ctx: {
     unarchiveSession,
     fetchArchivedSessions,
     fetchFocusSessions,
+    fetchFavoriteSessions,
+    setSessionFavorite,
     fetchSession,
     createSession,
     fetchCloudProjects,
+    cloudProjectsCache,
+    invalidateCloudProjectsCache,
     setActiveSession,
     getLastSessionId,
     forgetLastSession,

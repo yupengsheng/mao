@@ -78,10 +78,15 @@ const store = reactive({
   sessions: [] as any[],
   focusedSessions: [] as any[],
   archivedSessions: [] as any[],
+  favoriteSessions: [] as any[],
+  favoritesLoading: false,
+  favoritesLoaded: false,
   archivedGroupMeta: new Map(),
   fetchSessions: vi.fn(async () => {}),
   fetchFocusSessions: vi.fn(async () => {}),
   fetchArchivedSessions: vi.fn(async () => {}),
+  fetchFavoriteSessions: vi.fn(async () => {}),
+  setSessionFavorite: vi.fn(async (_id: string, _favorite: boolean) => true),
   loadMoreInGroup: vi.fn(async () => true),
   getGroupMeta: vi.fn(() => undefined),
   isGroupLoadingMore: vi.fn(() => false),
@@ -135,7 +140,9 @@ vi.mock('../../utils/sessionShare', () => ({ downloadSessionJsonl: vi.fn() }))
 import { createApp } from 'vue'
 import TaskIndexPanel from './TaskIndexPanel.vue'
 
-function mountPanel(listMode: 'standard' | 'focus' = 'standard', handlers: Record<string, unknown> = {}) {
+type PanelListMode = 'standard' | 'focus' | 'favorite'
+
+function mountPanel(listMode: PanelListMode = 'standard', handlers: Record<string, unknown> = {}) {
   const host = document.createElement('div')
   document.body.appendChild(host)
   const app = createApp({
@@ -152,6 +159,34 @@ function mountPanel(listMode: 'standard' | 'focus' = 'standard', handlers: Recor
   app.use(createPinia())
   app.mount(host)
   return { host, app }
+}
+
+/**
+ * 模式可切换的挂载：父级持有 listMode 并接住 update:listMode（与 TaskView 的 v-model 同构），
+ * 用来验证「点头部星标 → 切到收藏视图 → 再点返回」这条真实链路。
+ */
+function mountPanelWithMode(initial: PanelListMode = 'standard', handlers: Record<string, unknown> = {}) {
+  const mode = ref<PanelListMode>(initial)
+  const emitted: PanelListMode[] = []
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const app = createApp({
+    render: () => h(TaskIndexPanel as any, {
+      collapsed: false,
+      listMode: mode.value,
+      onToggle: () => {},
+      onNewTask: () => {},
+      'onUpdate:listMode': (next: PanelListMode) => {
+        emitted.push(next)
+        mode.value = next
+      },
+      onNewTaskFromGroup: () => {},
+      ...handlers,
+    } as any),
+  })
+  app.use(createPinia())
+  app.mount(host)
+  return { host, app, mode, emitted }
 }
 
 function q(host: HTMLElement, sel: string) { return host.querySelector(sel) as HTMLElement | null }
@@ -205,6 +240,12 @@ beforeEach(() => {
   store.getSessionDispatch.mockReset()
   store.fetchSessions.mockClear()
   store.fetchFocusSessions.mockClear()
+  store.favoriteSessions = []
+  store.favoritesLoading = false
+  store.favoritesLoaded = false
+  store.fetchFavoriteSessions.mockClear()
+  store.setSessionFavorite.mockClear()
+  store.setSessionFavorite.mockImplementation(async () => true)
   store.deleteSession.mockClear()
   store.deleteSession.mockImplementation(async (id: string) => {
     store.sessions = store.sessions.filter((s: any) => String(s.id) !== String(id))
@@ -513,9 +554,10 @@ describe('TaskIndexPanel 新建会话入口', () => {
     expect(btn.querySelector('.new-session-label')).toBeTruthy()
     expect(btn.querySelector('el-icon')).toBeTruthy()
 
-    // 头部只剩模式切换 / 刷新：原「+」新建图标与多选对勾入口都已移除
+    // 头部只剩模式切换 / 收藏 / 刷新：原「+」新建图标与多选对勾入口都已移除
     const headerIcons = qa(host, '.header-actions button')
-    expect(headerIcons.length).toBe(2)
+    expect(headerIcons.length).toBe(3)
+    expect(headerIcons.some(b => b.getAttribute('aria-label') === '查看收藏会话')).toBe(true)
     expect(headerIcons.some(b => b.title === '新任务')).toBe(false)
     expect(headerIcons.some(b => b.getAttribute('aria-label') === '多选归档')).toBe(false)
 
@@ -939,6 +981,116 @@ describe('TaskIndexPanel 分组拖拽起点', () => {
     await tick()
     expect(onDragEndSpy).toHaveBeenCalledTimes(1)
     expect(onDragEndSpy).toHaveBeenCalledWith(0, 1, ['CLOUD:临时工作区', 'LOCAL:/tmp/workspace'])
+    app.unmount()
+  })
+})
+
+describe('TaskIndexPanel 收藏视图', () => {
+  const favRow = (id: string, overrides: Record<string, unknown> = {}) => ({
+    ...row(id),
+    isFavorite: true,
+    ...overrides,
+  })
+
+  it('头部星标入口切到收藏视图并拉取收藏，再点返回工作区视图', async () => {
+    store.sessions = [row('1')]
+    store.favoriteSessions = [favRow('2')]
+    const { host, app, emitted } = mountPanelWithMode('standard')
+    await tick()
+
+    const btn = q(host, '.favorite-toggle-btn')!
+    expect(btn.getAttribute('aria-label')).toBe('查看收藏会话')
+    btn.click()
+    await tick()
+
+    expect(emitted).toEqual(['favorite'])
+    expect(store.fetchFavoriteSessions).toHaveBeenCalledTimes(1)
+    // 切到收藏后列表展示的是收藏会话，不再是标准工作区列表
+    expect(qa(host, '.session-item').map(el => el.getAttribute('data-session-id'))).toEqual(['2'])
+
+    btn.click()
+    await tick()
+    expect(emitted).toEqual(['favorite', 'standard'])
+    expect(qa(host, '.session-item').map(el => el.getAttribute('data-session-id'))).toEqual(['1'])
+    app.unmount()
+  })
+
+  it('收藏视图按工作区分组渲染收藏会话', async () => {
+    store.favoriteSessions = [favRow('1'), favRow('2', { executionMode: 'LOCAL', workspace: '/tmp/other' })]
+    const { host, app } = mountPanel('favorite')
+    await tick()
+    expect(qa(host, '.group-label').map(el => el.textContent)).toEqual(['临时工作区', 'other'])
+    expect(qa(host, '.session-item').map(el => el.getAttribute('data-session-id'))).toEqual(['1', '2'])
+    app.unmount()
+  })
+
+  it('收藏为空时显示空态文案', async () => {
+    const { host, app } = mountPanel('favorite')
+    await tick()
+    expect(q(host, '.panel-empty')!.textContent).toContain('还没有收藏的会话')
+    app.unmount()
+  })
+
+  it('普通列表右键菜单显示「收藏」，点击调用 setSessionFavorite(id, true)', async () => {
+    store.sessions = [row('1')]
+    const { host, app } = mountPanel('standard')
+    await tick()
+    rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await tick()
+    const item = menuItem('收藏')
+    expect(item).toBeTruthy()
+    item!.click()
+    await tick()
+    expect(store.setSessionFavorite).toHaveBeenCalledWith('1', true)
+    expect(messageSuccess).toHaveBeenCalledWith('已收藏')
+    app.unmount()
+  })
+
+  it('已收藏会话右键菜单显示「取消收藏」，点击调用 setSessionFavorite(id, false)', async () => {
+    const fav = favRow('1')
+    store.favoriteSessions = [fav]
+    store.getSessionEntity.mockImplementation((id: string) => (String(id) === '1' ? fav : undefined))
+    const { host, app } = mountPanel('favorite')
+    await tick()
+    rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await tick()
+    const item = menuItem('取消收藏')
+    expect(item).toBeTruthy()
+    item!.click()
+    await tick()
+    expect(store.setSessionFavorite).toHaveBeenCalledWith('1', false)
+    expect(messageSuccess).toHaveBeenCalledWith('已取消收藏')
+    app.unmount()
+  })
+
+  it('收藏视图不提供「多选归档」入口', async () => {
+    store.favoriteSessions = [favRow('1')]
+    const { host, app } = mountPanel('favorite')
+    await tick()
+    rowEl(host, '1').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    await tick()
+    expect(menuItem('多选归档')).toBeUndefined()
+    expect(menuItem('归档')).toBeTruthy()
+    app.unmount()
+  })
+
+  it('收藏视图拖动分组不触发分组排序', async () => {
+    store.favoriteSessions = [favRow('1'), favRow('2', { executionMode: 'LOCAL', workspace: '/tmp/other' })]
+    const { host, app } = mountPanel('favorite')
+    await tick()
+    const headers = qa(host, '.group-header')
+    expect(headers).toHaveLength(2)
+    const dt = { effectAllowed: 'uninitialized', dropEffect: 'none', setData: vi.fn(), getData: () => '', types: [] as string[] }
+    const fire = (el: HTMLElement, type: string) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true })
+      Object.defineProperty(ev, 'dataTransfer', { value: dt })
+      el.dispatchEvent(ev)
+    }
+    fire(headers[0], 'dragstart')
+    await tick()
+    fire(qa(host, '.session-group')[1], 'drop')
+    await tick()
+    expect(onDragEndSpy).not.toHaveBeenCalled()
     app.unmount()
   })
 })

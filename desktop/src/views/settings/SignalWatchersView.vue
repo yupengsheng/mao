@@ -1,30 +1,46 @@
 <template>
   <div class="signal-page">
-    <div class="page-header">
-      <h1 class="page-title">信号哨兵</h1>
-      <p class="page-desc">
-        按固定间隔探测外部接口，判定值变化时自动开一次 Agent 会话：适合盯汇率、库存、发布状态、接口健康度等「有变化才需要处理」的信号。
-        每次变化都会产生一次 Agent 运行并计入用量，间隔不宜设得过小。
-      </p>
-    </div>
-
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">哨兵列表</h2>
-          <p class="card-desc">
-            连续失败自动暂停默认关闭（每个哨兵可在表单单独开启并配置阈值）；开启后达到阈值会自动停用并发起排查会话、站内通知，停用后需手动重新启用。
-            触发方式为「复用会话」时会持续累积上下文，适合需要记住上次结论的场景。
-          </p>
-        </div>
-        <button class="create-btn" @click="openCreateDialog">
-          <el-icon><Plus /></el-icon> 新建哨兵
+    <header class="page-header">
+      <div class="header-copy">
+        <h1 class="page-title">信号哨兵</h1>
+        <p class="page-desc">
+          按固定间隔探测外部接口或脚本，判定值变化时自动触发 Agent 会话。每次变化都会产生一次运行并计入用量，间隔不宜设得过小；连续失败自动暂停可在各哨兵表单中单独配置。
+        </p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="create-btn" @click="openCreateDialog">
+          <el-icon :size="14"><Plus /></el-icon>
+          <span>新建哨兵</span>
         </button>
       </div>
-      <div v-if="loading" class="empty-state">加载中...</div>
-      <div v-else-if="watchers.length === 0" class="empty-state">暂无哨兵，点击右上角新建</div>
+    </header>
+
+    <div v-if="loading" class="empty-state">加载中...</div>
+    <div v-else-if="watchers.length === 0" class="empty-state">暂无哨兵，点击右上角新建</div>
+    <section v-else class="watcher-library" aria-label="信号哨兵列表">
+      <div class="library-header">
+        <div class="status-tabs" role="tablist" aria-label="按哨兵状态筛选">
+          <button
+            v-for="tab in statusTabs"
+            :key="tab.value"
+            type="button"
+            role="tab"
+            class="status-tab"
+            :class="[`is-${tab.value}`, { active: activeTab === tab.value }]"
+            :aria-selected="activeTab === tab.value"
+            @click="activeTab = tab.value"
+          >
+            <span class="tab-dot" aria-hidden="true" />
+            <span>{{ tab.label }}</span>
+            <span class="tab-count">{{ tab.count }}</span>
+          </button>
+        </div>
+        <span class="library-summary">共 {{ watchers.length }} 个哨兵</span>
+      </div>
+
+      <div v-if="currentWatchers.length === 0" class="empty-state is-compact">{{ emptyHint }}</div>
       <div v-else class="item-list">
-        <div v-for="watcher in watchers" :key="watcher.id" class="item-card">
+        <div v-for="watcher in currentWatchers" :key="watcher.id" class="item-card">
           <div class="item-row">
             <div class="item-title">
               {{ watcher.name }}
@@ -51,8 +67,8 @@
               <el-tooltip content="编辑" :show-after="300">
                 <button class="action-btn" aria-label="编辑哨兵" @click="openEditDialog(watcher)"><el-icon :size="14"><Edit /></el-icon></button>
               </el-tooltip>
-              <el-tooltip :content="watcher.status === 'PAUSED' ? '启用' : '暂停'" :show-after="300">
-                <button class="action-btn" :aria-label="watcher.status === 'PAUSED' ? '启用哨兵' : '暂停哨兵'" @click="toggleStatus(watcher)">
+              <el-tooltip :content="watcher.status === 'ACTIVE' ? '暂停' : '启用'" :show-after="300">
+                <button class="action-btn" :aria-label="watcher.status === 'ACTIVE' ? '暂停哨兵' : '启用哨兵'" @click="toggleStatus(watcher)">
                   <el-icon :size="14"><VideoPlay v-if="watcher.status !== 'ACTIVE'" /><VideoPause v-else /></el-icon>
                 </button>
               </el-tooltip>
@@ -303,7 +319,7 @@
           </div>
           <span class="field-hint">
             关闭时无论连续失败多少次都继续轮询（失败退避会自动拉长间隔）；开启后达到阈值即自动停用，
-            停用时沿用本哨兵的会话目标发起一次排查会话，并站内通知。
+            停用时沿用本哨兵的会话目标发起一次排查会话，并按消息通知开关推送到已配置渠道。
           </span>
         </el-form-item>
         <el-form-item label="提示词模板" required>
@@ -369,6 +385,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { Plus, Delete, Edit, Aim, Tickets, VideoPause, VideoPlay, CopyDocument } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type InputInstance } from 'element-plus'
 import { useRouter } from 'vue-router'
+import { navigateToSession } from '../../utils/navigateToSession'
 import {
   api,
   listSignalWatchers,
@@ -403,6 +420,11 @@ import ScriptPathPickerDialog from './ScriptPathPickerDialog.vue'
 import SignalCheckDrawer from './SignalCheckDrawer.vue'
 import { DEFAULT_SESSION_SEARCH_MAX_DAYS, defaultSessionSearchRange, isValidSessionSearchRange } from '../../utils/sessionSearchRange'
 import { getSessionSearchLimits } from '../../utils/sessionSearchLimits'
+import {
+  signalWatcherBucket,
+  signalWatcherToggleFeedback,
+  type SignalWatcherBucket
+} from '../../utils/signalWatcherList'
 
 const router = useRouter()
 
@@ -416,6 +438,25 @@ const watchers = ref<SignalWatcherView[]>([])
 const agents = ref<AgentOption[]>([])
 const loading = ref(false)
 const testingId = ref<number | null>(null)
+const activeTab = ref<SignalWatcherBucket>('active')
+const activeWatchers = computed(() => watchers.value.filter((w) => signalWatcherBucket(w.status) === 'active'))
+const pausedWatchers = computed(() => watchers.value.filter((w) => signalWatcherBucket(w.status) === 'paused'))
+const disabledWatchers = computed(() => watchers.value.filter((w) => signalWatcherBucket(w.status) === 'disabled'))
+const statusTabs = computed<Array<{ value: SignalWatcherBucket; label: string; count: number }>>(() => [
+  { value: 'active', label: '运行中', count: activeWatchers.value.length },
+  { value: 'paused', label: '已暂停', count: pausedWatchers.value.length },
+  { value: 'disabled', label: '已停用', count: disabledWatchers.value.length }
+])
+const currentWatchers = computed(() => {
+  if (activeTab.value === 'paused') return pausedWatchers.value
+  if (activeTab.value === 'disabled') return disabledWatchers.value
+  return activeWatchers.value
+})
+const emptyHint = computed(() => {
+  if (activeTab.value === 'paused') return '没有已暂停的哨兵'
+  if (activeTab.value === 'disabled') return '没有已停用的哨兵'
+  return '没有运行中的哨兵'
+})
 
 const dialogVisible = ref(false)
 const editing = ref(false)
@@ -641,7 +682,7 @@ async function fetchWatchers(): Promise<void> {
 
 async function fetchAgents(): Promise<void> {
   try {
-    const { data } = await api.get('/agents')
+    const { data } = await api.get('/agents', { params: { scope: 'client' } })
     agents.value = ((data || []) as AgentOption[]).filter((agent) => agent.enabled !== false && agent.enabled !== 0)
   } catch {
     agents.value = []
@@ -859,6 +900,7 @@ async function submitForm(): Promise<void> {
       originalHeaders.value ?? undefined,
       copyingFromId.value ?? undefined
     )
+    const creating = !editing.value
     if (editing && editingId.value != null) {
       await updateSignalWatcher(editingId.value, payload)
       ElMessage.success('哨兵已更新')
@@ -868,6 +910,8 @@ async function submitForm(): Promise<void> {
     }
     dialogVisible.value = false
     await fetchWatchers()
+    // 新建 / 复制默认启用，切到「运行中」才能看到刚保存的哨兵
+    if (creating) activeTab.value = 'active'
   } catch {
     // handled by interceptor
   } finally {
@@ -877,9 +921,13 @@ async function submitForm(): Promise<void> {
 
 async function toggleStatus(watcher: SignalWatcherView): Promise<void> {
   const next = watcher.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE'
+  const fromTab = activeTab.value
   try {
     await setSignalWatcherStatus(watcher.id, next)
     await fetchWatchers()
+    const feedback = signalWatcherToggleFeedback(fromTab, next)
+    if (feedback.tab) activeTab.value = feedback.tab
+    if (feedback.message) ElMessage.info(feedback.message)
   } catch {
     // handled by interceptor
   }
@@ -926,7 +974,7 @@ async function fetchChecks(): Promise<void> {
 
 function openSession(sessionId: number): void {
   checksVisible.value = false
-  void router.push(`/tasks/${sessionId}`)
+  void navigateToSession(router, sessionId)
 }
 
 async function runTest(watcher: SignalWatcherView): Promise<void> {
@@ -948,93 +996,238 @@ onMounted(() => {
 
 <style scoped>
 .signal-page {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  max-width: 820px;
+  padding-bottom: 32px;
 }
 
 .page-header {
-  margin-bottom: 4px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+
+.header-copy {
+  min-width: 0;
+  flex: 1;
 }
 
 .page-title {
   font-size: 20px;
   font-weight: 600;
   color: var(--aw-ink);
-  margin: 0 0 8px;
+  margin: 0 0 6px;
+  line-height: 1.3;
 }
 
 .page-desc {
   font-size: 13px;
   color: var(--aw-ink-muted);
   margin: 0;
-  line-height: 1.5;
-  max-width: 640px;
+  line-height: 1.6;
+  max-width: 580px;
 }
 
-.card {
-  background: var(--aw-surface);
-  border: 1px solid var(--aw-divider-soft);
-  border-radius: 8px;
-  padding: 14px 16px;
-  max-width: 860px;
-}
-
-.card-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-
-.card-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--aw-ink);
-  margin: 0 0 4px;
-}
-
-.card-desc {
-  font-size: 12px;
-  color: var(--aw-ink-muted);
-  margin: 0;
-  line-height: 1.5;
+.header-actions {
+  flex-shrink: 0;
+  padding-top: 2px;
 }
 
 .create-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: var(--aw-btn-height);
-  padding: var(--aw-btn-padding);
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
   border: none;
-  border-radius: var(--aw-radius-xs);
+  border-radius: var(--aw-radius-sm);
   background: var(--aw-primary);
-  color: #fff;
-  font-size: var(--aw-text-fine);
+  color: var(--aw-on-primary);
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(var(--aw-accent-rgb), 0.22);
+  transition: background var(--aw-motion-fast) var(--aw-ease-standard),
+    box-shadow var(--aw-motion-fast) var(--aw-ease-standard),
+    transform 0.1s;
+}
+
+.create-btn:hover {
+  background: var(--aw-primary-focus);
+  box-shadow: 0 2px 6px rgba(var(--aw-accent-rgb), 0.28);
 }
 
 .empty-state {
   text-align: center;
-  padding: 28px 16px;
+  padding: 40px 20px;
+  border: 1px dashed var(--aw-hairline);
+  border-radius: var(--aw-radius-md);
+  background: var(--aw-surface-pearl);
   color: var(--aw-ink-muted);
   font-size: 13px;
+}
+
+.empty-state.is-compact {
+  padding: 36px 20px;
+}
+
+.library-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.status-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  height: 34px;
+  border-radius: var(--aw-radius-sm);
+  background: var(--panel-bg);
+  border: 1px solid var(--aw-divider-soft);
+}
+
+.status-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--aw-ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color var(--aw-motion-fast) var(--aw-ease-standard),
+    background var(--aw-motion-fast) var(--aw-ease-standard),
+    box-shadow var(--aw-motion-fast) var(--aw-ease-standard);
+}
+
+.status-tab:active {
+  transform: none;
+}
+
+.status-tab:hover:not(.active) {
+  color: var(--aw-ink);
+}
+
+.status-tab.active {
+  background: var(--aw-surface);
+  color: var(--aw-ink);
+  font-weight: 500;
+  box-shadow: var(--aw-shadow-card);
+}
+
+:global([data-theme="dark"]) .status-tab.active {
+  background: var(--aw-surface-hover);
+}
+
+.tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--panel-muted-light);
+}
+
+.status-tab.is-active .tab-dot {
+  background: var(--panel-green);
+}
+
+.status-tab.is-paused .tab-dot {
+  background: var(--panel-amber);
+}
+
+.status-tab.is-disabled .tab-dot {
+  background: var(--panel-red);
+}
+
+.tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--aw-radius-pill);
+  background: var(--panel-hover);
+  color: var(--aw-ink-muted-64);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.status-tab.active .tab-count {
+  background: var(--panel-primary-soft);
+  color: var(--panel-primary);
+}
+
+.library-summary {
+  font-size: 12px;
+  color: var(--panel-muted-light);
+  font-variant-numeric: tabular-nums;
 }
 
 .item-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .item-card {
+  background: var(--aw-surface);
   border: 1px solid var(--aw-divider-soft);
-  border-radius: 6px;
-  padding: 10px 12px;
+  border-radius: var(--aw-radius-md);
+  padding: 13px 16px;
+  transition: border-color var(--aw-motion-fast) var(--aw-ease-standard),
+    box-shadow var(--aw-motion-fast) var(--aw-ease-standard);
+}
+
+.item-card:hover {
+  border-color: var(--aw-hairline);
+  box-shadow: var(--aw-shadow-card);
+}
+
+@media (max-width: 640px) {
+  .page-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .header-actions {
+    padding-top: 0;
+  }
+
+  .create-btn {
+    width: 100%;
+  }
+
+  .library-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .status-tabs {
+    width: 100%;
+  }
+
+  .status-tab {
+    flex: 1;
+    justify-content: center;
+    padding: 0 6px;
+  }
+
+  .library-summary {
+    display: none;
+  }
 }
 
 .item-row {

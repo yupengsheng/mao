@@ -28,7 +28,7 @@ export interface ProbeRequest {
 }
 
 export interface ProbeResult {
-  /** 是否取得完整响应（网络/超时/超限/重定向为 false）。 */
+  /** 是否取得完成响应（网络/超时/超限为 false；3xx 不跟随但仍是完成响应，没有响应体）。 */
   ok: boolean;
   httpStatus: number | null;
   /** utf8 解码的响应体；失败或超限为 null。 */
@@ -59,7 +59,7 @@ export function executeProbe(
   const connectTimeoutMs = timeouts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const readTimeoutMs = timeouts.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
   const startedAt = Date.now();
-  const elapsed = (): number => Date.now() - startedAt;
+  const elapsed = (): number => Math.max(0, Date.now() - startedAt);
 
   return new Promise<ProbeResult>((resolve) => {
     let settled = false;
@@ -127,9 +127,11 @@ export function executeProbe(
       if (connectTimer) clearTimeout(connectTimer);
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400) {
-        // 禁重定向（与出站投递口径一致）：跟随会让 URL 校验失效
+        // 禁重定向（与出站投递口径一致）：跟随会让 URL 校验失效。
+        // 3xx 本身是完成响应：STATUS_CODE 模式按状态码判定；HASH / JSON_FIELD 没有可判定正文，
+        // 由判定层按失败处理。
         res.resume();
-        finish({ ok: false, httpStatus: status, body: null, bodyBytes: null, error: '重定向未跟随' });
+        finish({ ok: true, httpStatus: status, body: null, bodyBytes: null, error: null });
         return;
       }
       const chunks: Buffer[] = [];

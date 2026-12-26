@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Db } from '../db/db.js';
 import type { UserRepository } from '../user/types.js';
+import type { DefaultUserAvatarFactory } from '../user/default-avatar.js';
 import { JwtService } from '../crypto/jwt.service.js';
 import { EcpAuthService } from './ecp-auth.service.js';
 import { EcpClient, type EcpHttpClient } from './ecp.client.js';
@@ -11,7 +12,10 @@ import { EcpIdentityRepository } from './ecp-identity.repository.js';
 const identity = { email: 'Synthetic@example.test', displayName: 'Test', avatarUrl: 'https://ecp.example.com/a.png' };
 const user = { id: 4, username: 'test', email: identity.email, status: 1, deleted: 0, avatarUrl: '/uploads/own.png' };
 
-function setup(options: { binding?: boolean; matches?: readonly object[]; emailBinding?: boolean; failInsert?: boolean } = {}) {
+function setup(
+  options: { binding?: boolean; matches?: readonly object[]; emailBinding?: boolean; failInsert?: boolean } = {},
+  defaultAvatar?: DefaultUserAvatarFactory,
+) {
   const existingUser = { ...user };
   const tx = {
     queryOne: vi.fn(async (sql: string) => {
@@ -39,7 +43,7 @@ function setup(options: { binding?: boolean; matches?: readonly object[]; emailB
     try { const result = await fn(tx as unknown as Db); committed = true; return result; }
     catch (error) { rolledBack = true; throw error; }
   }) };
-  return { repo: new EcpIdentityRepository(db as unknown as Db), tx, state: () => ({ committed, rolledBack }) };
+  return { repo: new EcpIdentityRepository(db as unknown as Db, defaultAvatar), tx, state: () => ({ committed, rolledBack }) };
 }
 
 describe('EcpIdentityRepository avatar provisioning', () => {
@@ -77,6 +81,32 @@ describe('EcpIdentityRepository avatar provisioning', () => {
     expect(tx.insert).not.toHaveBeenCalledWith('user', expect.anything());
     expect(tx.updateById).not.toHaveBeenCalled();
     expect(user).not.toHaveProperty('externalProvider');
+  });
+
+  it('uses the default avatar factory when the session carries no avatar', async () => {
+    const defaultAvatar = vi.fn(() => '/uploads/avatars/user-ecp.svg');
+    const { repo, tx } = setup({}, defaultAvatar);
+    await repo.resolve({ email: identity.email, displayName: identity.displayName });
+    expect(defaultAvatar).toHaveBeenCalledWith('synthetic', identity.displayName);
+    expect(tx.insert).toHaveBeenCalledWith('user', expect.objectContaining({ avatarUrl: '/uploads/avatars/user-ecp.svg' }));
+  });
+
+  it('prefers the external avatar over the default avatar', async () => {
+    const defaultAvatar = vi.fn(() => '/uploads/avatars/user-ecp.svg');
+    const { repo, tx } = setup({}, defaultAvatar);
+    await repo.resolve(identity);
+    expect(defaultAvatar).not.toHaveBeenCalled();
+    expect(tx.insert).toHaveBeenCalledWith('user', expect.objectContaining({ avatarUrl: identity.avatarUrl }));
+  });
+
+  it('never overwrites an existing account avatar on bind or existing login', async () => {
+    const bound = setup({ matches: [user] });
+    await bound.repo.resolve(identity);
+    expect(bound.tx.insert).not.toHaveBeenCalledWith('user', expect.anything());
+    const existing = setup({ binding: true });
+    await existing.repo.resolve(identity);
+    expect(existing.tx.insert).not.toHaveBeenCalledWith('user', expect.anything());
+    expect(existing.tx.updateById).not.toHaveBeenCalled();
   });
 
   it('rolls back provisioning if identity binding fails', async () => {

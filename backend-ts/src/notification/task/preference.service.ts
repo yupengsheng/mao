@@ -43,7 +43,7 @@ export class TaskNotificationPreferenceService {
   private async getView(userId: number, tolerateDecryptFailure: boolean): Promise<PreferenceView> {
     const row = await this.store.findByUserId(userId);
     if (!row) {
-      return { enabled: false, channel: null, webhookConfigured: false, maskedWebhook: null };
+      return { enabled: false, channel: null, webhookConfigured: false, maskedWebhook: null, notifyWhenOnline: false };
     }
     let masked: string | null = null;
     const configured = hasText(row.webhookCiphertext);
@@ -68,10 +68,11 @@ export class TaskNotificationPreferenceService {
       channel: row.channel != null ? parseNotificationChannel(row.channel) : null,
       webhookConfigured: configured,
       maskedWebhook: masked,
+      notifyWhenOnline: row.notifyWhenOnline === 1,
     };
   }
 
-  async save(userId: number, enabled: boolean, channelValue: string | null | undefined, webhookUrl: string | null | undefined): Promise<PreferenceView> {
+  async save(userId: number, enabled: boolean, channelValue: string | null | undefined, webhookUrl: string | null | undefined, notifyWhenOnline?: boolean): Promise<PreferenceView> {
     const row = await this.store.findByUserId(userId);
     const channel = hasText(channelValue)
       ? parseNotificationChannel(channelValue)
@@ -113,11 +114,15 @@ export class TaskNotificationPreferenceService {
         enabled: enabled ? 1 : 0,
         channel: channel ?? null,
         webhookCiphertext: ciphertext,
+        notifyWhenOnline: notifyWhenOnline ? 1 : 0,
       });
     } else {
       row.enabled = enabled ? 1 : 0;
       row.channel = channel ?? row.channel;
       row.webhookCiphertext = ciphertext;
+      if (notifyWhenOnline !== undefined) {
+        row.notifyWhenOnline = notifyWhenOnline ? 1 : 0;
+      }
       await this.store.updateById(row);
     }
     return this.getView(userId, false);

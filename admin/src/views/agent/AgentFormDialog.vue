@@ -140,6 +140,34 @@
           两处同时开启才生效。
         </div>
       </el-form-item>
+      <el-form-item label="可见角色">
+        <el-select
+          v-model="form.visibleRoleIds"
+          multiple
+          filterable
+          clearable
+          collapse-tags
+          collapse-tags-tooltip
+          :disabled="form.isDefault"
+          :loading="optionsLoading"
+          placeholder="不选则全员可见"
+          style="width: 100%"
+        >
+          <el-option
+            v-for="role in roleOptions"
+            :key="role.id"
+            :label="`${role.name}（${role.code}）`"
+            :value="role.id"
+          />
+        </el-select>
+        <div class="form-hint">
+          选了角色后，只有这些角色的用户能在客户端看到、新建、切换到该 Agent；飞书 / 钉钉等渠道绑定不受影响。
+          Embed 浮窗走客户端创建，未命中角色的登录用户建不了新会话。
+          不要把岗位 Agent 只授给 USER 这类人人都有的角色，否则等于全员可见。
+          默认 Agent 必须对全员可见。
+        </div>
+        <div class="form-hint">{{ visibleRoleSummary }}</div>
+      </el-form-item>
       <el-form-item label="默认模型">
         <el-select
           v-model="form.defaultModelId"
@@ -343,6 +371,7 @@ const mcpServers = ref<any[]>([])
 const httpTools = ref<any[]>([])
 const models = ref<any[]>([])
 const gitDomainOptions = ref<string[]>([])
+const roleOptions = ref<Array<{ id: number; name: string; code: string }>>([])
 const optionsLoading = ref(false)
 const optionsLoadFailed = ref(false)
 const experienceView = ref<'table' | 'text'>('table')
@@ -408,9 +437,17 @@ const form = reactive({
   isDefault: false,
   defaultModelId: null as number | null,
   clientVisible: true,
+  // 客户端可见角色：空数组 = 全员可见（默认 Agent 必须全员可见）
+  visibleRoleIds: [] as number[],
   // 问题上报按 Agent 开关（agent-issue-report）：默认开启；与全局 settings 开关 AND
   reportIssueEnabled: true
 })
+
+const visibleRoleSummary = computed(() => (
+  form.visibleRoleIds.length === 0
+    ? '当前将对全员可见'
+    : `当前将对 ${form.visibleRoleIds.length} 个角色可见`
+))
 
 const rules: FormRules = {
   name: [{ required: true, message: '请输入 Agent 名称', trigger: 'blur' }],
@@ -463,6 +500,8 @@ function resetForm() {
     suggestedQuestions: [],
     isDefault: false,
     defaultModelId: null,
+    clientVisible: true,
+    visibleRoleIds: [],
     reportIssueEnabled: true
   })
 }
@@ -689,6 +728,7 @@ watch(() => props.visible, async (val) => {
       isDefault: props.mode === 'copy' ? false : !!props.agentData.isDefault,
       defaultModelId: props.mode === 'copy' ? null : props.agentData.defaultModelId ?? null,
       clientVisible: props.agentData.clientVisible !== false,
+      visibleRoleIds: Array.isArray(props.agentData.visibleRoleIds) ? [...props.agentData.visibleRoleIds] : [],
       // 复制 Agent 同样复制上报开关（未下发时按默认开启处理）
       reportIssueEnabled: props.agentData.reportIssueEnabled !== false
     })
@@ -717,6 +757,10 @@ watch(() => form.isDefault, (isDefault) => {
   if (isDefault && !form.clientVisible) {
     form.clientVisible = true
     ElMessage.warning('默认 Agent 必须客户端可见，已自动开启')
+  }
+  if (isDefault && form.visibleRoleIds.length > 0) {
+    form.visibleRoleIds = []
+    ElMessage.warning('默认 Agent 必须对全员可见，已清空可见角色')
   }
 })
 
@@ -756,6 +800,14 @@ async function loadOptions() {
   } catch {
     models.value = []
     failed.push('模型')
+  }
+  try {
+    // 可见角色候选项（普通用户角色与客户端不可见的角色由后端过滤）
+    const { data: roleData } = await api.get('/agents/role-options')
+    roleOptions.value = Array.isArray(roleData) ? roleData : []
+  } catch {
+    roleOptions.value = []
+    failed.push('角色')
   }
   try {
     // 候选来源：全站用户凭据域 ∪ 系统默认域，仅回域名；加载失败不阻塞手工输入
@@ -850,6 +902,7 @@ async function handleSubmit() {
     isDefault: form.isDefault ? 1 : 0,
     defaultModelId: form.defaultModelId || null,
     clientVisible: form.clientVisible,
+    visibleRoleIds: form.isDefault ? [] : [...form.visibleRoleIds],
     reportIssueEnabled: form.reportIssueEnabled,
     experiences: form.experiences.map((item, index) => ({
       id: isEdit.value ? item.id ?? null : null,

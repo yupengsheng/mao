@@ -139,6 +139,8 @@ import { useDraftStore } from '../../stores/draft'
 import { isMobileDevice, usePanelLayout } from '../../composables/usePanelLayout'
 import { resetNewTaskTabs, useCenterTabs } from '../../composables/useCenterTabs'
 import { getPersistedActiveTab, resolveSideTaskRestoreIds, resolveSubagentRestoreId } from '../../utils/center-active-tab'
+import { prepareChildSessionOpen } from '../../utils/navigateToSession'
+import { isChildSessionType, resolveSessionOpenTarget } from '../../utils/sessionOpenTarget'
 import { useWorkspaceFileProvider } from '../../composables/workspace-file-provider'
 import { useWorkspaceGitProvider } from '../../composables/workspace-git-provider'
 import { useTaskPanelPrefs } from '../../composables/useTaskPanelPrefs'
@@ -163,6 +165,7 @@ import OnboardingOverlay from '../../components/onboarding/OnboardingOverlay.vue
 import ReadinessPending from '../../components/onboarding/ReadinessPending.vue'
 import { useReadinessStore } from '../../stores/readiness'
 import { decideNewTaskModel } from '../../utils/new-task-model'
+import { resolveVisibleNewTaskAgentId } from '../../utils/new-task-agent'
 import {
   invalidateAgentModelPreferenceCache,
   loadAgentModelPreference,
@@ -202,7 +205,7 @@ const initialLoading = ref(true)
 const NEW_TASK_QUERY = 'newTask'
 
 /** 任务面板列表模式（标准分组 / 聚焦平铺）：TaskView 单一事实源，每次挂载默认标准。 */
-const listMode = ref<'standard' | 'focus'>('standard')
+const listMode = ref<'standard' | 'focus' | 'favorite'>('standard')
 
 // Task state
 const currentPhase = ref<TaskPhase>('IDLE')
@@ -397,6 +400,7 @@ provide('registerChatInput', registerChatInput)
 provide('unregisterChatInput', unregisterChatInput)
 // 供聊天区深层组件（如文件变更面板右键菜单「添加到聊天」）复用，与右侧栏 add-file-to-chat 同一入口
 provide('addFileToChat', handleAddFileToChat)
+provide('addFileToSideChat', handleAddFileToSideChat)
 
 function withChatInput(apply: (handle: ChatInputHandle) => void) {
   const tabId = activeTabId.value
@@ -414,6 +418,44 @@ function withChatInput(apply: (handle: ChatInputHandle) => void) {
 
 function handleAddFileToChat(filePath: string) {
   withChatInput(handle => handle.insertFileReference(filePath))
+}
+
+/** 等指定输入框挂上注册表。新开边路任务时 ChatInput 要等 Tab 切过去才 mount。 */
+function waitForChatInputHandle(key: string, timeoutMs = 2000): Promise<ChatInputHandle | null> {
+  const existing = chatInputHandles.value[key]
+  if (existing) return Promise.resolve(existing)
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (handle: ChatInputHandle | null) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      stop()
+      resolve(handle)
+    }
+    const timer = window.setTimeout(() => finish(chatInputHandles.value[key] ?? null), timeoutMs)
+    const stop = watch(
+      () => chatInputHandles.value[key],
+      (handle) => {
+        if (handle) finish(handle)
+      },
+      { immediate: true },
+    )
+  })
+}
+
+/** 文件变更右键「添加到边路聊天」：新开一条边路任务，等它的输入框挂好再把文件引用插进去 */
+async function handleAddFileToSideChat(filePath: string) {
+  handleNewSideTask()
+  await nextTick()
+  const tabId = activeTabId.value
+  if (!tabId.startsWith('side:')) return
+  const handle = await waitForChatInputHandle(tabId)
+  if (!handle) return
+  // ChatInput 挂载时先注册再 restoreDraft；多等一拍，避免刚插入的 @ 被草稿恢复盖掉
+  await nextTick()
+  const live = chatInputHandles.value[tabId] ?? handle
+  live.insertFileReference(filePath)
 }
 
 function quoteReplyToChat(text: string) {
@@ -1377,6 +1419,28 @@ async function loadSession(sid: string) {
     const { data } = await api.get(`/sessions/${sid}`)
     if (gen !== loadGeneration) return
     if (data) {
+      // 边路任务 / 子代理不能当主会话打开：否则实体写不进列表，模型、上下文和定位都会空掉。
+      if (isChildSessionType(data.sessionType)) {
+        const target = await resolveSessionOpenTarget(sid, async (id) => {
+          if (String(id) === String(sid)) return data
+          try {
+            const parent = await api.get(`/sessions/${id}`)
+            return parent.data ?? null
+          } catch {
+            return null
+          }
+        })
+        if (gen !== loadGeneration) return
+        if (!target || target.rootSessionId === String(sid)) {
+          ElMessage.error('会话不存在或已删除')
+          sessionStore.setActiveSession(null)
+          initialLoading.value = false
+          return
+        }
+        prepareChildSessionOpen(target)
+        await router.replace(`/tasks/${target.rootSessionId}`)
+        return
+      }
       // Preserve locally derived title (avoids race with deriveTitle in sendMessage)
       const existing = sessionStore.sessions.find(s => String(s.id) === String(sid))
       if (existing?.title && existing.title !== '未命名会话') {
@@ -1388,6 +1452,7 @@ async function loadSession(sid: string) {
       // GET 在途时就经 session_status 落地，而快照读于执行启动前（IDLE）。currentPhase
       // 驱动右侧「执行中」徽标，直接采用 data.phase 会把徽标打回空态。
       const effectivePhase = sessionStore.updateSessionFromSnapshot(sid, data, phaseAtRequest)
+      sessionStore.ensureSessionInStandardProjection(sid)
       const normalizedAgentId = String(data.agentId)
       // Set shared refs — ChatPanel reads these for useChat
       agentId.value = normalizedAgentId
@@ -1750,7 +1815,12 @@ watch(getRouteWatchState, async (state, prev) => {
     if (!isNewTaskFromGroup) {
       const previous = lastViewedSession.value
       if (previous) {
-        newTaskAgentId.value = previous.agentId ? String(previous.agentId) : null
+        if (agentStore.agents.length === 0) {
+          await agentStore.fetchAgents()
+        }
+        const visibleAgentId = resolveVisibleNewTaskAgentId(previous.agentId, agentStore.agents)
+        const agentChanged = String(visibleAgentId || '') !== String(previous.agentId || '')
+        newTaskAgentId.value = visibleAgentId
         newTaskMode.value = (previous.executionMode as 'CLOUD' | 'LOCAL') || 'CLOUD'
         newTaskWorkspace.value = previous.workspace || ''
         // 预填了显式工作区就不能停在残留的 git / existing 模式上：git 模式下 payload 不带
@@ -1762,8 +1832,20 @@ watch(getRouteWatchState, async (state, prev) => {
         newTaskModelTouched.value = false
         visibleModelIds = null
         invalidateAgentModelPreferenceCache()
-        newTaskModelId.value = previous.modelId
-        void syncNewTaskModel(previous.agentId ?? null, previous.modelId, newTaskModeGeneration)
+        newTaskModelId.value = agentChanged ? undefined : previous.modelId
+        void syncNewTaskModel(visibleAgentId, agentChanged ? undefined : previous.modelId, newTaskModeGeneration)
+        // 云端工作区列表：这条快速预填路径不经过 enterNewTaskMode，而列表是新建态工作区的
+        // 事实源，不补拉会让选择器一直停在骨架。有缓存直接回显，无缓存拉取后落地。
+        const cachedProjects = sessionStore.cloudProjectsCache
+        if (cachedProjects) {
+          newTaskCloudProjects.value = cachedProjects
+        } else {
+          void sessionStore.fetchCloudProjects().then((projects) => {
+            if (!sessionIdParam.value && !indexError.value) {
+              newTaskCloudProjects.value = projects
+            }
+          })
+        }
       } else {
         await enterNewTaskMode()
       }

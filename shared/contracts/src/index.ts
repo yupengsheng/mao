@@ -44,7 +44,7 @@ export { stripSignalTruncation, tryPrettySignalJson, computeInlineDiffPair, coll
 export type { PageReadToolName, PageWriteToolName } from './page';
 export type { OnboardingState, ReadinessVO, OnboardingCompleteInput } from './readiness';
 export type { StorageMode, UploadTicketVO } from './storage';
-export type { MemoryScope, MemoryStatus, MemorySource } from './memory';
+export type { MemoryScope, MemoryStatus, MemorySource, MemoryRule, CreateMemoryRuleRequest, UpdateMemoryRuleRequest } from './memory';
 export type { ApprovalRuleType, ApprovalRuleScope, ApprovalHint } from './approval-rule';
 export type { FeedbackReason, FeedbackSource, FeedbackStatus } from './feedback';
 export type { ContainerEntrySummary, ContainerAdminRow, ContainerRecycleStatus, ContainerRecycleResult } from './container';

@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { useSessionStore, type TaskPhase } from '../stores/session'
+import { useSessionStore, type TaskPhase, type Session } from '../stores/session'
 import { useInboxStore } from '../stores/inbox'
 import { useBrowserLiveStore } from '../stores/browserLive'
 import { api } from '../api'
@@ -957,6 +957,23 @@ export function useStreamWS() {
     setActiveExecution(sessionId, executionId)
   }
 
+  /**
+   * 非 FAILED 相位到达时清除该会话残留的执行错误横幅。
+   *
+   * 错误横幅的产生有两条路：本端在线时收到 error 帧；断线错过 error 帧时由
+   * FAILED 相位 + runtimeStatus.executionError 恢复（applyRuntimeStatus）。而清除
+   * 原本只挂在本端发送/重试入口（useChat），新一轮执行由其他端发起（手机重试）
+   * 时桌面端只能靠相位帧感知——不清的话横幅会一直挂到刷新页面（错误 Map 是内存态，
+   * 刷新后服务端 VO 在非 FAILED 相位不再下发 executionError，才「看起来好了」）。
+   *
+   * FAILED 例外：执行中失败是「error 帧先设横幅、终态 FAILED 帧随后到达」（见
+   * 测试「error 帧置 FAILED 后的终态重拉」），这里清会把刚显示的错误抹掉。
+   * FAILED 横幅的清除交给下一轮执行的 RESUMING/RUNNING 或成功/取消终态。
+   */
+  function clearExecutionErrorOnPhase(sessionId: string, phase: TaskPhase) {
+    if (phase !== 'FAILED') sessionStore.clearExecutionError(sessionId)
+  }
+
   function routeEvent(msg: any) {
     const { type, sessionId: rawSid, data } = msg
     const sessionId = rawSid != null ? String(rawSid) : null
@@ -1142,6 +1159,8 @@ export function useStreamWS() {
           if (phase === 'RUNNING' && data.executionId) {
             rebindActiveExecution(sessionId, data.executionId)
           }
+          // 其他端发起的重试 / 新一轮执行：桌面端靠相位帧同步清除上一轮错误横幅
+          clearExecutionErrorOnPhase(sessionId, phase)
           const startedAt = phase === 'RUNNING' ? new Date().toISOString() : undefined
 
           // Ignore stale CANCELLING after local optimistic cancel
@@ -1420,7 +1439,7 @@ export function useStreamWS() {
               role: 'user',
               content,
               createdAt: nowDateTime(),
-              images
+              images,
             }, { beforeLiveStream: true })
             sessionStore.ensureStreamingAssistantMessage(sid)
           }
@@ -1480,6 +1499,9 @@ export function useStreamWS() {
         if (sessionId && data?.phase) {
           if (data.executionId) rebindActiveExecution(sessionId, data.executionId)
           const phase = data.phase as TaskPhase
+          // 与 session_status 同口径：断线期间其他端发起的重试已翻过失败相位，
+          // 重连快照按当前相位清除残留横幅（FAILED 除外，见 clearExecutionErrorOnPhase）
+          clearExecutionErrorOnPhase(sessionId, phase)
           const startedAt = phase === 'RUNNING' ? new Date().toISOString() : undefined
           const isChildSession = data.sessionType === 'SUBAGENT'
             || data.sessionType === 'SIDE_TASK'
@@ -1539,6 +1561,24 @@ export function useStreamWS() {
           }
         }
         break
+
+      case 'session_created': {
+        // 多端实时同步（2026-12-23）：其他端或发起端经 HTTP 新建会话后，服务端广播此事件。
+        // 发起端本地已按 HTTP 响应写入列表，upsertSessionEntity + standardSessionIds 均幂等去重。
+        const newSession = data?.session as Session | undefined
+        if (newSession && newSession.id != null) {
+          const sid = String(newSession.id)
+          sessionStore.upsertSessionEntity(newSession)
+          if (!sessionStore.standardSessionIds.includes(sid)) {
+            sessionStore.standardSessionIds = [sid, ...sessionStore.standardSessionIds]
+          }
+          if (sessionStore.focusLoaded && !sessionStore.focusSessionIds.includes(sid)) {
+            sessionStore.focusSessionIds = [sid, ...sessionStore.focusSessionIds]
+          }
+          sessionStore.bumpGroupMetaForSession(newSession, 1)
+        }
+        break
+      }
 
       case 'side_session_created':
         // Side task session created — dispatch custom event for SideChatPanel to handle
@@ -1651,11 +1691,17 @@ export function useStreamWS() {
 
       case 'tool_execute': {
         if (!sessionId || !data) break
-        const { requestId, toolName, arguments: toolArgs, workspace, needApproval, dangerReason, approvalHint } = data
+        const { requestId, toolName, arguments: toolArgs, workspace, needApproval, dangerReason, approvalHint, env: shellEnv } = data
         if (typeof window !== 'undefined' && (window as any).electronAPI?.toolExecute) {
+          // 无需审批的请求先回一条空 tool_approval 作为「执行端已接手」ack：服务端据此关闭
+          // 60 秒 ack 窗口，长命令可正常等满总超时（900s）。需审批的请求不能发——
+          // 空表态会被服务端当作无人决策直接摘掉审批卡。
+          if (requestId && !needApproval) {
+            void sendReliable({ type: 'tool_approval', sessionId: Number(sessionId), requestId })
+          }
           ;(window as any).electronAPI
-            .toolExecute(toolName, toolArgs, requestId, workspace, Number(sessionId), !!needApproval, dangerReason || null, approvalHint || null)
-            .then(async (response: { requestId: string; result: string | null; error: string | null }) => {
+            .toolExecute(toolName, toolArgs, requestId, workspace, Number(sessionId), !!needApproval, dangerReason || null, approvalHint || null, shellEnv || null)
+            ?.then(async (response: { requestId: string; result: string | null; error: string | null }) => {
               if (response.error) {
                 await sendReliable({
                   type: 'tool_error',
@@ -1861,6 +1907,7 @@ export function useStreamWS() {
       case 'queue_updated': {
         if (sessionId && data?.queue) {
           sessionStore.setQueueMessages(sessionId, data.queue)
+          refreshQueue(sessionId)
         }
         break
       }
@@ -1874,7 +1921,7 @@ export function useStreamWS() {
             role: 'user',
             content: queuedText,
             createdAt: nowDateTime(),
-            images: queuedImages
+            images: queuedImages,
           })
           applySessionListUserPreview(sessionId, queuedText, (queuedImages?.length ?? 0) > 0, {
             findSideTaskRootKey: (id) => sessionStore.findSideTaskRootKey(id),

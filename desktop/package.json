@@ -1,14 +1,14 @@
 {
   "name": "desktop",
   "private": true,
-  "version": "1.0.61",
+  "version": "1.0.62",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "dev:electron": "concurrently \"vite --port 5201\" \"wait-on http://localhost:5201 && env -u ELECTRON_RUN_AS_NODE NODE_ENV=development electron .\"",
     "prebuild": "node scripts/verify-embed-sdk.cjs",
-    "build": "vue-tsc -b && vite build && node scripts/check-main-chunk.mjs",
+    "build": "vue-tsc -b && vite build && node scripts/check-main-chunk.mjs && node scripts/check-dynamic-imports.mjs",
     "dist": "electron-builder",
     "preview": "vite preview",
     "test:unit": "vitest run && node --test 'electron/*.test.cjs'",

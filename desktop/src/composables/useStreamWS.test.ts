@@ -687,6 +687,111 @@ describe('useStreamWS inbox_updated', () => {
   })
 })
 
+describe('useStreamWS 跨端重试后错误横幅清除（executionError 不残留到刷新）', () => {
+  it('error 帧设横幅后，其他端重试触发的 session_status RUNNING/COMPLETED 清除横幅', async () => {
+    const { connect, subscribe } = useStreamWS()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+    await subscribe('11')
+
+    const sessionStore = useSessionStore()
+    sessionStore.updateSessionPhase('11', 'RUNNING')
+    sessionStore.setActiveSession('11')
+
+    // 本地执行端未连接：落库前拒绝只回 error 帧（无终态相位帧），横幅落进 store
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({
+        type: 'error',
+        sessionId: 11,
+        data: { message: '本地执行端未连接，请确保桌面客户端正在运行' },
+      }),
+    })
+    expect(sessionStore.activeExecutionError).toBe('本地执行端未连接，请确保桌面客户端正在运行')
+
+    // 手机端重试成功：桌面端只收到相位帧（本端发送入口的 clearExecutionError 不会跑），
+    // 新一轮执行启动必须同步清掉上一轮横幅，成功终态后仍为空
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({
+        type: 'session_status',
+        sessionId: 11,
+        data: { phase: 'RUNNING', executionId: 'exec-retry' },
+      }),
+    })
+    expect(sessionStore.activeExecutionError).toBeNull()
+
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({
+        type: 'session_status',
+        sessionId: 11,
+        data: { phase: 'COMPLETED', executionId: 'exec-retry' },
+      }),
+    })
+    expect(sessionStore.activeExecutionError).toBeNull()
+  })
+
+  it('执行中失败的终态 FAILED 帧不清横幅（error 帧先行设置，终态帧不能抹掉错误）', async () => {
+    const { connect, subscribe } = useStreamWS()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+    await subscribe('11')
+
+    const sessionStore = useSessionStore()
+    sessionStore.updateSessionPhase('11', 'RUNNING')
+    sessionStore.setActiveSession('11')
+
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({ type: 'error', sessionId: 11, data: { message: 'boom' } }),
+    })
+    expect(sessionStore.activeExecutionError).toBe('boom')
+
+    // 与「error 帧置 FAILED 后的终态重拉」同序：finishFailedSession 随后补发终态帧
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({
+        type: 'session_status',
+        sessionId: 11,
+        data: { phase: 'FAILED', executionId: 'e1' },
+      }),
+    })
+    expect(sessionStore.activeExecutionError).toBe('boom')
+  })
+
+  it('断线补齐：session_snapshot 带回非 FAILED 相位时同样清除残留横幅', async () => {
+    const { connect, subscribe } = useStreamWS()
+    const pending = connect()
+    sockets[0].open()
+    await pending
+    await subscribe('11')
+
+    const sessionStore = useSessionStore()
+    sessionStore.updateSessionPhase('11', 'RUNNING')
+    sessionStore.setActiveSession('11')
+
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({ type: 'error', sessionId: 11, data: { message: 'boom' } }),
+    })
+    expect(sessionStore.activeExecutionError).toBe('boom')
+
+    // 断线期间其他端已重试成功：重连订阅快照带回的唯一相位就是 COMPLETED
+    sockets[0].onmessage?.({
+      target: sockets[0],
+      data: JSON.stringify({
+        type: 'session_snapshot',
+        sessionId: 11,
+        data: { phase: 'COMPLETED', executionId: 'exec-retry' },
+      }),
+    })
+    expect(sessionStore.activeExecutionError).toBeNull()
+  })
+})
+
 describe('useStreamWS session_already_running（拒绝帧不得被 stale 过滤吞掉）', () => {
   it('占用方运行中本端发送被拒时，pendingCallbacks.reject 必须被调用', async () => {
     const { connect, subscribe, setActiveExecution, pendingCallbacks } = useStreamWS()
@@ -1516,5 +1621,53 @@ describe('useStreamWS 调度快照与入队回执', () => {
     ack('local')
     expect(saved).toHaveBeenCalledTimes(1)
     expect(store.getMessages('9')).toEqual([])
+  })
+})
+
+describe('useStreamWS tool_execute 接手表态（ack）', () => {
+  async function connectedInstance() {
+    const ws = useStreamWS()
+    const pending = ws.connect()
+    sockets[0].open()
+    await pending
+    return ws
+  }
+
+  it('无审批 tool_execute 先回空 tool_approval ack，再等 IPC 结果回 tool_result', async () => {
+    await connectedInstance()
+    const toolExecute = vi.fn(async () => ({ requestId: 'req-ack', result: '{"ok":true}', error: null }))
+    ;(window as any).electronAPI = { toolExecute }
+    try {
+      sockets[0].message({
+        type: 'tool_execute',
+        sessionId: 13,
+        data: { requestId: 'req-ack', toolName: 'shell', arguments: '{}', workspace: '/w', needApproval: false },
+      })
+      const acks = sockets[0].sent.filter(m => m.type === 'tool_approval' && m.requestId === 'req-ack')
+      expect(acks).toHaveLength(1)
+      expect('approved' in acks[0]).toBe(false)
+      expect(toolExecute).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sockets[0].sent.some(m => m.type === 'tool_result' && m.requestId === 'req-ack')).toBe(true)
+    } finally {
+      delete (window as any).electronAPI
+    }
+  })
+
+  it('需审批 tool_execute 不发空表态（空表态会被服务端当作无人决策摘卡）', async () => {
+    await connectedInstance()
+    const toolExecute = vi.fn(async () => ({ requestId: 'req-ap', result: '{}', error: null }))
+    ;(window as any).electronAPI = { toolExecute }
+    try {
+      sockets[0].message({
+        type: 'tool_execute',
+        sessionId: 13,
+        data: { requestId: 'req-ap', toolName: 'shell', arguments: '{}', workspace: '/w', needApproval: true },
+      })
+      expect(sockets[0].sent.some(m => m.type === 'tool_approval' && m.requestId === 'req-ap')).toBe(false)
+      await vi.advanceTimersByTimeAsync(0)
+    } finally {
+      delete (window as any).electronAPI
+    }
   })
 })

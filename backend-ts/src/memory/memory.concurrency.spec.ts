@@ -161,7 +161,7 @@ function services(database: MemoryDatabase, contents: string[] = ['事实501']) 
   const automatic = new MemoryExtractionService(
     { selectLastUserMessage: async () => ({ content: '请记住这是我之后所有项目一直需要使用的长期偏好和要求' }),
       selectLastAssistantMessage: async () => ({ content: '好的，我会记住。' }) },
-    repository, { isAutoCaptureEnabled: async () => true }, { getValue: async () => '' },
+    repository, { isAutoCaptureEnabled: async () => true }, { listEnabledRules: async () => [] }, { getValue: async () => '' },
     { selectById: async () => null, selectDefault: async () => ({ id: 3, name: 'test' } as never) },
     { chat: async () => ({ choices: [{ message: { content: JSON.stringify(contents.map((content) => ({ type: 'user', content }))) } }] }) } as never,
   );
