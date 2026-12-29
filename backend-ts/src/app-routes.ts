@@ -12,6 +12,7 @@ import type { RoleSkillGrantService } from './permission/role-skill-grant.servic
 import type { GitCredentialService } from './user/git-credential.service.js';
 import type { EnvVariableService } from './env/env-variable.service.js';
 import type { SessionRepository } from './session/session.repository.js';
+import type { SessionDispatchCoordinator } from './session/session-dispatch-coordinator.js';
 import type { BrowserReplayArchiveRepository } from './browser-replay/browser-replay-archive.repository.js';
 import type { ObjectStorageClient, ObjectStorageConfig, ObjectStorageProvider } from './upload/object-storage.client.js';
 import type { HttpToolService } from './http-tool/http-tool.service.js';
@@ -315,8 +316,6 @@ export interface RouteDeps {
   getExecutorClientType?: (userId: number, deviceId: string) => string | null;
   /** 因 402/403 失败会话的批量恢复：可选，未注入时管理端入口返回空清单/报错。 */
   failedSessionRecovery?: FailedSessionRecoveryService;
-  /** 会话创建成功后跨端广播（多端实时同步，2026-12-23）；缺省时静默跳过。 */
-  notifySessionCreated?: (userId: number, session: import('./session/session-vo.js').SessionVO) => void;
   treeSignalPublisher: SessionTreeSignalPublisher;
   workspaceBrowse: WorkspaceBrowseService;
   /** LOCAL 正文图片按需委托读取（方案 2026-11-18）：workspace-download 的 LOCAL 分流走它。 */
@@ -407,6 +406,8 @@ export interface RouteDeps {
   terminalWsHandler: TerminalWsHandler;
   taskService: TaskService;
   executionWaitRepository: ExecutionWaitQueryStore;
+  /** 调度协调器：列表 / 详情首屏回填 dispatch 快照（只读批量）。 */
+  dispatch?: Pick<SessionDispatchCoordinator, 'snapshotsFor'> | null;
 }
 
 export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
@@ -601,6 +602,7 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
     registerUploadRoutes(api, () => settingService.getUploadConfig());
     registerSessionRoutes(api, {
       sessionService, activityService, messageQueueService,
+      dispatch: deps.dispatch ?? null,
       agentLookup: {
         findById: (id: number) => agentRepo.findById(id),
         findByIds: (ids: number[]) => agentRepo.findByIds(ids),
@@ -626,8 +628,6 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       hasDeviceConnection: deps.hasDeviceConnection,
       getExecutorClientType: deps.getExecutorClientType,
       executionWaitRepository,
-      // 多端实时同步新建会话（2026-12-23）：HTTP 建会话成功后由装配层注入广播，缺省静默跳过。
-      notifySessionCreated: deps.notifySessionCreated,
     });
     registerTaskRoutes(api, taskService);
     // 浏览器直播回放读取：本地热数据优先，已归档数据经后端对象存储代理读取，不向前端暴露签名 URL。

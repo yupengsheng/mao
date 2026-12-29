@@ -45,7 +45,7 @@ describe('StreamingWsHandler', () => {
     refreshAuthentication: vi.fn(() => false), getActiveToolCalls: vi.fn(() => []), clearActiveToolCalls: vi.fn(),
     isSessionThinking: vi.fn(() => false), setSessionThinking: vi.fn(),
     getSessionExecution: vi.fn(() => undefined), setSessionExecution: vi.fn(), clearSessionExecution: vi.fn(),
-    getClientType: vi.fn(() => 'browser'), bindEmbedSession: vi.fn(), unbindEmbedSession: vi.fn(),
+    getClientType: vi.fn(() => 'browser'), updateDeviceName: vi.fn(), bindEmbedSession: vi.fn(), unbindEmbedSession: vi.fn(),
     getEmbedSessionsForConnection: vi.fn(() => []), getEmbedSessionConnection: vi.fn(() => null),
     getEmbedSessionBinding: vi.fn(() => null),
   };
@@ -1773,6 +1773,7 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
     registry.getDeviceExecutorSocket.mockReset();
     registry.getDeviceExecutorSocket.mockImplementation(() => null);
   });
+
 
   it('rebroadcasts device_status when a later connection takes over with a different clientType', async () => {
     vi.clearAllMocks();

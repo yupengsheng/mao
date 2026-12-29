@@ -133,17 +133,26 @@ cp "$APK_OUT" "$RELEASES_DIR/$APK_NAME"
 # 提取 changelog（安卓原生壳；无分节时回退 ota-text）
 CHANGELOG=$("$CHANGELOG_EXTRACT" apk-ota-text "$VERSION_NAME" "$CHANGELOG_FILE")
 
-# 生成 android-latest.json
-cat > "$RELEASES_DIR/android-latest.json" <<ENDJSON
-{
-  "versionCode": $VERSION_CODE,
-  "versionName": "$VERSION_NAME",
-  "downloadUrl": "https://mao.yupengsheng.cn/uploads/releases/$APK_NAME",
-  "minVersionCode": 0,
-  "changelog": "$CHANGELOG",
-  "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-ENDJSON
+# 生成 android-latest.json（changelog 原样可能含引号/反斜杠，交给 JSON.stringify 转义；
+# 脚本里的版本/路径变量未 export，逐个经环境变量传入 node）
+PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-https://mao.yupengsheng.cn}" \
+CHANGELOG_TEXT="$CHANGELOG" \
+VERSION_CODE="$VERSION_CODE" \
+VERSION_NAME="$VERSION_NAME" \
+APK_NAME="$APK_NAME" \
+RELEASES_DIR="$RELEASES_DIR" \
+node -e '
+const changelog = process.env.CHANGELOG_TEXT;
+const manifest = {
+  versionCode: Number(process.env.VERSION_CODE),
+  versionName: process.env.VERSION_NAME,
+  downloadUrl: process.env.PUBLIC_BASE_URL + "/uploads/releases/" + process.env.APK_NAME,
+  minVersionCode: 0,
+  changelog,
+  publishedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+};
+require("node:fs").writeFileSync(process.env.RELEASES_DIR + "/android-latest.json", JSON.stringify(manifest, null, 2) + "\n");
+'
 
 echo ""
 echo "=========================================="

@@ -196,6 +196,46 @@ describe('session store 实体/投影模型', () => {
     expect(store.sessions.map(s => s.id)).toEqual(['1'])
   })
 
+  it('聚焦列表首屏带回的 dispatch 快照写入调度读源，刷新后后台子代理状态可恢复', async () => {
+    const store = useSessionStore()
+    const snapshot = {
+      sessionId: 2, revision: 7, mainState: 'IDLE' as const, activeChildren: 2, unhandledResults: 0,
+      queuePausedReason: 'CHILDREN_ACTIVE' as const, queuedCount: 0, canSendNow: true, canStopTask: true,
+    }
+    mockGet.mockResolvedValueOnce({
+      data: [
+        makeSession('1', { phase: 'RUNNING', running: true }),
+        makeSession('2', { phase: 'COMPLETED', dispatch: snapshot }),
+      ],
+    })
+    await store.fetchFocusSessions()
+
+    expect(store.getSessionDispatch('2')).toEqual(snapshot)
+    expect((store.getSessionEntity('2') as any)?.dispatch).toBeUndefined()
+  })
+
+  it('旧 revision 的列表快照不覆盖已到达的新 WS 调度快照', async () => {
+    const store = useSessionStore()
+    store.applySessionDispatch('2', {
+      sessionId: 2, revision: 8, mainState: 'IDLE', activeChildren: 1, unhandledResults: 0,
+      queuePausedReason: 'CHILDREN_ACTIVE', queuedCount: 0, canSendNow: true, canStopTask: true,
+    })
+    mockGet.mockResolvedValueOnce({
+      data: [makeSession('2', {
+        phase: 'COMPLETED',
+        dispatch: {
+          sessionId: 2, revision: 7, mainState: 'IDLE', activeChildren: 0, unhandledResults: 0,
+          queuePausedReason: null, queuedCount: 0, canSendNow: true, canStopTask: false,
+        },
+      })],
+    })
+    await store.fetchFocusSessions()
+
+    expect(store.getSessionDispatch('2')?.revision).toBe(8)
+    expect(store.getSessionDispatch('2')?.activeChildren).toBe(1)
+  })
+
+
   it('归档当前打开的会话：实体保留、activeSession 仍存在、标准投影移除', async () => {
     const store = useSessionStore()
     mockGet.mockResolvedValueOnce({

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ref } from 'vue'
-import type { ChatMessage } from '../types/chat'
+import type { SubagentResultWakeupTrigger } from '@mao/contracts'
+import type { ChatMessage, ToolCall } from '../types/chat'
 import { expandRoundContainingMessage, resolveForkCutPoint, toRoundDirectoryRows, useMessageRounds, type MessageRound } from './useMessageRounds'
 import { mapMessagesWithFileChanges } from '../utils/chatMessage'
 
@@ -389,6 +390,51 @@ describe('mergeAdjacentToolMessages 的播报锚点吸收（2026-11-30 §3.5.2�
   })
 })
 
+describe('刷新后运行中工具状态（REST 预落库快照 + 实时气泡同 id 合并）', () => {
+  function shellMessage(id: string, call: Partial<ToolCall> & { id: string }): ChatMessage {
+    const toolCall: ToolCall = {
+      name: 'shell', input: { command: 'sleep 100' }, status: 'success', isExpanded: false, argsStreaming: false,
+      ...call,
+    }
+    return {
+      id, role: 'assistant', content: '', createdAt: '2026-12-25 10:00:00',
+      toolCalls: [toolCall],
+      segments: [{ type: 'tool', callId: call.id }],
+    }
+  }
+  const user: ChatMessage = { id: 'u1', role: 'user', content: '跑一下', createdAt: '2026-12-25 10:00:00' }
+
+  it('REST 快照无结果默认 success 的同 id 调用，被实时气泡的 running 覆盖', () => {
+    const snapshot = shellMessage('101', { id: 'c1' })
+    snapshot.thinkingContent = '想一下'
+    snapshot.segments = [{ type: 'thinking', content: '想一下' }, { type: 'tool', callId: 'c1' }]
+    const live = shellMessage('msg_1_assistant', { id: 'c1', status: 'running', argsStreaming: true, startedAtMs: 12345 })
+    const { messageRounds } = useMessageRounds(ref<ChatMessage[]>([user, snapshot, live]), ref(true))
+
+    const steps = messageRounds.value[0].displaySteps
+    expect(steps).toHaveLength(1)
+    expect(steps[0].toolCalls?.map(tc => tc.status)).toEqual(['running'])
+    expect(steps[0].toolCalls?.[0].startedAtMs).toBe(12345)
+  })
+
+  it('实时气泡已拿到结果时，快照里无结果的同 id 调用取实时结果', () => {
+    const snapshot = shellMessage('201', { id: 'c2' })
+    const live = shellMessage('msg_2_assistant', { id: 'c2', status: 'success', result: '{"exit_code":0}' })
+    const { messageRounds } = useMessageRounds(ref<ChatMessage[]>([user, snapshot, live]), ref(true))
+
+    const steps = messageRounds.value[0].displaySteps
+    expect(steps[0].toolCalls?.[0].result).toBe('{"exit_code":0}')
+  })
+
+  it('快照已有结果时不被滞后的实时 running 覆盖', () => {
+    const snapshot = shellMessage('301', { id: 'c3', result: '{"exit_code":0}' })
+    const live = shellMessage('msg_3_assistant', { id: 'c3', status: 'running' })
+    const { messageRounds } = useMessageRounds(ref<ChatMessage[]>([user, snapshot, live]), ref(true))
+
+    expect(messageRounds.value[0].displaySteps[0].toolCalls?.[0].status).toBe('success')
+  })
+})
+
 describe('隐藏内部工具（task_*/report_issue）不误封段', () => {
   it('中途「正文 + 只有 task_update」不封段，与后续步骤合并为单块，最终答复在末尾', () => {
     // 还原线上会话 4442：17:44 那条「Flyway…开始动手」正文只带 task_update，
@@ -425,5 +471,89 @@ describe('隐藏内部工具（task_*/report_issue）不误封段', () => {
     const { messageRounds } = useMessageRounds(ref(list), ref(false))
     expect(messageRounds.value).toHaveLength(1)
     expect(messageRounds.value[0].finalReply?.id).toBe('3')
+  })
+})
+
+describe('useMessageRounds liveTriggerSource 兜底（执行期唤醒分隔条）', () => {
+  const wakeupTrigger: SubagentResultWakeupTrigger = {
+    type: 'subagent_result_wakeup',
+    runId: 'run-live-1',
+    subagents: [{ executionId: 7, childSessionId: 42, name: '验收风险检查', outcome: 'COMPLETED' }],
+  }
+  const persistedTrigger: SubagentResultWakeupTrigger = {
+    type: 'subagent_result_wakeup',
+    runId: 'run-persisted-1',
+    subagents: [{ executionId: 8, childSessionId: 43, name: '资料整理' }],
+  }
+
+  function toolCall(id: string) {
+    return { id, name: 'shell', status: 'success' as const, isExpanded: false, argsStreaming: false }
+  }
+
+  it('仅 live trigger（无 metadata、有流式气泡）时 activeRound.triggerSource 命中', () => {
+    const messages = ref<ChatMessage[]>([
+      { id: 'u1', role: 'user', content: '审查一下', createdAt: '2026-12-27 10:00:00' },
+      {
+        id: 'msg_1_assistant', role: 'assistant', content: '', createdAt: '2026-12-27 10:00:05',
+        toolCalls: [toolCall('c1')], segments: [{ type: 'tool' as const, callId: 'c1' }],
+      },
+    ])
+    const live = ref<SubagentResultWakeupTrigger | null>(wakeupTrigger)
+    const { activeRound } = useMessageRounds(messages, ref(true), undefined, live)
+    expect(activeRound.value).not.toBeNull()
+    expect(activeRound.value?.triggerSource).toEqual(wakeupTrigger)
+  })
+
+  it('round 已从 metadata 解析出持久 trigger 时，live trigger 不覆盖（持久优先）', () => {
+    const messages = ref<ChatMessage[]>([
+      { id: 'u1', role: 'user', content: '审查一下', createdAt: '2026-12-27 10:00:00' },
+      {
+        id: '101', role: 'assistant', content: '', createdAt: '2026-12-27 10:00:05',
+        toolCalls: [toolCall('c1')], segments: [{ type: 'tool' as const, callId: 'c1' }],
+        metadata: { triggerSource: persistedTrigger },
+      },
+      {
+        id: 'msg_2_assistant', role: 'assistant', content: '正在汇总', createdAt: '2026-12-27 10:00:10',
+        segments: [{ type: 'text' as const, content: '正在汇总' }],
+      },
+    ])
+    const live = ref<SubagentResultWakeupTrigger | null>(wakeupTrigger)
+    const { activeRound } = useMessageRounds(messages, ref(true), undefined, live)
+    expect(activeRound.value).not.toBeNull()
+    // 持久 metadata（steps 里 101 的 triggerSource）优先，不被 live 兜底覆盖
+    expect(activeRound.value?.triggerSource).toEqual(persistedTrigger)
+  })
+
+  it('普通执行（无 live trigger、无 metadata）activeRound 不显示 triggerSource；不传第4参也兼容', () => {
+    const messages = ref<ChatMessage[]>([
+      { id: 'u1', role: 'user', content: '写个快排', createdAt: '2026-12-27 10:00:00' },
+      {
+        id: 'msg_3_assistant', role: 'assistant', content: '', createdAt: '2026-12-27 10:00:05',
+        toolCalls: [toolCall('c9')], segments: [{ type: 'tool' as const, callId: 'c9' }],
+      },
+    ])
+    const noLive = ref<SubagentResultWakeupTrigger | null>(null)
+    const withNull = useMessageRounds(messages, ref(true), undefined, noLive)
+    expect(withNull.activeRound.value).not.toBeNull()
+    expect(withNull.activeRound.value?.triggerSource).toBeNull()
+
+    const noFourth = useMessageRounds(messages, ref(true))
+    expect(noFourth.activeRound.value?.triggerSource).toBeNull()
+  })
+
+  it('live trigger 是响应式兜底：终态清空（ref 置 null）后 activeRound.triggerSource 跟随消失', () => {
+    const messages = ref<ChatMessage[]>([
+      { id: 'u1', role: 'user', content: '审查一下', createdAt: '2026-12-27 10:00:00' },
+      {
+        id: 'msg_4_assistant', role: 'assistant', content: '', createdAt: '2026-12-27 10:00:05',
+        toolCalls: [toolCall('c4')], segments: [{ type: 'tool' as const, callId: 'c4' }],
+      },
+    ])
+    const live = ref<SubagentResultWakeupTrigger | null>(wakeupTrigger)
+    const { activeRound } = useMessageRounds(messages, ref(true), undefined, live)
+    expect(activeRound.value?.triggerSource).toEqual(wakeupTrigger)
+    // 终态 session_status 清 live trigger（store.setWakeupTrigger(sid, null)）
+    live.value = null
+    expect(activeRound.value?.triggerSource).toBeNull()
   })
 })

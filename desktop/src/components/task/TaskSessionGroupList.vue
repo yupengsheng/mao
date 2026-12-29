@@ -78,21 +78,27 @@
             @click.stop
             @blur="onGroupRenameBlur"
           />
-          <span
-            v-else
-            class="group-label"
-            :title="groupAliasTooltip(group.key)"
-          >{{ group.label }}</span>
+          <span v-else class="group-title-line">
+            <span
+              class="group-label"
+              :title="groupAliasTooltip(group.key)"
+            >{{ group.label }}</span>
+            <span
+              v-if="group.deviceName"
+              class="group-device-name"
+              :title="`设备：${group.deviceName}`"
+            >（{{ group.deviceName }}）</span>
+          </span>
           <el-icon :size="11" class="group-expand-arrow">
             <ArrowDown v-if="!isGroupCollapsed(group.key)" />
             <ArrowRight v-else />
           </el-icon>
         </div>
         <div v-if="showItemActions" class="group-header-actions">
-          <button v-if="group.key.startsWith('LOCAL:')" class="group-add-btn" @click.stop="openGroupFolder(group)" title="在文件浏览器中打开">
+          <button v-if="isLocalGroupKey(group.key)" class="group-add-btn" @click.stop="openGroupFolder(group)" title="在文件浏览器中打开">
             <el-icon :size="12"><FolderOpened /></el-icon>
           </button>
-          <button v-if="group.key.startsWith('LOCAL:')" class="group-add-btn group-add-btn--terminal" @click.stop="openTerminal(group)" title="在终端中打开">
+          <button v-if="isLocalGroupKey(group.key)" class="group-add-btn group-add-btn--terminal" @click.stop="openTerminal(group)" title="在终端中打开">
             <svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
             </svg>
@@ -220,7 +226,7 @@ import { computed } from 'vue'
 import { Loading, Plus, Delete, Check, Close, Cloudy, PartlyCloudy, Folder, FolderOpened, EditPen, ArrowDown, ArrowRight, Monitor, AlarmClock } from '@element-plus/icons-vue'
 import type { Session } from '../../stores/session'
 import { useReadinessStore } from '../../stores/readiness'
-import { groupIconKind } from '../../utils/cloud-project'
+import { groupIconKind, isLocalGroupKey } from '../../utils/cloud-project'
 import { draftPreviewText, sessionPrimaryText, sessionSecondaryText } from './sidebarVisual'
 import { useDraftStore } from '../../stores/draft'
 import { isMobileDevice } from '../../utils/user-agent'
@@ -266,7 +272,7 @@ const emptyHint = computed(() => {
 
 const props = defineProps<{
   loading: boolean
-  groupedSessions: { key: string; label: string; sessions: Session[] }[]
+  groupedSessions: { key: string; label: string; deviceName?: string | null; sessions: Session[] }[]
   dragOverIndex: number | null
   dragIndex: number | null
   renamingGroupKey: string | null

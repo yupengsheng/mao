@@ -1,4 +1,4 @@
-import type { WsClientType } from '@mao/contracts';
+import type { SubagentResultWakeupTrigger, WsClientType } from '@mao/contracts';
 
 import type { WsEvent } from './ws-event.js';
 
@@ -162,6 +162,12 @@ export class StreamingWsRegistry {
   private readonly thinkingSessions = new Set<number>();
   /** 会话当前在途执行的 executionId：订阅快照据此把新 executionId 告知重连客户端（含崩溃恢复、通道入站等不经 WS handler 提交的执行）。 */
   private readonly sessionExecutions = new Map<number, string>();
+  /**
+   * 唤醒 run 的实时触发来源（方案 2026-12-26 §3.2，2026-12-27 三轮修订）：按 executionId 归属。
+   * RUNNING 广播时写入；终态/release/执行切换时按归属清理；订阅快照在活动相位且 executionId
+   * 匹配时带回，使刷新/重连/审批恢复后分隔条不丢。trigger 只在唤醒 run 期间存活，不持久化于此。
+   */
+  private readonly sessionWakeupTriggers = new Map<number, { executionId: string; trigger: SubagentResultWakeupTrigger }>();
   /** socket.id → 连接自报的设备信息（仅 LOCAL capable 客户端且字段合法时登记）。 */
   private readonly connectionDevice = new Map<string, WsDeviceInfo>();
   /** socket.id → 连接建立时间（register 时刷新）：在线设备页展示连接时长用。 */
@@ -443,6 +449,12 @@ export class StreamingWsRegistry {
   /** 执行启动时登记当前 executionId（WsStreamingEventListener 构造时调用）。 */
   setSessionExecution(sessionId: number, executionId: string): void {
     if (executionId === '') return;
+    const previous = this.sessionExecutions.get(sessionId);
+    // 新执行接管（executionId 切换）：丢弃归属上一执行的唤醒 trigger，避免旧分隔条残留到新执行。
+    // 仅清归属仍是旧 id 的记录；新 trigger 在本次 set 之后才写入，不会被误删。
+    if (previous && previous !== executionId) {
+      this.clearSessionWakeupTrigger(sessionId, previous);
+    }
     this.sessionExecutions.set(sessionId, executionId);
   }
 
@@ -452,7 +464,36 @@ export class StreamingWsRegistry {
 
   /** 执行终态时清除，避免订阅快照回放已结束执行的 executionId。 */
   clearSessionExecution(sessionId: number): void {
+    // 先按当前 executionId 清对应唤醒 trigger，避免陈旧清理误删已接管的新执行 trigger。
+    const currentId = this.sessionExecutions.get(sessionId);
+    if (currentId) this.clearSessionWakeupTrigger(sessionId, currentId);
     this.sessionExecutions.delete(sessionId);
+  }
+
+  /** 写入/覆盖会话唤醒 trigger，并绑定归属 executionId（RUNNING 广播时）。 */
+  setSessionWakeupTrigger(sessionId: number, executionId: string, trigger: SubagentResultWakeupTrigger): void {
+    if (executionId === '') return;
+    this.sessionWakeupTriggers.set(sessionId, { executionId, trigger });
+  }
+
+  /** 读取唤醒 trigger 记录（含归属 id）；无记录返回 undefined。 */
+  getSessionWakeupTrigger(sessionId: number): { executionId: string; trigger: SubagentResultWakeupTrigger } | undefined {
+    return this.sessionWakeupTriggers.get(sessionId);
+  }
+
+  /**
+   * 清除唤醒 trigger。带 executionId 时仅当记录归属匹配才删（陈旧 release/清理不误删新执行）；
+   * 不带 executionId 时无条件删除该会话记录（终态/会话删除）。
+   */
+  clearSessionWakeupTrigger(sessionId: number, executionId?: string): void {
+    if (executionId === undefined) {
+      this.sessionWakeupTriggers.delete(sessionId);
+      return;
+    }
+    const record = this.sessionWakeupTriggers.get(sessionId);
+    if (record && record.executionId === executionId) {
+      this.sessionWakeupTriggers.delete(sessionId);
+    }
   }
 
   send(userId: number, event: WsEvent): void {
@@ -692,11 +733,23 @@ export class StreamingWsRegistry {
     return this.connectionDevice.get(session.id) ?? null;
   }
 
-  /** 按 deviceId 取设备信息（认领时写设备名快照用）。 */
+  /**
+   * 按 deviceId 取设备信息（认领时写设备名快照用）。
+   */
   getDevice(userId: number, deviceId: string): WsDeviceInfo | null {
     const socket = this.deviceExecutors.get(userId)?.get(deviceId);
     if (!socket) return null;
     return this.connectionDevice.get(socket.id) ?? null;
+  }
+
+  /** 设备重命名 / 按自定义名登记时，同步该设备全部在线连接上的设备名（同机多窗口 / 附带连接）。 */
+  updateDeviceName(userId: number, deviceId: string, deviceName: string): void {
+    if (deviceId === '' || deviceName === '') return;
+    for (const session of this.userSessions.get(userId) ?? []) {
+      const info = this.connectionDevice.get(session.id);
+      if (info?.id !== deviceId || info.name === deviceName) continue;
+      this.connectionDevice.set(session.id, { ...info, name: deviceName });
+    }
   }
 
   /** 指定设备当前是否有可用的执行连接。 */

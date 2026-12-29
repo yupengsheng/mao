@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
+import type { SessionDispatchSnapshot } from '@mao/contracts';
 import { splitFocusBuckets, type FocusBucketRow } from './util/focus-bucket.js';
 import { join, resolve, sep } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -55,6 +56,11 @@ import { compactUserMessagesForOwner } from './user-message-compact.js';
 
 export interface SessionRouteDeps {
   sessionService: SessionService;
+  /**
+   * 调度协调器（只读批量快照）：列表 / 详情首屏回填 dispatch，刷新后不订阅也能恢复
+   * 「后台执行中」等状态。缺省（旧装配 / 路由单测）时 VO 不带 dispatch，行为保持原样。
+   */
+  dispatch?: Pick<import('./session-dispatch-coordinator.js').SessionDispatchCoordinator, 'snapshotsFor'> | null;
   agentLookup: AgentLookup;
   modelLookup: LlmModelLookup;
   activityService: ActivityService;
@@ -87,11 +93,6 @@ export interface SessionRouteDeps {
   getTerminalHost?: (userId: number, deviceId: string) => string | null;
   /** 任务域二期的等待查询；缺失或数据库异常时只回退内存 Registry 计数。 */
   executionWaitRepository?: ExecutionWaitQueryStore | null;
-  /**
-   * 会话创建成功后的跨端广播（多端实时同步，2026-12-23）：注入回调而非 WS registry，
-   * HTTP 层不依赖 WS 细节。缺省（路由单测 / 旧装配）时静默跳过，不影响创建主流程。
-   */
-  notifySessionCreated?: (userId: number, session: SessionVO) => void;
 }
 
 interface CreateSessionRequest {
@@ -251,11 +252,26 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
 
   async function enrichSessions(
     sessions: Session[],
-    options: { includePendingWait?: boolean; includeLastUserText?: boolean } = {},
+    options: {
+      includePendingWait?: boolean;
+      includeLastUserText?: boolean;
+      /** 调用方已为整页候选算过调度快照时可复用，避免重复批量查询（聚焦首包）。 */
+      dispatchById?: ReadonlyMap<number, SessionDispatchSnapshot>;
+    } = {},
   ): Promise<SessionVO[]> {
     const agentMap = await batchLoadAgents(sessions);
     const modelMap = await batchLoadModels(sessions, agentMap);
     const vos = sessions.map((s) => toSessionVO(s, agentMap, modelMap));
+    // 调度快照随列表 / 详情首屏下发（只读批量）：刷新后无需订阅即可恢复「后台执行中」等状态。
+    // 调用方已为整页候选算过时可复用同一份 map（聚焦首包）。
+    const dispatchMap = options.dispatchById
+      ?? (deps.dispatch ? await deps.dispatch.snapshotsFor(sessions) : undefined);
+    if (dispatchMap) {
+      vos.forEach((vo) => {
+        const snapshot = vo.id != null ? dispatchMap.get(Number(vo.id)) : undefined;
+        if (snapshot) vo.dispatch = snapshot;
+      });
+    }
     // LOCAL 设备在线态：请求时快照，权威判定在服务端发送校验；
     // 未绑定 / 未注入判定函数时为 null（前端不展示在线态）。
     const hasDeviceConnection = deps.hasDeviceConnection;
@@ -360,9 +376,6 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       { enforceClientModel: true, enforceClientAgent: true },
     );
     const vos = await enrichSessions([session]);
-    // 多端实时同步：广播给该用户所有在线连接（含发起端）。发起端本地已按 HTTP 响应
-    // 写入列表，前端按会话 id 幂等去重，不会重复插入。
-    deps.notifySessionCreated?.(userId, vos[0]);
     return sendOk(reply, vos[0]);
   });
 
@@ -474,7 +487,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const userId = requireUserId(request);
     const keyword = queryOptStr(request, 'keyword');
     const groupKey = queryOptStr(request, 'groupKey');
-    const result = await sessionService.filterSessions(userId, keyword, groupKey);
+    const status = queryOptStr(request, 'status');
+    const result = status != null
+      ? await sessionService.filterSessions(userId, keyword, groupKey, status)
+      : await sessionService.filterSessions(userId, keyword, groupKey);
     if (result.ids.length === 0) {
       return sendOk(reply, { items: [], matches: {}, partial: result.partial, scannedSessions: result.scannedSessions });
     }
@@ -541,7 +557,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     }
     const approvalCounts = approvalRegistry.countForSessionIds(signalIds);
     const questionCounts = questionRegistry.countPendingBySessionIds(signalIds);
-    const buckets = splitFocusBuckets(candidates, sidesByRoot, approvalCounts, questionCounts);
+    // 分桶前先算候选的调度快照：主轮次已完成但后台子代理仍在跑 / 结果待处理 / 唤醒占位的会话
+    // 必须进非已完成区，不能落进已完成分页首屏看不到「后台执行中」。
+    const dispatchById = deps.dispatch ? await deps.dispatch.snapshotsFor(candidates) : undefined;
+    const buckets = splitFocusBuckets(candidates, sidesByRoot, approvalCounts, questionCounts, dispatchById);
 
     const donePage = buckets.done.slice(doneOffset, doneOffset + doneLimit);
     const pageIds = [...buckets.activeIds, ...donePage.map((entry) => entry.id)];
@@ -550,7 +569,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     const ordered = pageIds
       .map((id) => byId.get(id))
       .filter((session): session is Session => session != null);
-    const vos = await enrichSessions(ordered);
+    const vos = await enrichSessions(ordered, { dispatchById });
     const voById = new Map(vos.map((vo) => [Number(vo.id), vo]));
     const pick = (id: number): SessionVO | null => voById.get(id) ?? null;
 

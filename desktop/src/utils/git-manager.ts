@@ -203,6 +203,44 @@ export function gitPushDisabledReason(state: GitSyncState): string {
   return ''
 }
 
+/** 新建合并请求：共用条件之外还需远端跟踪分支（没有它就没有可对比的源分支）。 */
+export function gitMergeRequestDisabledReason(state: GitSyncState): string {
+  const common = gitSyncDisabledReason(state)
+  if (common) return common
+  if (!splitUpstream(state.upstream)) return '当前分支未配置远端跟踪分支，请先推送后再新建合并请求'
+  return ''
+}
+
+/**
+ * `origin/feature/x` → { remote: 'origin', branch: 'feature/x' }。
+ * 没有 `/`（跟踪本地分支等）或分支段为 `HEAD`（跟踪 origin/HEAD 符号引用）返回 null。
+ */
+export function splitUpstream(upstream: string | null | undefined): { remote: string; branch: string } | null {
+  const value = String(upstream ?? '').trim()
+  if (!value) return null
+  const slashIdx = value.indexOf('/')
+  if (slashIdx <= 0 || slashIdx === value.length - 1) return null
+  const remote = value.slice(0, slashIdx)
+  const branch = value.slice(slashIdx + 1)
+  if (!remote || !branch || branch === 'HEAD') return null
+  return { remote, branch }
+}
+
+/**
+ * 新建合并请求的默认目标分支。入参是同一远端的远端分支名（已去掉远端前缀）。
+ * main → master → develop → dev → trunk → development 取第一个存在的；都没有返回空串。
+ * 源分支自己永远不当默认目标（避免「自己合并进自己」）。
+ */
+export function inferDefaultTargetBranch(remoteBranches: readonly string[], source: string): string {
+  const candidates = ['main', 'master', 'develop', 'dev', 'trunk', 'development']
+  const available = new Set(remoteBranches)
+  for (const candidate of candidates) {
+    if (available.has(candidate) && candidate !== source) return candidate
+  }
+  return ''
+}
+
+
 /** 收集节点下全部文件路径（目录撤销：服务端只认文件路径，目录节点本身不在变更集里）。 */
 export function collectTreeFilePaths(node: GitTreeNode, out: string[] = []): string[] {
   if (node.kind === 'file') out.push(node.file.path)

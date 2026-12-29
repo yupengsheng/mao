@@ -1,3 +1,4 @@
+import type { SessionDispatchSnapshot } from '@mao/contracts';
 import { javaLocalDateTimeString } from '../common/datetime.js';
 import { isMultimodalContentParts } from '../common/multimodal-content.js';
 import type { TaskWaitVO } from '@mao/contracts';
@@ -80,6 +81,12 @@ export interface SessionVO {
   treeFailed?: boolean;
   /** 仅 Session 详情返回：当前执行仍未处理的等待；列表 / dashboard / search 不返回。 */
   pendingWait?: TaskWaitVO | null;
+  /**
+   * 当前调度快照（与 WS session_dispatch_updated 同结构、同 revision 口径）。
+   * 列表 / 详情首屏回填用：刷新后不依赖订阅即可恢复「后台执行中」等状态，
+   * 前端按 revision 守卫合并，旧快照不会覆盖新 WS 增量。
+   */
+  dispatch?: SessionDispatchSnapshot;
   runtimeStatus?: unknown;
 }
 

@@ -178,6 +178,9 @@ import { SubagentResultDeliveryService } from './harness/delegate/subagent-resul
 import { ApprovalRegistry } from './harness/approval/approval-registry.js';
 import { SessionTreeSignalPublisher } from './harness/approval/session-tree-signal-publisher.js';
 import { StreamingWsRegistry } from './session/ws/streaming-ws-registry.js';
+import { wsEvent } from './session/ws/ws-event.js';
+import { toSessionVO } from './session/session-vo.js';
+import type { LlmModelRef, Session } from './session/types.js';
 import { EmbedPageToolRegistry, resolveEmbedPageToolTimeoutMs } from './harness/embed-page-tool-registry.js';
 import { TerminalManager } from './harness/terminal/terminal-manager.js';
 import { TerminalWsHandler } from './harness/terminal/terminal-ws-handler.js';
@@ -701,6 +704,9 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   // 团队经验库（技术方案 2026-10-24）：索引/挂载服务，纯文件系统无 DB 依赖。
   const experienceIndexService = new ExperienceIndexService(join(shareDir, EXPERIENCE_ROOT_SUBDIR));
   const experienceMountService = new ExperienceMountService(experienceIndexService);
+  // 主会话创建后的跨端推送（多端实时同步，2026-12-25）：wsRegistry 晚于本 service 构造，
+  // 经此延迟解引用在 wsRegistry 创建后接入（见下方赋值）。
+  let broadcastSessionCreated: ((session: Session) => Promise<void>) | null = null;
   const sessionService = new SessionService(
     sessionRepo, messageRepo, fileChangeRepo,
     {
@@ -772,6 +778,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     undefined,
     () => settingService.getSessionSearchLimits(),
     agentRoleVisibility,
+    // 所有建会话入口（HTTP / 飞书 / 钉钉 / 微信 / openapi / signal）统一经 createSession 通知。
+    (session) => broadcastSessionCreated?.(session),
   );
   const sessionSvc = sessionService as never;
   const sessionMap = sessionRepo as never;
@@ -959,6 +967,38 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
   const localSkills = new LocalSkillRegistry();
   const localAgentsMd = new LocalAgentsMdRegistry();
   const wsRegistry = new StreamingWsRegistry(cfg.app.ws.outboundQueueCapacity);
+  // 主会话创建成功后向该用户全部在线连接广播（含发起端；发起端按会话 id 幂等去重）。
+  // 载荷与列表接口同口径的 SessionVO（补 agentName / 模型名等），与其他端首屏拉取一致。
+  broadcastSessionCreated = async (session) => {
+    const userId = session.userId;
+    const sessionId = session.id;
+    if (userId == null || sessionId == null) return;
+    const [agent] = session.agentId != null ? await agentRepo.findByIds([session.agentId]) : [];
+    const agentMap = new Map<number, { name: string; defaultModelId?: number | null }>();
+    if (agent?.id != null && agent.name != null) {
+      agentMap.set(agent.id, { name: agent.name, defaultModelId: agent.defaultModelId ?? null });
+    }
+    const modelIds = new Set<number>();
+    if (session.modelId != null) modelIds.add(session.modelId);
+    for (const item of agentMap.values()) {
+      if (item.defaultModelId != null) modelIds.add(item.defaultModelId);
+    }
+    const models = modelIds.size > 0 ? await modelRepo.findByIds([...modelIds]) : [];
+    const modelMap = new Map<number, LlmModelRef>();
+    for (const model of models) {
+      if (model.id != null) modelMap.set(model.id, model as LlmModelRef);
+    }
+    const defaultModel = await modelRepo.findDefault();
+    if (defaultModel?.id != null) modelMap.set(0, defaultModel as LlmModelRef);
+    const vo = toSessionVO(session, agentMap, modelMap);
+    if (vo.targetDeviceId != null && vo.targetDeviceId !== '') {
+      vo.targetDeviceOnline = wsRegistry.hasDeviceConnection(userId, vo.targetDeviceId);
+      const socket = wsRegistry.getDeviceExecutorSocket(userId, vo.targetDeviceId);
+      const type = socket ? wsRegistry.getClientType(socket) : null;
+      vo.executorClientType = type === 'electron' || type === 'cli' ? type : null;
+    }
+    wsRegistry.send(userId, wsEvent('session_created', sessionId, { session: vo }));
+  };
   const embedPageToolRegistry = new EmbedPageToolRegistry(
     wsRegistry, resolveEmbedPageToolTimeoutMs(cfg.app.harness.embedPageToolTimeoutSeconds),
   );
@@ -1350,6 +1390,8 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     invalidateSession: (sessionId) => browserReplayInvalidators.invalidateSession?.(sessionId),
     invalidateSessionTimelines: (sessionId) => browserReplayInvalidators.invalidateSessionTimelines?.(sessionId),
   });
+  // 删除会话清理链经 ctx 延迟解引用同一实例（先停浏览器直播、再清运行时目录）。
+  ctx.browserReplayLifecycleServiceRef = browserReplayLifecycleService;
   await registerAllRoutes({
     app, db, cfg, apiPrefix, jwt, agentRuntimeCfg,
     authService, feishu, ecpAuth, companySsoTokens: companySsoTokenRepo, userService, userRepo, permissionService,
@@ -1399,17 +1441,13 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
     dingtalk,
     notifPref,
     wsHandler, terminalWsHandler,
+    dispatch,
     hasDeviceConnection: (userId: number, deviceId: string) => wsRegistry.hasDeviceConnection(userId, deviceId),
     getExecutorClientType: (userId: number, deviceId: string) => {
       const socket = wsRegistry.getDeviceExecutorSocket(userId, deviceId);
       if (!socket) return null;
       const type = wsRegistry.getClientType(socket);
       return type === 'electron' || type === 'cli' ? type : null;
-    },
-    // 多端实时同步（2026-12-23）：HTTP 建会话成功后向该用户全部在线连接广播，
-    // 其他端据此把新会话插进列表；发起端按会话 id 幂等去重。
-    notifySessionCreated: (userId: number, session) => {
-      wsRegistry.send(userId, { type: 'session_created', sessionId: session.id ?? null, data: { session } });
     },
   });
 
@@ -1437,9 +1475,19 @@ export async function createMaoApp(cfg: AppConfig = loadConfig(), existing?: Fas
       },
     }),
     onFailed: ({ owner, sessionId, message, sessionType }) => {
+      // 仅 !streamEnabled（IM/weixin/未注入 WS）路径由 runner 调用；站内唤醒失败由
+      // ws.broadcastStatus 发 fanout error+相位帧，不走这里，避免属主双收。
       wsRegistry.send(owner, { type: 'error', sessionId, data: { message } });
       wsRegistry.send(owner, { type: 'session_status', sessionId, data: { phase: 'FAILED', sessionType } });
       wsRegistry.send(owner, { type: 'session_list_update', sessionId, data: { phase: 'FAILED', sessionType } });
+    },
+    // 站内唤醒实时进度与终态收口（方案 2026-12-26 §3.1）：runner 仅在 target===null 且 ws 存在时启用。
+    ws: {
+      createListener: (sessionId, ownerId, executionId) =>
+        wsHandler.createBackgroundReviewListener(sessionId, ownerId, executionId),
+      broadcastStatus: (params) => wsHandler.broadcastBackgroundReviewStatus(params),
+      releaseExecution: (sessionId, runId) =>
+        wsHandler.releaseBackgroundReviewExecution(sessionId, runId),
     },
     // 触发进度卡（方案 2026-12-19 §5.3）：后台唤醒建卡 + 终态收口。begin 返回 null 时
     // runner 内部走旧 deliverIm 路径；卡片终态成功时跳过文本兜底（不双发）。

@@ -262,6 +262,7 @@ import { isHiddenBackgroundNotice } from '../../utils/backgroundNotice'
 import { getSubagentWakeupTrigger } from '../../utils/messageTriggerSource'
 import { LOCATE_FLASH_KEY } from '../../composables/useMessageLocate'
 import { formatDateTime } from '../../utils/datetime'
+import { useSessionStore } from '../../stores/session'
 import { userAskExcerpt } from '../../utils/selection-quote'
 import MessageBubble from './MessageBubble.vue'
 import FileChangePanel from './FileChangePanel.vue'
@@ -318,6 +319,7 @@ const emit = defineEmits<{
 
 // 完成/取消的后台子代理通知整条不展示：完成信息在派发/收集它的工具行里已有，
 // 取消只是回显用户操作；留着只会变成空气泡占位；只有失败仍展示原因摘要。
+const sessionStore = useSessionStore()
 const messagesRef = computed(() => props.messages.filter(m => !isHiddenBackgroundNotice(m)))
 const sendingRef = toRef(props, 'sending')
 const locateFlashId = inject(LOCATE_FLASH_KEY, vueRef<string | null>(null))
@@ -348,6 +350,15 @@ const progressNoteAnchorIds = computed(() => {
   return ids
 })
 
+/**
+ * 执行期 live 唤醒 trigger（WS session_status RUNNING / session_snapshot 下发，按会话存于
+ * store 的响应式 Map）。必须在 computed 内调用 getWakeupTrigger 以建立对该 Map 的依赖；
+ * useMessageRounds 仅在 active round 自身无持久化 triggerSource 时用它兜底，历史轮仍只认 metadata。
+ */
+const liveWakeupTrigger = computed(() =>
+  props.sessionId ? (sessionStore.getWakeupTrigger(props.sessionId) ?? null) : null,
+)
+
 const {
   roundsExpanded,
   messageRounds,
@@ -355,7 +366,7 @@ const {
   activeRound,
   activeRoundMsgs,
   toggleRound,
-} = useMessageRounds(messagesRef, sendingRef, progressNoteAnchorIds)
+} = useMessageRounds(messagesRef, sendingRef, progressNoteAnchorIds, liveWakeupTrigger)
 
 watch(locateFlashId, (id) => {
   if (!id) return

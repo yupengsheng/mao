@@ -51,11 +51,9 @@ function detectMimeFromBytes(buffer: Buffer): string | null {
   return null;
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+/** 字节展示统一走 util/format-size（/attach 待发附件列表共用同一口径）。 */
+export { formatSize } from '../../util/format-size';
+import { formatSize } from '../../util/format-size';
 
 function readImage(resolvedPath: string, filePath: string): Record<string, unknown> {
   const sizeBytes = fs.statSync(resolvedPath).size;

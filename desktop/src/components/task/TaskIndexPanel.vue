@@ -272,9 +272,10 @@ import { useTerminal } from '../../composables/useTerminal'
 import { removeSessionTabsFor } from '../../composables/useCenterTabs'
 import { useTaskPanelPrefs } from '../../composables/useTaskPanelPrefs'
 import { useRelativeTime, formatRelativeTime } from '../../composables/useRelativeTime'
-import { cloudGroupKey, cloudProjectKeyForNewTask, isEmbedGroupKey, isGroupRenameable, newTaskWorkspaceFromSession, resolveGroupLabel, SIGNAL_GROUP_KEY } from '../../utils/cloud-project'
+import { cloudGroupKey, cloudProjectKeyForNewTask, isEmbedGroupKey, isGroupRenameable, localGroupWorkspace, newTaskWorkspaceFromSession, resolveGroupLabel, SIGNAL_GROUP_KEY } from '../../utils/cloud-project'
 import { planFocusReveal, planGroupReveal } from '../../utils/taskSidebarReveal'
 import { sortSessionsInGroup } from '../../utils/taskGroupSort'
+import { localGroupDeviceName } from './sidebarVisual'
 import { sessionToFocusCandidate, sortByFocusPriority, isHistoryEligible } from '../../utils/focusSort'
 import { dispatchLabel } from '../../utils/sessionDispatch'
 import TaskSessionGroupList from './TaskSessionGroupList.vue'
@@ -541,11 +542,16 @@ function menuUnarchive() {
   if (id) void sessionStore.unarchiveSession(id)
 }
 
+/** 右键菜单读会话实体：主表优先，过滤旁路表兜底（搜索命中但不在当前列表投影的会话只在旁路表）。 */
+function menuSessionEntity(id: string) {
+  return sessionStore.getSessionEntity(id) ?? sessionStore.findFilterEntity(id)
+}
+
 function menuEditTitle() {
   const id = contextMenu.sessionId
   closeContextMenu()
   if (!id) return
-  const session = sessionStore.getSessionEntity(id)
+  const session = menuSessionEntity(id)
   if (session) startEdit(new MouseEvent('click'), session)
 }
 
@@ -583,13 +589,13 @@ function menuExportJsonl() {
 /** 当前右键会话是否已收藏：决定菜单文案是「收藏」还是「取消收藏」。 */
 const contextSessionFavorite = computed(() => {
   const id = contextMenu.sessionId
-  return id != null && !!sessionStore.getSessionEntity(String(id))?.isFavorite
+  return id != null && !!menuSessionEntity(String(id))?.isFavorite
 })
 
 async function menuToggleFavorite() {
   const id = contextMenu.sessionId
   if (!id) return
-  const next = !sessionStore.getSessionEntity(String(id))?.isFavorite
+  const next = !menuSessionEntity(String(id))?.isFavorite
   closeContextMenu()
   const ok = await sessionStore.setSessionFavorite(String(id), next)
   if (ok) ElMessage.success(next ? '已收藏' : '已取消收藏')
@@ -690,6 +696,7 @@ function onGroupRenameKeydown(e: KeyboardEvent) {
     void confirmGroupRename()
   } else if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation() // 重命名输入的 Esc 不冒泡成全局回退（与 onEditKeydown 同口径）
     cancelGroupRename()
   }
 }
@@ -737,7 +744,7 @@ function startArchive(e: MouseEvent, session: Session) {
 
 /** 归档：运行中 / 待审批任务弹确认提示；其余直接归档。 */
 async function doArchive(id: string) {
-  const entity = sessionStore.getSessionEntity(String(id))
+  const entity = menuSessionEntity(String(id))
   if (!entity) return
   const busy = ['RUNNING', 'RESUMING', 'WAITING_APPROVAL', 'CANCELLING'].includes(entity.phase)
   if (busy) {
@@ -845,6 +852,8 @@ function onGlobalClick() {
 }
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    // 弹窗（ElMessageBox / ElDialog 等）在场时这次 Esc 由弹窗消费，面板不再回退一层
+    if (document.querySelector('.el-message-box, .el-overlay')) return
     // 选择模式下 Esc 优先退出多选（过滤输入行的 Esc 已在输入处理器内 stopPropagation）
     if (selecting.value) {
       exitSelectMode()
@@ -1082,7 +1091,7 @@ function openGroupFolder(group: { key: string }) {
     ElMessage.info('在文件浏览器中打开仅在桌面客户端可用')
     return
   }
-  const workspace = group.key.startsWith('LOCAL:') ? group.key.substring(6) : ''
+  const workspace = localGroupWorkspace(group.key) ?? ''
   if (!workspace) return
   window.electronAPI.openFolder(workspace)
 }
@@ -1092,7 +1101,7 @@ function openTerminal(group: { key: string }) {
     ElMessage.info('终端仅在桌面客户端可用')
     return
   }
-  const workspace = group.key.startsWith('LOCAL:') ? group.key.substring(6) : ''
+  const workspace = localGroupWorkspace(group.key) ?? ''
   if (!terminalOpen.value) {
     terminalOpen.value = true
   }
@@ -1140,6 +1149,7 @@ const groupedSessions = computed(() => {
   const result = entries.map(([key, sessions]) => ({
     key,
     label: resolveGroupLabel(key, groupAliases.value, sessions[0]),
+    deviceName: localGroupDeviceName(key, sessions),
     sessions: sortSessionsInGroup(sessions, treeActiveIds)
   }))
 
@@ -1158,6 +1168,7 @@ const favoriteGroupedSessions = computed(() => {
   return Array.from(groups.entries()).map(([key, sessions]) => ({
     key,
     label: resolveGroupLabel(key, groupAliases.value, sessions[0]),
+    deviceName: localGroupDeviceName(key, sessions),
     sessions,
   }))
 })
@@ -1321,6 +1332,8 @@ function onEditKeydown(e: KeyboardEvent) {
     confirmEdit()
   } else if (e.key === 'Escape') {
     e.preventDefault()
+    // 重命名输入的 Esc 不冒泡成全局回退
+    e.stopPropagation()
     cancelEdit()
   }
 }

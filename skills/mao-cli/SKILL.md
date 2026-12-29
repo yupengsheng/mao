@@ -40,8 +40,8 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 | 钉钉互动卡片模板（卡片平台导入 JSON、变量契约、按钮可见性） | [template/README.md](template/README.md) |
 | 任务通知邮件渠道（SMTP 配置 / 用户选邮件推送） | [reference/settings.md](reference/settings.md#邮件通知配置notifyemail0.0.318-起) |
 | 会话搜索与左侧任务列表过滤（时间范围上限、扫描会话数、超时、并发阈值） | [reference/settings.md](reference/settings.md#会话搜索阈值sessionsearch2026-12-20-起)、[reference/desktop.md](reference/desktop.md#任务列表与任务面板) |
-| Electron LOCAL、工具审批、LOCAL 附件、托盘/快捷键、打包与自动更新 | [reference/electron.md](reference/electron.md) |
-| 安卓壳、远程前端、APK OTA | [reference/android.md](reference/android.md) |
+| Electron LOCAL、工具审批、LOCAL 附件、托盘/快捷键、打包与自动更新、会话深链（mao://tasks/{id}） | [reference/electron.md](reference/electron.md) |
+| 安卓壳、远程前端、APK OTA、深链打开指定会话 | [reference/android.md](reference/android.md) |
 | 审批规则（工具「总是允许」） | [reference/approval-rule.md](reference/approval-rule.md) |
 | 每日运营摘要（偏好与试发） | [reference/digest.md](reference/digest.md) |
 | Agent 静默问题上报（report_issue / 管理端处置） | [reference/agent-report.md](reference/agent-report.md) |
@@ -80,8 +80,12 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 - 开放 API / Webhook 直接触发运行（`open` 已覆盖 mao_ Token 触发，预算判定同样作用于这两类来源，见 [budget.md](reference/budget.md)）
 - Agent 头像上传与设置（管理后台 UI / REST 可用，见 [reference/agent.md](reference/agent.md)）
 - Agent 系统提示词版本列表与回滚（管理后台 UI / REST 可用，见 [reference/agent.md](reference/agent.md)）
-- 会话 `search` / `messages` 全文检索（管理端 UI 可用）
-- 工作区 Git 写操作（commit/push 等，CLI 仅只读诊断）
+- 会话 `search` / `messages` 全文检索（管理端 UI 可用）；用户侧会话的 trace / compaction / fork-preview / activities / terminals / local-workspaces / queue 读等 REST（见 [session.md](reference/session.md)「未 CLI 封装的会话接口」）
+- 用户本地设备清单：`GET /v1/users/me/devices`、`PATCH /v1/users/me/devices/:deviceId`（重命名）、`DELETE /v1/users/me/devices/:deviceId`、`GET /v1/users/me/devices/:deviceId/local-workspaces`（设置页可用，CLI 暂不封装）
+- 管理端会话文件浏览 6 端点与消息附件下载（见 [admin-session.md](reference/admin-session.md)「未 CLI 封装的排查接口」）
+- 工作区文件写操作与搜索 / 预览 / 下载、owned 族、project 读族、Git 只读族（`status` / `diff` 之外，见 [file.md](reference/file.md)）
+- 工作区 Git 写操作（commit/push/fetch/switch/stash/discard 等，CLI 仅只读诊断）
+- 浏览器回放、容器管理、就绪检查、analytics 非 admin 历史端点（见各 reference）
 - 飞书机器人管理端 CRUD（`/v1/admin/feishu-bots`，见 [reference/feishu-bot.md](reference/feishu-bot.md) 直接调 REST）
 - 钉钉机器人管理端 CRUD（`/v1/admin/dingtalk-bots`，见 [reference/dingtalk-bot.md](reference/dingtalk-bot.md) 直接调 REST）
 

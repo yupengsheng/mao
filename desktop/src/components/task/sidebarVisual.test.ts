@@ -6,6 +6,7 @@ import {
   sessionSecondaryText,
   filterPrimaryText,
   filterSnippetText,
+  localGroupDeviceName,
   sessionListRowId,
   applySessionListUserPreview,
   claimSessionListUserPreview,
@@ -123,5 +124,32 @@ describe('列表过滤的行文本（技术方案 2026-12-20）', () => {
     expect(filterSnippetText(null)).toBe('')
     expect(filterSnippetText('【用户消息】\n张三：登录一直\n失败')).toBe('登录一直 失败')
     expect(filterSnippetText('登录一直失败')).toBe('登录一直失败')
+  })
+})
+
+describe('本地工作区分组设备名（名称后括号内容）', () => {
+  it('非 LOCAL 分组与未绑定的旧 LOCAL 分组不显示设备名', () => {
+    expect(localGroupDeviceName('CLOUD:/a', [{ targetDeviceId: 'd1', targetDeviceName: 'Mac' }])).toBeNull()
+    expect(localGroupDeviceName('LOCAL:/legacy', [{ targetDeviceId: 'd1', targetDeviceName: 'Mac' }])).toBeNull()
+    expect(localGroupDeviceName('LOCAL:未设置', [])).toBeNull()
+  })
+
+  it('LOCAL_DEV 分组优先用设备清单里的最新名称，缺省回落会话绑定快照', () => {
+    expect(localGroupDeviceName('LOCAL_DEV:d1:/home/a', [
+      { targetDeviceId: 'd1', targetDeviceName: '旧名字' },
+      { targetDeviceId: 'd2', targetDeviceName: '别的设备' },
+    ], [{ deviceId: 'd1', deviceName: '书房 Mac' }])).toBe('书房 Mac')
+    expect(localGroupDeviceName('LOCAL_DEV:d2:/home/a', [
+      { targetDeviceId: 'd1', targetDeviceName: '旧名字' },
+      { targetDeviceId: 'd2', targetDeviceName: 'Linux 机' },
+    ], [])).toBe('Linux 机')
+  })
+
+  it('绑定设备但名称缺失兜底「本地设备」；同名路径不同设备各自成组', () => {
+    expect(localGroupDeviceName('LOCAL_DEV:d9:/home/a', [{ targetDeviceId: 'd9', targetDeviceName: null }], [])).toBe('本地设备')
+    expect(localGroupDeviceName('LOCAL_DEV:d1:/home/a', [])).toBe('本地设备')
+    // key 中的设备 id 不同 → 不会落到同一设备名
+    expect(localGroupDeviceName('LOCAL_DEV:d1:/home/a', [], [{ deviceId: 'd1', deviceName: 'ECS' }, { deviceId: 'd2', deviceName: '家里 Ubuntu' }])).toBe('ECS')
+    expect(localGroupDeviceName('LOCAL_DEV:d2:/home/a', [], [{ deviceId: 'd1', deviceName: 'ECS' }, { deviceId: 'd2', deviceName: '家里 Ubuntu' }])).toBe('家里 Ubuntu')
   })
 })

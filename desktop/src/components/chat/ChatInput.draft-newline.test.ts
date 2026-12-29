@@ -155,7 +155,7 @@ describe('ChatInput 草稿换行与生命周期', () => {
       },
     })
     await nextTick()
-    expect(document.body.textContent).toContain('后台任务中断，需要你选择继续或停止')
+    expect(document.body.textContent).toContain('核实已有结果后选择继续或忽略')
     const buttons = [...document.querySelectorAll<HTMLButtonElement>('.dispatch-hint button')]
     expect(buttons.map(button => button.textContent)).toEqual(['继续任务', '忽略'])
     // 「继续」不能被渲染成危险操作，且是正向出口

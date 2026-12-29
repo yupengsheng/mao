@@ -55,6 +55,9 @@ export function useGitManager(provider: Ref<WorkspaceGitProvider | null>) {
   // ===== 远端 =====
   const remotes = ref<GitRemoteInfo[]>([])
   const remotesLoaded = ref(false)
+  // 新建合并请求弹窗需要区分「没有远端」与「读取失败」：失败不再只静默置空
+  const remotesLoading = ref(false)
+  const remotesError = ref('')
   let remotesSeq = 0
 
   // ===== 分支对比 =====
@@ -103,6 +106,8 @@ export function useGitManager(provider: Ref<WorkspaceGitProvider | null>) {
     remotesSeq++
     remotes.value = []
     remotesLoaded.value = false
+    remotesLoading.value = false
+    remotesError.value = ''
     compareSeq++
     compareBase.value = ''
     compareTarget.value = ''
@@ -288,21 +293,32 @@ export function useGitManager(provider: Ref<WorkspaceGitProvider | null>) {
     }
   }
 
-  /** 远端列表：状态条徽章 tooltip 用；force=true 时重复加载也会刷新。 */
+  /**
+   * 远端列表：状态条徽章 tooltip、历史提交的 refs 着色与新建合并请求弹窗共用；
+   * force=true 时重复加载也会刷新。
+   * 失败写入 remotesError（列表仍置空，历史着色按「为空」降级），loading 单独暴露给
+   * 新建合并请求弹窗区分「没有远端」与「读取失败」。
+   */
   async function loadRemotes(force = false) {
     if (remotesLoaded.value && !force) return
     const p = provider.value
     if (!p) return
     const seq = ++remotesSeq
+    remotesLoading.value = true
+    remotesError.value = ''
     try {
       const list = await p.getRemotes()
       if (seq !== remotesSeq) return
       remotes.value = list
       remotesLoaded.value = true
-    } catch {
+    } catch (e: any) {
       if (seq !== remotesSeq) return
-      // 远端列表读取失败不打扰主流程：徽章 tooltip 缺省展示远端名即可
+      // 远端列表读取失败不打扰主流程：徽章 tooltip 缺省展示远端名即可，
+      // 历史视图的 refs 着色仍按「为空」降级
       remotes.value = []
+      remotesError.value = e?.message || '读取远端列表失败'
+    } finally {
+      if (seq === remotesSeq) remotesLoading.value = false
     }
   }
 
@@ -380,6 +396,8 @@ export function useGitManager(provider: Ref<WorkspaceGitProvider | null>) {
     stashesError,
     loadStashes,
     remotes,
+    remotesLoading,
+    remotesError,
     loadRemotes,
     refreshLoadedViews,
   }

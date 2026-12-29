@@ -78,7 +78,7 @@ describe('LocalTargetBanner', () => {
       targetDeviceOnline: true,
       executorClientType: 'electron',
     })
-    expect(electron).toContain('桌面客户端已连接')
+    expect(electron).toContain('桌面客户端已连接（MyMac）')
     const cli = await renderBanner({
       targetDeviceId: 'dev-1',
       currentDeviceId: 'dev-2',
@@ -86,7 +86,7 @@ describe('LocalTargetBanner', () => {
       targetDeviceOnline: true,
       executorClientType: 'cli',
     })
-    expect(cli).toContain('mao-agent 已连接')
+    expect(cli).toContain('mao-agent 已连接（MyMac）')
   })
 
   it('当前设备即绑定执行端时即使带了执行类型也不渲染', async () => {

@@ -61,6 +61,8 @@ vi.mock('../../stores/session', () => {
         if (found) Object.assign(found, patch)
       }),
       isSessionCompacting: vi.fn(() => false),
+      getSessionEntity: vi.fn(() => undefined),
+      activeSession: null,
     }),
   }
 })

@@ -7,9 +7,6 @@
       </button>
     </div>
 
-    <div v-if="pauseBanner" class="queue-blocked" role="status">
-      {{ pauseBanner }}<span v-if="oldest"> · 最早排队：{{ oldest }}</span>
-    </div>
 
     <VueDraggable
       v-if="expanded || queueMessages.length <= 5"
@@ -100,8 +97,6 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { VueDraggable } from 'vue-draggable-plus'
 import type { SortableEvent } from 'vue-draggable-plus'
-import { formatDateTime } from '../../utils/datetime'
-import { queuePauseBanner } from '../../utils/sessionDispatch'
 import { useSessionStore } from '../../stores/session'
 import type { QueueMessage } from '../../types/chat'
 import { splitUserMessageForDisplay, summarizeQuote, type DisplaySegment } from '../../utils/selection-quote'
@@ -133,11 +128,6 @@ const dispatch = computed(() => {
   return sid ? sessionStore.getSessionDispatch(sid) : undefined
 })
 const pauseReason = computed(() => dispatch.value?.queuePausedReason)
-const pauseBanner = computed(() => queuePauseBanner(dispatch.value))
-const oldest = computed(() => {
-  const times = queueMessages.value.map(item => formatDateTime(item.createdAt)).filter(Boolean)
-  return times.sort()[0]
-})
 
 const expanded = ref(false)
 const insertingQueueId = ref<string | null>(null)

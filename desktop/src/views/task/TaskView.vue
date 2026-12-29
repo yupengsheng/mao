@@ -1705,6 +1705,8 @@ async function syncNewTaskAgentModel(agentId: string | null): Promise<void> {
  */
 function handleWindowFocus() {
   invalidateAgentModelPreferenceCache()
+  // 会话列表的智能体头像依赖 agents 缓存：启动时拉取失败，窗口重新聚焦时补一次
+  void agentStore.ensureAgents()
   if (isNewTaskMode.value) {
     void syncNewTaskModel(newTaskAgentId.value, newTaskModelId.value ?? undefined, newTaskModeGeneration)
   }
@@ -1864,6 +1866,9 @@ onMounted(async () => {
   window.addEventListener('resize', syncMobileViewport, { passive: true })
   // 首启向导判定：就绪数据与任务索引并行拉取，先到先渲染
   void readinessStore.fetch()
+  // 左侧会话列表的智能体头像靠 agents 缓存（含 avatarUrl）；进任务页先预取，
+  // 否则只有打开右侧边栏挂载 AgentSwitcher 后才补拉出头像
+  void agentStore.ensureAgents()
   if (!await loadTaskIndex()) return
   await resolveInitialRoute()
 })

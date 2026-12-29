@@ -245,6 +245,76 @@ describe('InkTuiRenderer status line and footer', () => {
     await tick();
     expect(t.renderer.getLastAssistantText()).toContain('回复正文');
   });
+
+  it('resetSessionMetrics clears todo, context and last round text after a session switch', async () => {
+    const t = mount();
+    t.renderer.seedChrome();
+    t.renderer.startRound();
+    t.renderer.onEvent({ type: 'todo_updated', todos: [{ status: 'pending' }] });
+    t.renderer.onEvent({ type: 'context_window', estimated: 128_000, actual: 128_000 });
+    t.renderer.onEvent({ type: 'content_delta', delta: '上一回合\n' });
+    t.renderer.finish(runResult());
+    await tick();
+    expect(t.frame()).toContain('Todo 0/1');
+    expect(t.frame()).toContain('50%');
+    expect(t.renderer.getLastAssistantText()).toContain('上一回合');
+
+    t.renderer.resetSessionMetrics();
+    await tick();
+    expect(t.frame()).not.toContain('Todo');
+    expect(t.frame()).not.toContain('50%');
+    expect(t.renderer.getLastAssistantText()).toBe('');
+  });
+
+  it('shows pending attachments and running subagents in the footer', async () => {
+    const t = mount();
+    t.renderer.seedChrome();
+    t.renderer.setPendingAttachmentCount(2);
+    t.renderer.setRunningSubagentCount(1);
+    await tick();
+    expect(t.frame()).toContain('附件 2');
+    expect(t.frame()).toContain('子代理 1 运行中');
+
+    // 为 0 时不显示
+    t.renderer.setPendingAttachmentCount(0);
+    t.renderer.setRunningSubagentCount(0);
+    await tick();
+    expect(t.frame()).not.toContain('附件 ');
+    expect(t.frame()).not.toContain('子代理 ');
+  });
+
+  it('resetSessionMetrics also clears the running subagent count', async () => {
+    const t = mount();
+    t.renderer.seedChrome();
+    t.renderer.setRunningSubagentCount(2);
+    await tick();
+    expect(t.frame()).toContain('子代理 2 运行中');
+    t.renderer.resetSessionMetrics();
+    await tick();
+    expect(t.frame()).not.toContain('子代理 ');
+  });
+
+  it('rewrites the status line via setStatusText and clears it via abortRound', async () => {
+    const t = mount();
+    t.renderer.seedChrome();
+    t.renderer.startRound();
+    t.renderer.setStatusText('正在附加 3 个文件…');
+    await tick();
+    expect(t.frame()).toContain('正在附加 3 个文件…');
+    t.renderer.abortRound();
+    await tick();
+    expect(t.frame()).not.toContain('正在附加');
+    expect(t.frame()).not.toContain('思考中');
+  });
+
+  it('points at /subagents when a subagent session is created', async () => {
+    const t = mount();
+    t.renderer.seedChrome();
+    t.renderer.onEvent({ type: 'subagent_session_created', childSessionId: 9, title: '调研' });
+    await tick();
+    expect(t.plain()).toContain('/subagents 查看');
+    expect(t.plain()).not.toContain('本 CLI 不 attach');
+  });
 });
 
 describe('InkTuiRenderer thinking', () => {

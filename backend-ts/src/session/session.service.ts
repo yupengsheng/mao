@@ -179,6 +179,12 @@ export class SessionService {
   private readonly searchLimits?: () => Promise<SessionSearchRuntimeLimits>;
   /** 客户端选用 Agent 时的角色可见判定（V259）。渠道内部 createSession 不走这道门。 */
   private readonly agentRoleVisibility?: SessionAgentRoleVisibility;
+  /**
+   * 主会话创建成功后的通知（多端实时同步，2026-12-25）：HTTP / 飞书 / 钉钉 / 微信 /
+   * openapi / signal 都经 createSession，统一在此触发，装配层负责向该用户全部在线连接广播。
+   * 通知失败只记日志，不影响创建结果。缺省（单测）时跳过。
+   */
+  private readonly onSessionCreated?: (session: Session) => void | Promise<void>;
 
   constructor(
     sessionRepo: SessionRepository,
@@ -202,6 +208,7 @@ export class SessionService {
     clearSessionMcpSnapshot?: (sessionId: number) => void,
     searchLimiter?: SearchConcurrencyLimiter,
     searchLimits?: () => Promise<SessionSearchRuntimeLimits>,
+    onSessionCreated?: (session: Session) => void | Promise<void>,
   );
   constructor(
     sessionRepo: SessionRepository,
@@ -226,6 +233,7 @@ export class SessionService {
     clearSessionMcpSnapshot?: (sessionId: number) => void,
     searchLimiter?: SearchConcurrencyLimiter,
     searchLimits?: () => Promise<SessionSearchRuntimeLimits>,
+    onSessionCreated?: (session: Session) => void | Promise<void>,
   );
   /** 装配代码：角色可见判定追加在 searchLimits 之后（不带 modelLookup 的老口径）。 */
   constructor(
@@ -251,6 +259,7 @@ export class SessionService {
     searchLimiter?: SearchConcurrencyLimiter,
     searchLimits?: () => Promise<SessionSearchRuntimeLimits>,
     agentRoleVisibility?: SessionAgentRoleVisibility,
+    onSessionCreated?: (session: Session) => void | Promise<void>,
   );
   /** 单测口径：带 modelLookup 时把角色可见判定放在末位（不传 searchLimits）。 */
   constructor(
@@ -276,6 +285,7 @@ export class SessionService {
     clearSessionMcpSnapshot?: (sessionId: number) => void,
     searchLimiter?: SearchConcurrencyLimiter,
     agentRoleVisibility?: SessionAgentRoleVisibility,
+    onSessionCreated?: (session: Session) => void | Promise<void>,
   );
   constructor(
     sessionRepo: SessionRepository,
@@ -315,12 +325,17 @@ export class SessionService {
     this.experienceMount = values[13] as ExperienceMountService | null | undefined;
     this.clearSessionMcpSnapshot = values[14] as ((sessionId: number) => void) | undefined;
     this.searchLimiter = (values[15] as SearchConcurrencyLimiter | undefined) ?? new SearchConcurrencyLimiter();
-    // searchLimits 与 agentRoleVisibility 都排在末尾且都是可选参数：装配代码按
-    // 「searchLimits → agentRoleVisibility」传，单测常把 searchLimits 放末位，按值类型识别即可。
-    this.searchLimits = typeof values[16] === 'function'
-      ? values[16] as () => Promise<SessionSearchRuntimeLimits>
-      : undefined;
-    this.agentRoleVisibility = values.slice(16).find(
+    // searchLimits / agentRoleVisibility / onSessionCreated 都排在末尾且都是可选参数：装配代码按
+    // 「searchLimits → agentRoleVisibility → onSessionCreated」传，单测常只传末尾若干项，
+    // 按值类型与函数元数识别即可（searchLimits 无参、onSessionCreated 收一个会话）。
+    const tail = values.slice(16);
+    this.searchLimits = tail.find(
+      (value) => typeof value === 'function' && value.length === 0,
+    ) as (() => Promise<SessionSearchRuntimeLimits>) | undefined;
+    this.onSessionCreated = tail.find(
+      (value) => typeof value === 'function' && value.length >= 1,
+    ) as ((session: Session) => void | Promise<void>) | undefined;
+    this.agentRoleVisibility = tail.find(
       (value) => value != null
         && typeof (value as { isAgentVisibleToUser?: unknown }).isAgentVisibleToUser === 'function',
     ) as SessionAgentRoleVisibility | undefined;
@@ -456,6 +471,16 @@ export class SessionService {
         await this.sessionRepo.updateById(session);
       }
       await this.mountExperienceLibrary(session);
+    }
+
+    // 多端实时同步：主会话创建成功后通知（装配层广播给该用户全部在线连接）。通知失败
+    // 只记日志，不回滚已创建的会话，也不影响创建接口返回。
+    if (session.sessionType === 'NORMAL') {
+      try {
+        await this.onSessionCreated?.(session);
+      } catch (e) {
+        console.error(`会话创建通知失败 sessionId=${session.id}`, e);
+      }
     }
 
     return session;
@@ -1442,6 +1467,7 @@ export class SessionService {
     userId: number,
     keyword: string | null | undefined,
     groupKey?: string | null,
+    status?: string | null,
   ): Promise<SessionFilterResult> {
     if (keyword == null || keyword.trim().length === 0) {
       throw new BusinessException(ErrorCode.PARAM_MISSING, '缺少搜索关键词');
@@ -1450,10 +1476,15 @@ export class SessionService {
     if (trimmed.length > SEARCH_KEYWORD_MAX_LENGTH) {
       throw new BusinessException(ErrorCode.PARAM_INVALID, `搜索关键词不能超过 ${SEARCH_KEYWORD_MAX_LENGTH} 个字符`);
     }
+    const normalizedStatus = status != null && status.trim().length > 0 ? status.trim() : null;
+    if (normalizedStatus != null && normalizedStatus !== 'ACTIVE' && normalizedStatus !== 'ARCHIVED') {
+      throw new BusinessException(ErrorCode.PARAM_INVALID, 'status 仅支持 ACTIVE 或 ARCHIVED');
+    }
     const limits = await this.getSearchLimits();
     const escapedKeyword = escapeLike(trimmed);
     const normalizedGroupKey = groupKey != null && groupKey.trim().length > 0 ? groupKey : null;
     const scoped = normalizedGroupKey != null;
+    const archivedOnly = normalizedStatus === 'ARCHIVED';
     let group: GroupFilterSql = { clauses: [], params: [] };
     if (normalizedGroupKey != null) {
       try {
@@ -1465,6 +1496,11 @@ export class SessionService {
     // 列表一行代表一个主会话：边路 / 子代理会话不参与（边路消息仍可经搜索面板搜到）
     const scopeClauses: string[] = ['user_id = ?', "session_type NOT IN ('SUBAGENT','SIDE_TASK')", ...group.clauses];
     const scopeParams: unknown[] = [userId, ...group.params];
+    // 已归档视图只搜归档会话（技术方案 2026-12-26）：把状态条件下推到两条通道的范围里。
+    if (normalizedStatus != null) {
+      scopeClauses.push('status = ?');
+      scopeParams.push(normalizedStatus);
+    }
     const orderSql = 'ORDER BY last_activity_at DESC, id DESC';
     const likePattern = `%${escapedKeyword}%`;
 
@@ -1477,11 +1513,12 @@ export class SessionService {
     const matches = new Map<number, SessionFilterMatch>();
     for (const id of titleIds) matches.set(id, { titleHit: true, snippet: null });
 
-    // 正文通道：候选 = 范围内最近活跃的主会话，全部工作区时限定在最近 maxDays 天
-    const contentWindow = scoped ? { from: null, toExclusive: null } : resolveRecentDaysWindow(limits.maxDays);
+    // 正文通道：候选 = 范围内最近活跃的主会话，全部工作区时限定在最近 maxDays 天；
+    // 限定已归档时不设时间窗，否则老归档任务的正文永远搜不到
+    const contentWindow = scoped || archivedOnly ? { from: null, toExclusive: null } : resolveRecentDaysWindow(limits.maxDays);
     const candidateClauses = [...scopeClauses];
     const candidateParams = [...scopeParams];
-    if (!scoped) {
+    if (!scoped && !archivedOnly) {
       candidateClauses.push('last_activity_at >= ?', 'last_activity_at < ?');
       candidateParams.push(contentWindow.from, contentWindow.toExclusive);
     }

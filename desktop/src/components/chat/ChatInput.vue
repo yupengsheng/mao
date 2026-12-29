@@ -782,7 +782,11 @@ function restoreDraft(key?: string | null) {
   try {
     const d = key ? draftStore.getDraft(key) : undefined
     if (d) {
-      ed.commands.setContent(coerceDraftHtml(d.html || '', d.text || ''))
+      // 必须 preserveWhitespace: 'full'：HTML 解析默认吞掉段尾空格，而文件/指令 chip 插入后自动补一个空格，
+      // 段尾空格丢失会让恢复出的文本与发送时原文差一个空格 —— 发送收尾 clearInputIfUnedited 按「逐字相等」
+      // 判断输入是否被改过，首次发送切键（占位键 → side:真实id）触发的 restoreDraft 就会被误判为已编辑而
+      // 拒绝清空输入框（2026-12-26「消息发出去了输入框没清空」）。
+      ed.commands.setContent(coerceDraftHtml(d.html || '', d.text || ''), { parseOptions: { preserveWhitespace: 'full' } })
       editorContent.value = d.text
       // 浅拷贝隔离 store 快照：移除待发文件时的 splice/revoke 不影响草稿槽位
       pendingFiles.value = d.files.map((item) => ({ ...item }))

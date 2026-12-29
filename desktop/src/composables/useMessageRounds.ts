@@ -60,6 +60,25 @@ function mergeAdjacentToolMessages(
     }
 
     const existingIds = new Set((previous.toolCalls || []).map(toolCall => toolCall.id))
+    // 同一次调用可能在 REST 快照与实时气泡里各有一份：两段式落库事务①在工具执行前就落了
+    // ASSISTANT 行（尚无 TOOL 结果），历史映射把无结果调用默认标成 success——刷新后正在执行的
+    // 工具会一直显示绿勾。快照没有结果时以实时气泡（订阅重放 / tool_call_result 回填）的状态为准。
+    const liveById = new Map((message.toolCalls || []).map(toolCall => [toolCall.id, toolCall]))
+    previous.toolCalls = (previous.toolCalls || []).map((toolCall) => {
+      const live = liveById.get(toolCall.id)
+      if (toolCall.result != null || !live) return toolCall
+      const liveRunning = live.status === 'running' || live.status === 'pending'
+      if (live.result == null && !liveRunning) return toolCall
+      return {
+        ...toolCall,
+        status: live.status,
+        result: live.result,
+        summary: live.summary ?? toolCall.summary,
+        startedAtMs: live.startedAtMs,
+        argsStreaming: live.argsStreaming,
+        argumentsText: live.argumentsText,
+      }
+    })
     const appendedToolCalls = (message.toolCalls || []).filter(toolCall => !existingIds.has(toolCall.id))
     previous.toolCalls = [...(previous.toolCalls || []), ...appendedToolCalls]
     previous.segments = [
@@ -275,6 +294,7 @@ export function useMessageRounds(
   messages: Ref<ChatMessage[]>,
   sending: Ref<boolean>,
   preserveMessageIds?: Ref<ReadonlySet<string>>,
+  liveTriggerSource?: Ref<SubagentResultWakeupTrigger | null>,
 ) {
   const roundsExpanded = ref<Record<string, boolean>>({})
 
@@ -349,6 +369,14 @@ export function useMessageRounds(
     // 不能因此把已经写完的主代理过程继续平铺，直到子代理也结束。
     // 本地 msg_<时间戳>_assistant 或答复之后又起了新的流式气泡，仍按执行中展示。
     if (last.finalReply && isPersistedId(last.finalReply.id) && !roundHasLiveMessage(last)) return null
+    // 执行期 live 唤醒 trigger 兜底（设计 §3.2-3）：round 自身无持久化 triggerSource（中间
+    // 工具轮不写 metadata、最终回复尚未被 REST 接管）时，用 WS 帧下发的会话级 live trigger
+    // 在 active round 上显示分隔条；buildRound 已从 reply/steps/trailing 解析出的持久化
+    // trigger 始终优先，live 仅在 round.triggerSource 为空时兜底，返回副本不污染 messageRounds。
+    const liveTrigger = liveTriggerSource?.value
+    if (!last.triggerSource && liveTrigger) {
+      return { ...last, triggerSource: liveTrigger }
+    }
     return last
   })
 

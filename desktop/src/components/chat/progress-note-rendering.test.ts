@@ -39,7 +39,7 @@ describe('执行进展播报渲染接线', () => {
 
   it('历史播报锚点作为工具消息合并边界，避免播报掉到整组工具调用之后', () => {
     expect(roundList).toContain('progressNoteAnchorIds')
-    expect(roundList).toContain('useMessageRounds(messagesRef, sendingRef, progressNoteAnchorIds)')
+    expect(roundList).toContain('useMessageRounds(messagesRef, sendingRef, progressNoteAnchorIds, liveWakeupTrigger)')
   })
 
   it('历史播报清零段落默认外边距，并复用 assistant 正文字号与行高', () => {

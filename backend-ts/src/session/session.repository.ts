@@ -133,6 +133,14 @@ export interface FocusCandidateRow {
   lastActivityAt: string | null;
   updatedAt: string | null;
   createdAt: string | null;
+  /** 调度快照只读拼装所需的行字段（与 Session 整行同列名，toCamel 后同名）。 */
+  taskEpoch?: number | null;
+  activeRunId?: string | null;
+  dispatchPaused?: number | null;
+  dispatchRevision?: number | null;
+  dispatchKind?: string | null;
+  dispatchWaiting?: number | null;
+  subagentHoldReason?: string | null;
 }
 
 /** 失败会话批量恢复的候选行：会话 + 终态错误 + 最后一条 agent 场景 LLM 调用（可空）。 */
@@ -509,6 +517,18 @@ export class SessionRepository {
    * 历史 LOCAL 会话惰性认领：仅当 target_device_id 为空时写入，幂等。
    * 返回受影响行数：0 = 已被其他连接认领（调用方读回现值，不覆盖）。
    */
+  /**
+   * 设备重命名后同步该用户已绑定此设备的会话设备名快照（主会话 / 边路 / 子代理 / 已归档）：
+   * 会话详情、任务横幅、审批卡片、本地工作区聚合都从 target_device_name 取显示名。
+   */
+  async updateTargetDeviceNameByDevice(userId: number, deviceId: string, deviceName: string): Promise<number> {
+    const result = await this.db.execute(
+      'UPDATE `session` SET target_device_name = ? WHERE user_id = ? AND target_device_id = ?',
+      [deviceName, userId, deviceId],
+    );
+    return result.affectedRows ?? 0;
+  }
+
   async claimTargetDevice(id: number, deviceId: string, deviceName: string | null): Promise<number> {
     const result = await this.db.execute(
       'UPDATE `session` SET target_device_id = ?, target_device_name = ? WHERE id = ? AND target_device_id IS NULL AND deleted = 0',
@@ -673,7 +693,9 @@ export class SessionRepository {
    */
   listFocusCandidates(userId: number): Promise<FocusCandidateRow[]> {
     return this.db.query<FocusCandidateRow>(
-      `SELECT id, phase, unread, last_activity_at, updated_at, created_at
+      `SELECT id, phase, unread, last_activity_at, updated_at, created_at,
+              task_epoch, active_run_id, dispatch_paused, dispatch_revision, dispatch_kind, dispatch_waiting,
+              subagent_hold_reason
          FROM \`session\`
         WHERE user_id = ? AND status = 'ACTIVE'
           AND session_type NOT IN ('SUBAGENT', 'SIDE_TASK')

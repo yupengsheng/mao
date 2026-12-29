@@ -201,6 +201,8 @@ npm run size    # size-limit，gzip 预算 200KB
 
 产物接线：`desktop/public/embed/` 下的产物入 git，`desktop/package.json` 的 `prebuild` 只校验 `mao-chat.js` 与当前版本副本是否一致，**不会从源码隐式重建**。改动 SDK 源码后须在 `sdk/embed` 执行 `npm run build`，把 `dist/mao-chat.js` 复制为 `desktop/public/embed/mao-chat.js` 和 `desktop/public/embed/mao-chat.v{version}.js` 一并提交；桌面构建与 `scripts/deploy-desktop.sh` 只消费已提交产物。CI 会重建 SDK 并比对 sha256，源码改了但产物未提交会直接失败。历史版本副本一旦发布就不要删除，确保宿主已固定的 `mao-chat.v{version}.js` 地址持续可用。
 
+浏览器兼容：SDK 产物目标为 Chromium 61（`sdk/embed/vite.config.ts` 的 `build.target: 'chrome61'`），适用旧内网电脑上的 Chromium 61–63。`marked` 的 `\p{...}` Unicode 属性转义正则在构建期改写；`src/compat.ts` 为 `Array.prototype.at` / `Object.hasOwn` / `Promise.prototype.finally` 提供缺失兜底；`crypto.randomUUID`（`core/random-id.ts`）在旧内核用 `getRandomValues` 生成 UUID，缺少 `AbortController` 时降级为不中断请求。旧内核下浮窗交互可用，flex `gap` 与 `color-mix()` 派生的视觉细节会降级；宿主页面仍建议使用现代浏览器。
+
 上线验证与独立 MySQL 测试见仓库 [company-sso-validation.md](../../../docs/guides/company-sso-validation.md)，默认跳过的数据库测试不能算通过。
 
 设计文档：仓库 `docs/plan/2026-09-04-embed-sdk-technical-design.md`；评审记录：`docs/plan/2026-09-04-embed-sdk-review.md`。

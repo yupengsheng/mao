@@ -1,3 +1,4 @@
+import { parseLocalGroupKey } from '../../utils/cloud-project'
 import { clipByCodePoints } from '../../utils/clip'
 import { stripImageUrlLines } from '../../utils/imageUrlAnnotation'
 import { stripPromptSectionsForDisplay } from '../../utils/promptSections'
@@ -172,4 +173,35 @@ export function sessionSecondaryText(session: { title?: string; summary?: string
   const summary = (session.summary || '').trim()
   if (summary && title && summary !== title) return primary === summary ? title : summary
   return ''
+}
+
+/** 本地工作区设备名来源：会话上的绑定快照。 */
+export interface LocalGroupDeviceSource {
+  targetDeviceId?: string | null
+  targetDeviceName?: string | null
+}
+
+export interface LocalDeviceNameSource {
+  deviceId: string
+  deviceName: string
+}
+
+/**
+ * 本地工作区名称后括号里的设备名：设备 id 来自 LOCAL_DEV 分组 key（不同设备的同名路径各成一组），
+ * 优先用设备清单里的最新名称，没有时回落会话绑定快照；
+ * 绑定过设备但名称缺失时兜底「本地设备」。未绑定设备的旧分组不显示。
+ */
+export function localGroupDeviceName(
+  key: string,
+  sessions?: ReadonlyArray<LocalGroupDeviceSource> | null,
+  devices?: ReadonlyArray<LocalDeviceNameSource> | null,
+): string | null {
+  const deviceId = parseLocalGroupKey(key)?.deviceId
+  if (!deviceId) return null
+  const bound = devices?.find((item) => item.deviceId === deviceId)
+  const snapshot = (sessions ?? []).find(
+    (session) => (session.targetDeviceId ?? '').trim() === deviceId && (session.targetDeviceName ?? '').trim().length > 0,
+  )
+  const name = (bound?.deviceName || snapshot?.targetDeviceName || '').trim()
+  return name || '本地设备'
 }

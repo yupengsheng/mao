@@ -1,7 +1,9 @@
 /**
- * 飞书 OAuth 在外部浏览器完成后，仅把 Mao 安卓壳拉回前台。
- * 登录结果由 App 内现有轮询获取，不通过深链传递认证参数。
- * 与 AndroidManifest.xml 的 mao scheme、后端飞书回调页保持一致。
+ * 飞书 OAuth 授权在外部系统浏览器完成后，回调页把 Mao 安卓壳拉回前台用的 deep link。
+ * 登录结果由 App 内登录页轮询获取，这个链接只负责把任务带回前台，不通过深链传递认证参数
+ * （MainActivity singleTask，VIEW intent 经 onNewIntent 复用现有实例）。
+ * AndroidManifest 的 intent-filter 只声明 mao scheme，任意 mao:// 路径都命中；
+ * 壳只解析 mao://tasks/{sessionId}（见 composables/useAppDeepLink.ts），mao://return 不在其中。
  */
 export const APP_RETURN_DEEP_LINK = 'mao://return'
 

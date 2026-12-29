@@ -1,14 +1,14 @@
 {
   "name": "desktop",
   "private": true,
-  "version": "1.0.62",
+  "version": "1.0.63",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "dev:electron": "concurrently \"vite --port 5201\" \"wait-on http://localhost:5201 && env -u ELECTRON_RUN_AS_NODE NODE_ENV=development electron .\"",
     "prebuild": "node scripts/verify-embed-sdk.cjs",
-    "build": "vue-tsc -b && vite build && node scripts/check-main-chunk.mjs && node scripts/check-dynamic-imports.mjs",
+    "build": "node scripts/run-parallel.cjs \"vue-tsc -b\" \"vite build\" && node scripts/check-main-chunk.mjs && node scripts/check-dynamic-imports.mjs",
     "dist": "electron-builder",
     "preview": "vite preview",
     "test:unit": "vitest run && node --test 'electron/*.test.cjs'",
@@ -43,6 +43,7 @@
     "@types/node": "^24.12.3",
     "@types/qrcode": "^1.5.6",
     "@types/turndown": "^5.0.6",
+    "@vitejs/plugin-legacy": "^8.2.7",
     "@vitejs/plugin-vue": "^6.0.6",
     "@vue/tsconfig": "^0.9.1",
     "@vueuse/core": "^14.3.0",
@@ -50,9 +51,11 @@
     "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^6.0.0",
+    "abortcontroller-polyfill": "^1.7.8",
     "ali-oss": "^6.23.0",
     "axios": "^1.16.1",
     "concurrently": "^9.2.1",
+    "core-js": "^3.52.0",
     "electron": "^28.3.3",
     "electron-builder": "^26.8.1",
     "electron-rebuild": "^3.2.9",
@@ -62,8 +65,11 @@
     "monaco-editor": "^0.55.1",
     "pinia": "^3.0.4",
     "qrcode": "^1.5.4",
+    "regexpu-core": "^6.6.0",
+    "resize-observer-polyfill": "^1.5.1",
+    "terser": "^5.51.4",
     "typescript": "~6.0.2",
-    "vite": "^8.0.12",
+    "vite": "^8.4.6",
     "vitest": "^4.1.10",
     "vue": "^3.5.34",
     "vue-draggable-plus": "^0.6.1",
@@ -93,6 +99,14 @@
       "en-US",
       "zh_CN",
       "zh_TW"
+    ],
+    "protocols": [
+      {
+        "name": "Mao",
+        "schemes": [
+          "mao"
+        ]
+      }
     ],
     "mac": {
       "icon": "public/AppIcon.icns",

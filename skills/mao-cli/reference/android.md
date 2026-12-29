@@ -30,6 +30,12 @@ App 内点击 http/https/mailto 链接（助手回复、文件预览、下载对
 
 原因：WebView 未开启多窗口，页面里 `target="_blank"` 的 `window.open` 必然失败，不接管时点击无任何反应。工作区内文件相对链接、锚点跳转不受影响。若设备上没有可处理该链接的应用会给出提示。新增外链协议需同步 `OpenUrlPlugin.openUrl` 的白名单与前端 `EXTERNAL_PROTOCOL_RE`。
 
+## 打开指定会话（mao://tasks/{id}，2026-12-27 起，需新 APK）
+
+`mao://tasks/{会话id}` 把 App 带到前台并打开该会话：原生 `AppDeepLink` 插件解析后通知前端，需配合新版前端；旧前端或旧 APK 下点击只回到前台，不报错。App 未运行时由链接冷启动，首屏加载完成后自动进入会话；未登录先进登录页，登录后进入；id 指向边路任务或子代理时进入其根主会话并打开对应 Tab。App 在后台且连接已超时断开时，回到前台会先自愈整页刷新一次，刷新后仍进入目标会话。会话不存在、已删除或不属于当前服务器时明确提示。首启尚未配置服务器时链接不保留，配置后进首页。其余 `mao://` 链接（含 `mao://return`）不解析，只回到前台。
+
+手动验证：`adb shell am start -a android.intent.action.VIEW -d "mao://tasks/123"`。桌面客户端的同一协议见 [electron.md](electron.md#会话深链maotasksid2026-12-27-起需新安装包)。
+
 ## 云端终端（0.0.97 起）
 
 CLOUD 任务可用云端终端（需 `terminal:use` 权限），安卓端额外提供底部虚拟按键条（Esc / Tab / Ctrl 粘滞 / 方向键 / Ctrl+C / Ctrl+D / 粘贴），软键盘弹出时面板自动避让。属纯前端能力，随 Web 部署生效，无需打 APK。LOCAL 任务的本地终端在安卓上仍不可用。详见 [desktop.md](desktop.md#终端)。

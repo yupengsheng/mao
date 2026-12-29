@@ -18,6 +18,7 @@ const chatRoundListSrc = read('./ChatRoundList.vue')
 const chatInputSrc = read('./ChatInput.vue')
 const searchPopoverSrc = read('../search/SessionSearchPopover.vue')
 const queuePanelSrc = read('./QueuePanel.vue')
+const sessionDispatchSrc = read('../../utils/sessionDispatch.ts')
 const chatPanelSrc = read('./ChatPanel.vue')
 const runIndicatorSrc = read('./RunIndicator.vue')
 const globalStyleSrc = read('../../style.css')
@@ -97,6 +98,18 @@ describe('聊天可达性回归（键盘/焦点/命中区）', () => {
     for (const decl of ['font: inherit', 'text-align: left', 'border: 0', 'background: var(--aw-canvas-parchment)', 'padding: 6px 12px', 'cursor: pointer']) {
       expect(styleBlock, `steps-summary 样式缺少 ${decl}`).toContain(decl)
     }
+  })
+
+  it('排队区不显示暂停/失败红字提示，仍保留指定项操作', () => {
+    // 暂停横幅与失败滞留红字整体移除（2026-12-27）：排队区不再解释暂停原因，也不提示上轮失败
+    expect(queuePanelSrc).not.toContain('queue-blocked')
+    expect(queuePanelSrc).not.toContain('最早排队')
+    expect(queuePanelSrc).not.toContain('queuePauseBanner')
+    expect(sessionDispatchSrc).not.toContain('queuePauseText')
+    expect(sessionDispatchSrc).not.toContain('queuePauseBanner')
+    // 单条排队项的指定操作入口不受影响
+    expect(queuePanelSrc).toContain('title="立即发送"')
+    expect(queuePanelSrc).toContain('title="删除"')
   })
 
   it('复制按钮有可访问名称：copy-btn 开标签含动态 title（已复制分支）与 aria-label', () => {

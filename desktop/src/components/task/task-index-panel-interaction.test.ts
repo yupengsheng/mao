@@ -92,6 +92,7 @@ const store = reactive({
   isGroupLoadingMore: vi.fn(() => false),
   getSessionDispatch: vi.fn(),
   getSessionEntity: vi.fn((_id: string): any => undefined),
+  findFilterEntity: vi.fn((_id: string): any => undefined),
   updateSessionTreeSignals: vi.fn(),
   isArchiving: vi.fn(() => false),
   isDeleting: vi.fn(() => false),
