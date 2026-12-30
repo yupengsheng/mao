@@ -68,6 +68,9 @@ describe('WsClient', () => {
     expect((server.received[authIndex] as { device?: unknown }).device).toEqual({
       id: 'dev-test', name: 'Test Host', platform: 'linux',
     });
+    // 客户端能力声明（技术方案 2026-11-18 D2 / 2026-12-28 D3）：服务端按连接投递文件代理读写请求
+    expect((server.received[authIndex] as { capabilities?: string[] }).capabilities)
+      .toEqual(['file_op', 'file_op_write']);
     expect(subscribeIndex).toBeGreaterThan(authIndex);
     client.close();
   });

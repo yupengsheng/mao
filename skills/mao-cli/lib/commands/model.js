@@ -126,8 +126,8 @@ async function handle(ctx) {
           provider: getString(flags, 'provider'),
           status: getNumber(flags, 'status'),
           modelType: getString(flags, 'model-type'),
-          supportsVision: getNumber(flags, 'supports-vision'),
-          isDefault: getNumber(flags, 'is-default'),
+          supportsVision: getBool01(flags, 'supports-vision'),
+          isDefault: getBool01(flags, 'is-default'),
         }),
       });
       outputResult(result, globals);

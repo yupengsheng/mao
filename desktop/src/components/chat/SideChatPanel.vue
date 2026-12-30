@@ -105,11 +105,13 @@
       </div>
 
       <!-- 回到最新：边路消息条同样隐藏滚动条，上滑后新内容在视口外生成，用户既看不到
-           位置也收不到「有更新」提示（与主会话 ChatPanel 同款，终端面板早有同款按钮）。 -->
+           位置也收不到「有更新」提示（与主会话 ChatPanel 同款，终端面板早有同款按钮）。
+           执行中加 .is-running：外圈光环呼吸 + 箭头漂浮，提示下面仍在生成新内容。 -->
       <button
         v-if="userScrolledUp"
         type="button"
         class="scroll-bottom-btn"
+        :class="{ 'is-running': mainRunning }"
         aria-label="回到最新"
         title="回到最新"
         @click="resumeFollow"
@@ -217,7 +219,7 @@ import { useStreamWS } from '../../composables/useStreamWS'
 import { api } from '../../api'
 import { fetchSessionMessagePage } from '../../api/session-messages'
 import { cloudProjectKeyForNewTask } from '../../utils/cloud-project'
-import { mapMessagesWithFileChanges, mapCompactionEvents, mapProgressNotes } from '../../utils/chatMessage'
+import { extractPendingQuestionsFromApiMessages, mapMessagesWithFileChanges, mapCompactionEvents, mapProgressNotes } from '../../utils/chatMessage'
 import { shouldPreserveLiveStreamOnFetch } from '../../utils/preserve-live-stream'
 import { generateUUID } from '../../utils/uuid'
 import { collectLocalUnsyncedSkills } from '../../utils/localSkills'
@@ -902,6 +904,9 @@ async function fetchMessages() {
     const { data } = await fetchSessionMessagePage(sid, { roundLimit: 5 })
     if (sessionStore.historyAnchorEpochOf(sid) !== anchorEpoch) return
     const raw: Array<Record<string, unknown>> = data?.messages || []
+    for (const pendingQuestion of extractPendingQuestionsFromApiMessages(raw)) {
+      sessionStore.appendAskQuestion(sid, pendingQuestion)
+    }
     const { messages, allChanges } = mapMessagesWithFileChanges(raw)
     if (messages.length > 0) {
       // 在 REST 响应到达后判定：订阅重放的执行中工具若在请求期间写入缓存也能被认出。
@@ -1535,6 +1540,60 @@ function rollbackOptimisticMessages(cacheKey: string, optimisticUserId: string) 
 .scroll-bottom-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--aw-primary-ring);
+}
+
+/* 执行中（.is-running）：按钮外圈持续扩散一枚低透明度光环 + 箭头轻微漂浮，
+   提示「下面的内容还在不断生成」。空闲时无此 class，保持原样。
+   光环靠动画驱动 opacity，reduced-motion 关闭动画后自然不可见。 */
+.scroll-bottom-btn.is-running::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border: 1px solid var(--panel-primary-line);
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  animation: scroll-bottom-ring 2.4s ease-out infinite;
+}
+
+.scroll-bottom-btn.is-running .el-icon {
+  animation: scroll-bottom-float 2.4s ease-in-out infinite;
+}
+
+/* 悬停时停住动效，交互态稳定下来 */
+.scroll-bottom-btn.is-running:hover::after,
+.scroll-bottom-btn.is-running:hover .el-icon {
+  animation-play-state: paused;
+}
+
+/* 按下时箭头快速下沉（停掉漂浮才能让位移生效） */
+.scroll-bottom-btn:active .el-icon {
+  animation: none;
+  transform: translateY(2px);
+}
+
+@keyframes scroll-bottom-ring {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+@keyframes scroll-bottom-float {
+  0%, 100% { transform: translateY(-1px); }
+  50% { transform: translateY(1.5px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scroll-bottom-btn.is-running::after,
+  .scroll-bottom-btn.is-running .el-icon {
+    animation: none;
+  }
 }
 
 .messages {

@@ -337,7 +337,7 @@ import {
 import { buildSegmentsFromContentAndTools, extractCitationsFromMetadata, insertProgressNoteAtRound } from '../../utils/chatMessage'
 import { buildCiteMap, stripCitationMarkers } from '../../utils/citationMarkers'
 import { isAndroidCapacitor, openExternalUrl } from '../../utils/capacitor'
-import { plainTextFromRange, splitUserMessageForDisplay, summarizeQuote } from '../../utils/selection-quote'
+import { computeQuoteFloatPosition, plainTextFromRange, splitUserMessageForDisplay, summarizeQuote } from '../../utils/selection-quote'
 import type { Citation, CompactionEvent, ProgressNote } from '../../types/chat'
 import { formatDateTime } from '../../utils/datetime'
 import { copyText } from '../../utils/clipboard'
@@ -507,7 +507,8 @@ const noticeExpanded = ref(false)
 const HIDDEN_TOOL_NAMES = new Set(['todo', 'task_list', 'task_create', 'task_update', 'task_delete', 'report_issue'])
 
 const visibleToolCalls = computed(() =>
-  props.message.toolCalls?.filter(tc => !HIDDEN_TOOL_NAMES.has(tc.name)) || []
+  props.message.toolCalls?.filter(tc => !HIDDEN_TOOL_NAMES.has(tc.name)
+    && !(tc.name === 'ask_user_questions' && tc.status === 'running' && tc.result == null)) || []
 )
 
 // 会话级活动 phase：首轮 LLM 即被限流时无任何流式/思考事件，
@@ -931,13 +932,22 @@ function captureQuoteSelection() {
     hideQuoteFloat()
     return
   }
-  const text = plainTextFromRange(selection.getRangeAt(0))
+  const range = selection.getRangeAt(0)
+  const text = plainTextFromRange(range)
   if (!text) {
     hideQuoteFloat()
     return
   }
-  const rect = selection.getRangeAt(0).getBoundingClientRect()
-  quoteFloat.value = { top: Math.max(8, rect.top - 32), left: Math.max(8, rect.left), text }
+  // 拖选结束端（focus）在哪一端的判断：反向拖选时 focus 等于选区文档顺序起点
+  const focusAtStart = selection.focusNode === range.startContainer
+    && selection.focusOffset === range.startOffset
+  const pos = computeQuoteFloatPosition({
+    lineRects: range.getClientRects(),
+    boundingRect: range.getBoundingClientRect(),
+    focusAtStart,
+    viewportWidth: window.innerWidth,
+  })
+  quoteFloat.value = { top: pos.top, left: pos.left, text }
 }
 
 function applyFloatQuote() {

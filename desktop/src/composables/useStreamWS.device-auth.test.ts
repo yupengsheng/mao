@@ -109,6 +109,8 @@ describe('useStreamWS Electron auth device', () => {
     expect(auth).toMatchObject({
       client: 'electron',
       device: { id: 'dev-electron', name: 'Mac A', platform: 'darwin' },
+      // 客户端能力声明（技术方案 2026-11-18 D2）：renderer 有 file_op 执行器，并声明写操作档
+      capabilities: ['file_op', 'file_op_write', 'local_multi_session'],
     })
     // 首帧必须是 auth：设备身份在 IPC 异步返回后才发，期间不得有业务帧抢先
     expect(sockets[0].sent[0]?.type).toBe('auth')

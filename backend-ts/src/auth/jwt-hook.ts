@@ -16,6 +16,17 @@ function isOpenApiPath(rawUrl: string): boolean {
   return domainPath(rawUrl).startsWith(OPEN_API_PATH_PREFIX);
 }
 
+/** 查询串里是否带指定参数（只用于公开路径判定，值由路由自行校验）。 */
+function hasQueryParam(rawUrl: string, name: string): boolean {
+  const question = rawUrl.indexOf('?');
+  if (question < 0) return false;
+  try {
+    return new URLSearchParams(rawUrl.slice(question + 1)).has(name);
+  } catch {
+    return false;
+  }
+}
+
 export function isPublicPath(method: string, rawUrl: string): boolean {
   const path = rawUrl.split('?')[0].replace(/^\/api/, '') || '/';
   if (PUBLIC_PREFIXES.some((p) => path.startsWith(p))) {
@@ -31,6 +42,10 @@ export function isPublicPath(method: string, rawUrl: string): boolean {
   // 发送附件快照下载：凭短时票据（`ticket`）或既有 JWT（query `token`，`<img>` 带不了请求头）二选一，
   // 鉴权与属主校验都在路由内做（票据无效再回落 JWT，缺失时路由抛 1001），不在这里一刀切 401。
   if ((method === 'GET' || method === 'HEAD') && path === '/v1/files/send-download') return true;
+  // 本地上传暂存文件的凭证下载（技术方案 2026-12-28 §4.5-5）：优先用同款票据；不带票据仍要求 JWT。
+  if (method === 'GET' && path === '/v1/files/local-upload-staged' && hasQueryParam(rawUrl, 'ticket')) {
+    return true;
+  }
   return false;
 }
 

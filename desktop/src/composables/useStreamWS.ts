@@ -482,7 +482,16 @@ export function useStreamWS() {
       void getLocalDeviceInfo().then((device) => {
         // 等待期间连接可能已被更新的连接 / disconnect() 取代，或已断开
         if (socket !== ws || socket.readyState !== WebSocket.OPEN) return
-        socket.send(JSON.stringify({ type: 'auth', token, client, watchIntent: true, ...(device ? { device } : {}) }))
+        socket.send(JSON.stringify({
+          type: 'auth',
+          token,
+          client,
+          watchIntent: true,
+          ...(device ? { device } : {}),
+          // 客户端能力声明（技术方案 2026-11-18 D2）：renderer 有 file_op 执行器才声明。
+          // file_op_write 声明写操作（本地工作区写 + 上传）也由本端承接。
+          capabilities: ['file_op', 'file_op_write', 'local_multi_session'],
+        }))
       })
     }
 

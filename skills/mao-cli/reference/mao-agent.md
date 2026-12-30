@@ -276,6 +276,7 @@ emoji / CJK 按整字符删除；粘贴多行文本原样进入草稿。
 - **用户消息文件化（`dump_user_messages`）**：服务端调用该工具时委托本机写 `~/.mao/agent-cli/runtime/<sessionId>/userMessages/user-message-<消息id>.txt`（同名覆盖、按消息 id 幂等；落点固定在会话 runtime 内，无需审批），返回的绝对路径可直接用 `read_file` / `grep_search` 或 shell 读取
 - **写回保留原文件行尾**：已有文件的 CRLF / BOM 会在 `write_file` / `edit_file` 时保留（云端工具同样如此）；新建文件按模型给出的 LF 写入
 - **工作区以本地为权威**：服务端下发的 workspace 只能等于本地工作区或位于其内部，否则该次工具调用直接失败（`拒绝服务端下发的工作区 ...`）
+- **文件管理写操作（2026-12-28）**：服务端文件管理页签 / 文件树发起的写请求经 `file_op_request` 委托到本机执行（新建文件 / 文件夹、重命名、移动、复制、删除、上传；workspace 相对路径 + realpath containment 限制在会话工作区内，无工具审批；上传由本机按服务端下发的一次性票据 URL 流式拉取后原子落位）；auth 帧声明 `file_op_write` 能力，旧版收到写请求会被服务端直接提示升级
 - **shell 内不注入 token**：子进程环境只有登录 shell 的 PATH 加 `TERM=dumb` / `PS1=''`，不含 `MAO_TOKEN` / `MAO_REFRESH_TOKEN`。要在 shell 工具里调 `mao` / `mao-agent`，需先 `mao login`（读 `~/.mao/auth.json`）。这与桌面 Electron（会注入 token）是有意差异
 - **MCP**：本地 stdio 服务器启动前需过审批；子进程环境为白名单（PATH / HOME / LANG / LC_* / TERM / TMPDIR / TZ / USER / LOGNAME + Windows 若干 + 该 server 显式声明的 `env`）；stdio 传输为行分隔 JSON；单服务器连接超时 45s、工具调用 120s（HTTP transport 同样按 120s 中止）；超时或退出杀整个进程组
 - **技能同步**：技能包只能从当前 `baseUrl` 同源地址下载，跨源 `syncUrl` 会被拒绝；包内含 `../`、绝对路径或符号链接的条目会被拒绝

@@ -126,13 +126,14 @@ mao model providers
 | `--provider` | 否 | 字符串 | — | 提供商 | `provider` |
 | `--status` | 否 | 整数 | — | 状态 | `status` |
 | `--model-type` | 否 | 字符串 | — | `text` / `image` / `audio` / `decision` | `modelType` |
-| `--supports-vision` | 否 | 整数 | — | 是否支持视觉 `0/1` | `supportsVision` |
-| `--is-default` | 否 | 整数 | — | 是否默认 `0/1` | `isDefault` |
+| `--supports-vision` | 否 | `0`/`1`（可裸写） | — | 是否支持视觉（裸开关等价 `1`） | `supportsVision` |
+| `--is-default` | 否 | `0`/`1`（可裸写） | — | 是否默认（裸开关等价 `1`） | `isDefault` |
 
 `GET /models`
 
 ```bash
 mao model list --provider openai --status 1
+mao model list --supports-vision --is-default   # 裸开关等价传 1
 ```
 
 ---

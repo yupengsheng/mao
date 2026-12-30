@@ -71,6 +71,7 @@ import { api } from '../../api'
 import { fetchSessionMessagePage } from '../../api/session-messages'
 import { ElMessage } from 'element-plus'
 import {
+  extractPendingQuestionsFromApiMessages,
   mapMessagesWithFileChanges,
   mapCompactionEvents,
   mapProgressNotes,
@@ -244,6 +245,9 @@ async function fetchMessages() {
 
     const { data } = await fetchSessionMessagePage(String(props.childSessionId), { roundLimit: 50 })
     const raw: Array<Record<string, unknown>> = data?.messages || []
+    for (const pendingQuestion of extractPendingQuestionsFromApiMessages(raw)) {
+      sessionStore.appendAskQuestion(sid.value, pendingQuestion)
+    }
     const { messages, allChanges } = mapMessagesWithFileChanges(raw)
     if (messages.length === 0) return
 

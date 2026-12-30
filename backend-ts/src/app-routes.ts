@@ -168,9 +168,14 @@ import { registerAdminSessionFilesRoutes } from './session/admin-session-files.r
 import { registerTerminalRoutes } from './session/terminal.routes.js';
 import { WorkspaceWriteService } from './file/workspace-write.service.js';
 import { WorkspaceOverviewService } from './file/workspace-overview.service.js';
+import { LocalWorkspaceWriteService } from './file/local-workspace-write.service.js';
+import {
+  LOCAL_UPLOAD_TICKET_TTL_MS,
+  LocalWorkspaceUploadService,
+} from './file/local-workspace-upload.service.js';
 import { registerFileRoutes } from './file/file.routes.js';
 import type { SendFileService } from './file/send-file.service.js';
-import type { SendDownloadTicketService } from './file/send-download-ticket.service.js';
+import { SendDownloadTicketService } from './file/send-download-ticket.service.js';
 import { registerOssRoutes } from './oss/oss.routes.js';
 import { registerSkillBundleRoutes } from './skill/skill-bundle.routes.js';
 import { registerSkillRoutes } from './skill/skill.routes.js';
@@ -623,6 +628,9 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       runTraceRecordService,
       approvalRegistry,
       askUserQuestionsRegistry,
+      sendSessionMessage: (input) => wsHandler.sendSessionMessage(input),
+      answerSessionQuestion: (userId, sessionId, requestId, answers) =>
+        wsHandler.completeAskUserQuestions(sessionId, requestId, answers, userId),
       treeSignalPublisher,
       existsSessionUnderWorkspace: (userId: number, path: string) => sessionRepo.existsSessionUnderWorkspace(userId, path),
       hasDeviceConnection: deps.hasDeviceConnection,
@@ -724,11 +732,25 @@ export async function registerAllRoutes(deps: RouteDeps): Promise<void> {
       userLookup: { findById: (id: number) => userRepo.findById(id) as Promise<{ username: string } | null> },
     });
     const workspaceWrite = new WorkspaceWriteService(pathSandbox, activityService);
+    const localWorkspaceWrite = new LocalWorkspaceWriteService(remoteFileProxy, activityService);
+    const localUploadTickets = new SendDownloadTicketService(
+      `${cfg.jwt.secret}:local-upload-staged`,
+      LOCAL_UPLOAD_TICKET_TTL_MS,
+    );
+    const localWorkspaceUpload = new LocalWorkspaceUploadService(
+      remoteFileProxy,
+      activityService,
+      localUploadTickets,
+      apiPrefix,
+    );
+    void localWorkspaceUpload.sweepStale().catch(() => undefined);
     const workspaceOverviewService = new WorkspaceOverviewService(pathSandbox, sessionRepo);
     registerFileRoutes(api, {
       fileService, sessionService, sendFileService, sendDownloadTickets, workspaceBrowseService: workspaceBrowse,
       localFileFetchService: localFileFetch,
       remoteFileProxyService: remoteFileProxy,
+      localWorkspaceWriteService: localWorkspaceWrite,
+      localWorkspaceUploadService: localWorkspaceUpload,
       workspaceGitService: workspaceGit, gitCommitMessageService: gitCommitMsg,
       gitWriteOperationService: gitWrite, workspaceWriteService: workspaceWrite,
       workspaceOverviewService, pathSandbox,

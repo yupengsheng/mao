@@ -1056,6 +1056,22 @@ describe('session store 边路任务待处理计数同步', () => {
     expect(store.getSideTasks('1')[0].pendingQuestionCount).toBe(0)
   })
 
+  it('已取消/已回答的 requestId 不会被迟到的历史回填再次追加（避免提问复活）', async () => {
+    const store = useSessionStore()
+    store.updateSession('1', makeSession('1'))
+    mockGet.mockResolvedValueOnce({ data: [makeSideTask()] })
+    await store.refreshSideTasks('1')
+
+    store.appendAskQuestion('11', { requestId: 'r1', questions: [] })
+    expect(store.getSideTasks('1')[0].pendingQuestionCount).toBe(1)
+    store.removeAskQuestion('11', 'r1')
+    expect(store.getSideTasks('1')[0].pendingQuestionCount).toBe(0)
+
+    // 历史页 REST 响应拍到取消前的 pending，响应晚到后再次回填不得复活
+    store.appendAskQuestion('11', { requestId: 'r1', questions: [] })
+    expect(store.getSideTasks('1')[0].pendingQuestionCount).toBe(0)
+  })
+
   it('clearAskQuestions（执行终态/停止）归零边路 VO 计数', async () => {
     const store = useSessionStore()
     store.updateSession('1', makeSession('1'))

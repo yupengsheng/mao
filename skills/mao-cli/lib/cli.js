@@ -56,7 +56,7 @@ const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
   auth            登录 / 刷新 / 登出 / 当前用户 / 飞书登录
   agent           Agent CRUD 与经验管理
   model           模型查询与管理端配置
-  session         当前用户会话元数据（不含对话）
+  session         当前用户会话元数据、发送消息与提问回答
   task            执行任务记录、阶段、来源与执行历史（只读）
   todo            会话待办
   skill           个人技能与同步包
@@ -103,7 +103,7 @@ const GLOBAL_HELP = `mao-cli — Mao 用户端与管理后台统一 CLI
 Token 缓存: ~/.mao/auth.json
 
 明确不支持:
-  消息发送、消息队列写操作、WebSocket Agent 运行（请用 mao-agent）
+  消息队列写操作、WebSocket Agent 运行（交互式流式对话请用 mao-agent；session send/answer 支持异步发送与提问回答）
 
 兼容别名:
   mao-user / mao-user-cli / mao-admin / mao-admin-cli 指向同一二进制。

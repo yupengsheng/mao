@@ -7,7 +7,7 @@ import type { SessionService } from './session.service.js';
 import type { AgentLookup, AgentRef, AskUserQuestionsRegistry, LlmModelLookup, Session, UserLookup } from './types.js';
 import { emptyQuestionRegistry } from './types.js';
 import { compactAdminTranscript } from './admin-message-compact.js';
-import { toAdminSessionVO, toInFlightToolCallsMessageVOs, toMessageVOList, toPendingAskUserQuestionsMessageVOs } from './session-vo.js';
+import { applyPendingAskUserQuestionsToMessageVOs, toAdminSessionVO, toInFlightToolCallsMessageVOs, toMessageVOList } from './session-vo.js';
 import type { InFlightToolRegistry } from '../harness/core/in-flight-tool-registry.js';
 import type {
   FailedSessionRecoveryPreview,
@@ -190,11 +190,13 @@ export function registerAdminSessionRoutes(app: FastifyInstance, deps: AdminSess
       : await sessionService.getFileChangesByMessageIds(id, messageIds);
     const messages = compact ? compactAdminTranscript(page.messages) : page.messages;
     const vos = toMessageVOList(messages, changesByMsg);
-    // 等待回复中的 ask_user_questions 与正在执行的工具调用都尚未随整轮落库，
-    // 从内存注册表补进行中卡片（仅最新一页）
+    // 待答 ask_user_questions 在最新页优先标注/补齐；in-flight 补丁排除 ask（已在
+    // 事务①行或 pending 合成消息中体现），避免等待提问时同一卡片重复出现。
     if (beforeMessageId == null) {
-      vos.push(...toPendingAskUserQuestionsMessageVOs(questionRegistry.getPendingForSession(id)));
-      vos.push(...toInFlightToolCallsMessageVOs(deps.inFlightToolRegistry?.listForSession(id) ?? []));
+      applyPendingAskUserQuestionsToMessageVOs(vos, questionRegistry.getPendingForSession(id));
+      const inFlight = (deps.inFlightToolRegistry?.listForSession(id) ?? [])
+        .filter((call) => call.name !== 'ask_user_questions');
+      vos.push(...toInFlightToolCallsMessageVOs(inFlight));
     }
     return sendOk(reply, {
       messages: vos,

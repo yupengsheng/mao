@@ -1,5 +1,5 @@
 <template>
-  <div class="tool-call-card" :class="[`status-${toolCall.status}`, { standalone }]">
+  <div v-if="!isWaitingAsk" class="tool-call-card" :class="[`status-${toolCall.status}`, { standalone }]">
     <div class="tool-header" @click="toggleExpand">
       <div class="tool-info">
         <!-- 工具类型图标：仅在单独渲染（无组头）时挂，充当组壳的一部分。组内每行都挂会与
@@ -299,6 +299,13 @@ const props = withDefaults(defineProps<{
   hideProcess: false,
   standalone: false,
 })
+
+/** 等待用户回答的 ask_user_questions 由 QuestionPanel 统一承接，不再画常规工具卡。 */
+const isWaitingAsk = computed(() =>
+  props.toolCall.name === 'ask_user_questions'
+  && props.toolCall.status === 'running'
+  && props.toolCall.result == null
+)
 
 const sessionStore = useSessionStore()
 const openSubagent = inject<(payload: { childSessionId: number; title?: string }) => void>('openSubagent', () => {})

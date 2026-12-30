@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import type { WsEvent } from './event-types';
 import { resolveDeviceIdentity, type DeviceIdentity } from '../local/device-identity';
+import { FILE_OP_CAPABILITIES } from '../local/file-ops';
 import {
   WS_CLIENT_TYPE,
   WS_HEARTBEAT_INTERVAL_MS,
@@ -19,6 +20,11 @@ export interface WsClientOptions {
   client?: string;
   /** 本机设备身份解析（默认读 ~/.mao/agent-cli/device.json）；测试可注入避免落盘 */
   getDevice?: () => DeviceIdentity;
+  /**
+   * auth 能力声明。缺省 `['file_op', 'file_op_write']`（附着 CLI）。
+   * daemon 另加 `local_multi_session`（技术方案 2026-12-23 D13）。
+   */
+  capabilities?: string[];
   heartbeatIntervalMs?: number;
   silenceTimeoutMs?: number;
   reconnectInitialMs?: number;
@@ -239,7 +245,12 @@ export class WsClient {
         this.lastServerMessageAt = Date.now();
         // 鉴权首帧：token 不进握手 URL，连接后第一条消息必须先于任何业务帧（subscribe 等）。
         // 携带本机设备身份：服务端按设备定向投递 LOCAL 工具请求。
-        this.send({ type: 'auth', token, client, device: this.opts.getDevice?.() ?? resolveDeviceIdentity() });
+        // 能力声明（技术方案 2026-11-18 D2 / 2026-12-28 D3）：服务端按连接能力分层投递文件代理等请求。
+        this.send({
+          type: 'auth', token, client,
+          device: this.opts.getDevice?.() ?? resolveDeviceIdentity(),
+          capabilities: this.opts.capabilities ?? FILE_OP_CAPABILITIES,
+        });
         this.startHeartbeat();
         for (const sid of this.subscribed) {
           this.send({ type: 'subscribe', sessionId: sid });

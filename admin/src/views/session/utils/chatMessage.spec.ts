@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractToolPreviewFromMetadata, mapApiMessagesToChat } from './chatMessage'
+import { extractToolPreviewFromMetadata, mapApiMessagesToChat, normalizeApiToolCall } from './chatMessage'
 
 describe('extractToolPreviewFromMetadata', () => {
   it('keeps inline base64 for legacy / export payloads', () => {
@@ -98,5 +98,19 @@ describe('mapApiMessagesToChat 附件定位', () => {
 
     expect(messages[0].toolCalls?.[0].preview?.data_uri).toBe('data:image/png;base64,AAA')
     expect(messages[0].toolCalls?.[0].preview?.sessionId).toBeUndefined()
+  })
+})
+
+describe('normalizeApiToolCall function 形态 status', () => {
+  it('读取条目自身 status，保留 OpenAI function 参数解析', () => {
+    const call = normalizeApiToolCall({
+      id: 'call_1',
+      status: 'running',
+      summary: '向用户提问（等待回复，1 个问题）',
+      function: { name: 'ask_user_questions', arguments: '{"questions":[{"id":"q1"}]}' }
+    })
+    expect(call.status).toBe('running')
+    expect(call.summary).toContain('向用户提问')
+    expect(call.input).toEqual({ questions: [{ id: 'q1' }] })
   })
 })

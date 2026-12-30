@@ -3,6 +3,7 @@ import { AskUserQuestionsRegistry } from './ask-user-questions-registry.js';
 import { DangerAssessor } from './danger-assessor.js';
 import { ToolDispatcher, IllegalArgumentException, type InboxRecorder } from './tool-dispatcher.js';
 import { ToolRegistry } from './tool-registry.js';
+import { ToolCallContext } from './tool-call-context.js';
 import type { Tool } from './tool.js';
 import type { LocalToolExecutor } from '../local/local-tool-executor.js';
 import type { LocalToolSessionRegistry } from '../local/local-tool-session-registry.js';
@@ -135,11 +136,11 @@ describe('ToolDispatcher', () => {
     streamingWsRegistry.hasConnection.mockReturnValue(true);
     askUserQuestionsRegistry.register.mockReturnValue('req-1');
     askUserQuestionsRegistry.waitForAnswer.mockResolvedValue({ answered: false, resultJson: '{"error":"timeout"}' });
-    const result = await dispatcher.dispatch(
+    const result = await ToolCallContext.run('call-ask-1', () => dispatcher.dispatch(
       'ask_user_questions',
       '{"questions":[{"id":"q1"}],"metadata":{"source":"test"}}',
       'CLOUD', 7, 'workspace',
-    );
+    ));
     expect(result).toContain('timeout');
     expect(streamingWsRegistry.send).toHaveBeenCalledTimes(2);
     expect(askUserQuestionsRegistry.waitForAnswer).toHaveBeenCalledWith(7, 'req-1');
@@ -147,6 +148,7 @@ describe('ToolDispatcher', () => {
       7,
       expect.arrayContaining([expect.objectContaining({ id: 'q1' })]),
       expect.objectContaining({ source: 'test' }),
+      'call-ask-1',
     );
   });
 

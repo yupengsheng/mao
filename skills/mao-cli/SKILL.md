@@ -1,6 +1,6 @@
 ---
 name: mao-cli
-description: Mao 产品知识库与代理入口：项目说明、安装部署配置、管理后台/桌面/Electron/安卓/iOS/mao-agent 全端手册与排障，以及统一 REST CLI（原 mao-user-cli + mao-admin-cli）。不覆盖消息发送与 WebSocket Agent 运行。
+description: Mao 产品知识库与代理入口：项目说明、安装部署配置、管理后台/桌面/Electron/安卓/iOS/mao-agent 全端手册与排障，以及统一 REST CLI（原 mao-user-cli + mao-admin-cli，支持异步会话发送与提问回答）；不覆盖消息队列写操作与 WebSocket Agent 运行。
 ---
 
 # mao-cli
@@ -55,7 +55,7 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 
 ## REST CLI 何时使用
 
-- 登录并缓存 JWT；查询/配置用户、角色、Agent、模型（含价格）、Skill、会话元数据、文件诊断、定时任务、微信、MCP、审计等
+- 登录并缓存 JWT；查询/配置用户、角色、Agent、模型（含价格）、Skill、会话元数据与异步消息发送/提问回答、文件诊断、定时任务、微信、MCP、审计等
 - 管理开放接口：API Token、入站 Webhook 触发器、出站事件订阅的 CRUD（见 [reference/open-api.md](reference/open-api.md)）
 - 管理信号哨兵：定时探测外部接口、变化触发 Agent 的 CRUD / 启停 / 轮询记录 / 试运行，以及管理端只读清单 `admin-list`（需 `signal:read`，见 [reference/signal-watcher.md](reference/signal-watcher.md)）
 - 管理工具审批规则：本人规则增删改查、启停、会话级规则提升，以及管理端只读清单（见 [reference/approval-rule.md](reference/approval-rule.md)）
@@ -69,13 +69,14 @@ Mao 的**产品文档唯一正文**（可独立分发）+ **REST 操作 CLI**。
 
 ## REST CLI 何时不要使用
 
-- **不要**发送对话、写入消息队列、连接 WebSocket 跑 Agent → 用 `mao-agent`（见 [reference/mao-agent.md](reference/mao-agent.md)）
+- 交互式流式对话用 `mao-agent`（见 [reference/mao-agent.md](reference/mao-agent.md)）；`mao session send/answer` 支持异步发送与提问回答，CLI 不维护长连接
+- **不要**写入消息队列（如入站排队取消）、连接 WebSocket 跑 Agent → 交互式对话用 `mao-agent`
 - 未登录且未提供 `--token` / `MAO_TOKEN` 时不要调需鉴权接口
 - 用户端与管理端同一 JWT；管理接口成败取决于账号权限
 
 ## 尚未覆盖的 REST 能力（明确不做 / 待补）
 
-- 对话消息发送、消息队列写操作、WebSocket 流式会话
+- 消息队列写操作、WebSocket 流式会话（`mao session send/answer` 已覆盖异步文本发送与待答问题回答，不做审批投票）
 - `/v1/statistics/*` 用量统计（管理后台 UI 可用）
 - 开放 API / Webhook 直接触发运行（`open` 已覆盖 mao_ Token 触发，预算判定同样作用于这两类来源，见 [budget.md](reference/budget.md)）
 - Agent 头像上传与设置（管理后台 UI / REST 可用，见 [reference/agent.md](reference/agent.md)）
@@ -145,7 +146,7 @@ mao auth login --username <用户名> --password <密码>
 | Agent 与经验 | [reference/agent.md](reference/agent.md) |
 | 模型查询与管理端配置 | [reference/model.md](reference/model.md) |
 | MCP 全局/用户级配置与偏好 | [reference/mcp.md](reference/mcp.md) |
-| 当前用户会话元数据 | [reference/session.md](reference/session.md) |
+| 当前用户会话元数据 / 发送消息 / 提问回答 | [reference/session.md](reference/session.md) |
 | 本人执行任务记录与执行历史 | [reference/task.md](reference/task.md) |
 | 管理端会话检索 | [reference/admin-session.md](reference/admin-session.md) |
 | 会话待办 | [reference/todo.md](reference/todo.md) |

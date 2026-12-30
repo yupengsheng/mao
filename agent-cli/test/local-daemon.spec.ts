@@ -104,9 +104,11 @@ describe('local daemon', () => {
       const auth = server.received.find((m) => (m as { type?: string }).type === 'auth') as {
         token?: string;
         device?: { id: string; name: string };
+        capabilities?: string[];
       };
       expect(auth.token).toBe('tok-1');
       expect(auth.device).toEqual({ id: 'dev-daemon', name: 'DaemonHost', platform: 'darwin' });
+      expect(auth.capabilities).toEqual(['file_op', 'file_op_write', 'local_multi_session']);
       expect(server.received.some((m) => (m as { type?: string }).type === 'subscribe')).toBe(false);
       expect(accept).not.toHaveBeenCalled();
       await waitFor(() => lines.some((line) => line.includes('已接管本机 LOCAL 执行连接')));

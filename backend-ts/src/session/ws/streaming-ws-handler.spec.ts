@@ -61,6 +61,7 @@ describe('StreamingWsHandler', () => {
     deleteMessageById: vi.fn(async () => undefined),
     claimTargetDevice: vi.fn(async () => null),
     updateLocalSkillsDir: vi.fn(),
+    markPhaseIfIn: vi.fn(async () => true),
   };
   const taskTerminalService = {
     finishExecution: vi.fn(),
@@ -122,6 +123,100 @@ describe('StreamingWsHandler', () => {
     llmModelMapper, jwtService, agentExecutor: (fn) => executor.submit(fn), mcpSyncTimeoutSeconds: 60,
     compactionSignalBus,
   } as unknown as WsHandlerDeps);
+
+  describe('REST 入口 sendSessionMessage / completeAskUserQuestions', () => {
+    it('sendSessionMessage 成功：落库 USER 消息、广播 user_message_saved、推进 RUNNING、无 WS 错误帧', async () => {
+      vi.clearAllMocks();
+      executor.tasks.length = 0;
+      sessionService.getSession.mockResolvedValueOnce({ ...session('CLOUD', 'IDLE'), id: 41 });
+      sessionService.saveMessage.mockResolvedValueOnce(message(99, 'USER'));
+      harnessService.prepareMessage.mockResolvedValueOnce('exec-rest-1');
+      const result = await handler.sendSessionMessage({
+        userId: 7, sessionId: 41, data: { content: 'hello' }, clearTodos: true,
+      });
+      expect(result).toMatchObject({ ok: true, sessionId: 41, messageId: 99, queued: false });
+      expect(sessionService.saveMessage).toHaveBeenCalled();
+      expect(sessionService.markPhaseIfIn).toHaveBeenCalledWith(41, 'RUNNING', ['IDLE']);
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({
+        type: 'user_message_saved', sessionId: 41,
+      }));
+      expect(registry.send.mock.calls.some(([, ev]) => (ev as { type?: string }).type === 'error')).toBe(false);
+    });
+
+    it('sendSessionMessage 忙且无 dispatch 队列时返回 SESSION_ALREADY_RUNNING，不广播任何错误帧', async () => {
+      vi.clearAllMocks();
+      sessionService.getSession.mockResolvedValueOnce({ ...session('CLOUD', 'RUNNING'), id: 42 });
+      const result = await handler.sendSessionMessage({
+        userId: 7, sessionId: 42, data: { content: 'hello' }, clearTodos: true,
+      });
+      expect(result).toMatchObject({ ok: false, code: 'SESSION_ALREADY_RUNNING' });
+      expect(registry.send).not.toHaveBeenCalled();
+    });
+
+    it('sendSessionMessage LOCAL 未绑定历史会话直接拒绝（即使 isConnected 为真也不放行）', async () => {
+      vi.clearAllMocks();
+      sessionService.getSession.mockResolvedValueOnce({ ...session('LOCAL', 'IDLE'), id: 45, targetDeviceId: null });
+      localToolSessionRegistry.resolveTarget.mockResolvedValueOnce({ userId: 7, deviceId: null });
+      const result = await handler.sendSessionMessage({
+        userId: 7, sessionId: 45, data: { content: 'hello' }, clearTodos: true,
+      });
+      expect(result).toMatchObject({ ok: false, code: 'PARAM_INVALID' });
+      expect((result as { message?: string }).message).toContain('未登记执行端');
+      expect(localToolSessionRegistry.isConnected).not.toHaveBeenCalled();
+      expect(registry.send).not.toHaveBeenCalled();
+    });
+
+    it('sendSessionMessage LOCAL 绑定设备离线拒绝，在线成功且省略 extra 不覆盖已有上报', async () => {
+      vi.clearAllMocks();
+      sessionService.getSession.mockResolvedValueOnce({
+        ...session('LOCAL', 'IDLE'), id: 43, targetDeviceId: 'dev-a',
+      });
+      localToolSessionRegistry.resolveTarget.mockResolvedValueOnce({ userId: 7, deviceId: 'dev-a' });
+      registry.hasDeviceConnection.mockReturnValueOnce(false);
+      const offline = await handler.sendSessionMessage({
+        userId: 7, sessionId: 43, data: { content: 'hello' }, clearTodos: true,
+      });
+      expect(offline).toMatchObject({ ok: false, code: 'PARAM_INVALID' });
+      expect((offline as { message?: string }).message).toContain('本地执行端未连接');
+      expect(localToolSessionRegistry.setTargetForSession).toHaveBeenCalledWith(43, 7, 'dev-a');
+      expect(registry.send).not.toHaveBeenCalled();
+
+      vi.clearAllMocks();
+      sessionService.getSession.mockResolvedValueOnce({
+        ...session('LOCAL', 'IDLE'), id: 44, targetDeviceId: 'dev-b',
+      });
+      localToolSessionRegistry.resolveTarget.mockResolvedValueOnce({ userId: 7, deviceId: 'dev-b' });
+      registry.hasDeviceConnection.mockReturnValueOnce(true);
+      sessionService.saveMessage.mockResolvedValueOnce(message(100, 'USER'));
+      harnessService.prepareMessage.mockResolvedValueOnce('exec-local');
+      const online = await handler.sendSessionMessage({
+        userId: 7, sessionId: 44, data: { content: 'hello' }, clearTodos: true,
+      });
+      expect(online).toMatchObject({ ok: true, sessionId: 44, messageId: 100, queued: false });
+      expect(localSkillRegistry.report).not.toHaveBeenCalled();
+      expect(localAgentsMdRegistry.report).not.toHaveBeenCalled();
+    });
+
+    it('completeAskUserQuestions 成功广播取消/状态/列表并推树信号；not_pending 静默', async () => {
+      vi.clearAllMocks();
+      askUserQuestionsRegistry.complete.mockReturnValueOnce(true);
+      const outcome = await handler.completeAskUserQuestions(46, 'q1', [{ id: 'a' }], 7);
+      expect(outcome).toBe('answered');
+      expect(askUserQuestionsRegistry.complete).toHaveBeenCalledWith(46, 'q1', JSON.stringify({ answers: [{ id: 'a' }] }));
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({
+        type: 'ask_user_questions_cancelled', sessionId: 46, data: { requestId: 'q1' },
+      }));
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({ type: 'session_status', sessionId: 46 }));
+      expect(registry.send).toHaveBeenCalledWith(7, expect.objectContaining({ type: 'session_list_update', sessionId: 46 }));
+      expect(treeSignalPublisher.publishForSession).toHaveBeenCalledWith(46);
+
+      vi.clearAllMocks();
+      askUserQuestionsRegistry.complete.mockReturnValueOnce(false);
+      expect(await handler.completeAskUserQuestions(46, 'q-missing', [], 7)).toBe('not_pending');
+      expect(registry.send).not.toHaveBeenCalled();
+      expect(treeSignalPublisher.publishForSession).not.toHaveBeenCalled();
+    });
+  });
 
 describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () => {
   it('推送完整快照；失败只记日志不外抛', async () => {
@@ -1365,25 +1460,36 @@ describe('队列刷新入口 refreshQueue（技术方案 2026-12-15 §5）', () 
     await handler.handleTextMessage(ws, JSON.stringify({
       type: 'file_op_result', sessionId: 11, requestId: 'fop-1', ok: true, data: { entries: [], truncated: false },
     }));
-    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-1', true, { entries: [], truncated: false });
+    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-1', true, { entries: [], truncated: false }, undefined);
 
     await handler.handleTextMessage(ws, JSON.stringify({
       type: 'file_op_result', sessionId: 11, requestId: 'fop-2', ok: false, error: '文件不存在',
     }));
-    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-2', false, '文件不存在');
+    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-2', false, '文件不存在', undefined);
+
+    // 写 op 失败回帧带整数 code：透传给 complete；非整数忽略
+    await handler.handleTextMessage(ws, JSON.stringify({
+      type: 'file_op_result', sessionId: 11, requestId: 'fop-code', ok: false, error: '目标已存在', code: 3045,
+    }));
+    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-code', false, '目标已存在', 3045);
+
+    await handler.handleTextMessage(ws, JSON.stringify({
+      type: 'file_op_result', sessionId: 11, requestId: 'fop-badcode', ok: false, error: 'x', code: '3045',
+    }));
+    expect(remoteFileProxyService.complete).toHaveBeenCalledWith('fop-badcode', false, 'x', undefined);
 
     // 归属校验（同 tool_result）：他人会话的回包被忽略
     await handler.handleTextMessage(ws, JSON.stringify({
       type: 'file_op_result', sessionId: 12, requestId: 'fop-3', ok: true, data: {},
     }));
-    expect(remoteFileProxyService.complete).toHaveBeenCalledTimes(2);
+    expect(remoteFileProxyService.complete).toHaveBeenCalledTimes(4);
 
     // 归属校验：连接 userId 与会话归属不符（userId=8 对 userId=7 的会话）
     registry.getUserId.mockReturnValue(8);
     await handler.handleTextMessage(ws, JSON.stringify({
       type: 'file_op_result', sessionId: 11, requestId: 'fop-4', ok: true, data: {},
     }));
-    expect(remoteFileProxyService.complete).toHaveBeenCalledTimes(2);
+    expect(remoteFileProxyService.complete).toHaveBeenCalledTimes(4);
     registry.getUserId.mockReturnValue(7);
   });
 

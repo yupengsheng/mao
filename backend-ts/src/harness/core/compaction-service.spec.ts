@@ -326,6 +326,11 @@ describe('CompactionService', () => {
     expect(instruction).toContain('摘要中不要出现「交接」「接手」「下一个 Agent」等字样');
     expect(instruction).toContain('系统会在摘要消息后自动附上被压缩原始消息的归档目录说明');
     expect(instruction).toContain('不要编造归档路径');
+    // 任务相关文档链接保留条目（2026-12-28）：避免多次压缩后忘记用户给过的飞书文档链接
+    expect(instruction).toContain('任务依赖的文档或数据源链接');
+    expect(instruction).toContain('飞书文档');
+    expect(instruction).toContain('多维表格');
+    expect(instruction).toContain('原样保留完整 URL');
     expect(instruction).toContain('task_* 待办工具');
     expect(instruction).toContain('id、content、status');
     expect(instruction).toContain('in_progress');

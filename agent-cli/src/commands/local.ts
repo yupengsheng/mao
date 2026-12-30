@@ -3,6 +3,7 @@ import type { CliConfig } from '../args';
 import type { ChatContext } from './chat';
 import { WsClient, type WsClientOptions } from '../ws/ws-client';
 import { LocalExecutor } from '../local/executor';
+import { FILE_OP_CAPABILITIES } from '../local/file-ops';
 import { ensureDefaultWorkspace } from '../local/paths';
 import { resolveDeviceIdentity, type DeviceIdentity } from '../local/device-identity';
 import { DEFAULT_REMOTE_APPROVAL_TIMEOUT_MS, type ApprovalPolicy } from '../local/approval';
@@ -106,6 +107,7 @@ export async function cmdLocal(ctx: ChatContext, hooks: DaemonHooks = {}): Promi
       ctx.logger.warn(`连不上服务器（已重试 ${n} 次）。检查网络，或 mao-agent login 后重试。`);
     },
     ...(hooks.getDevice ? { getDevice: hooks.getDevice } : {}),
+    capabilities: [...FILE_OP_CAPABILITIES, 'local_multi_session'],
   };
   const ws = hooks.createWs?.(wsOpts) ?? new WsClient(wsOpts);
   const executor = new LocalExecutor({

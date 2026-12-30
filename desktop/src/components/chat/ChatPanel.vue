@@ -73,7 +73,7 @@
           v-if="sessionId && !isNewTaskMode && executionMode === 'LOCAL'"
           :execution-mode="executionMode"
           :target-device-id="currentSession?.targetDeviceId ?? null"
-          :target-device-name="currentSession?.targetDeviceName ?? null"
+          :target-device-name="targetDeviceName"
           :target-device-online="currentSession?.targetDeviceOnline ?? null"
           :executor-client-type="currentSession?.executorClientType ?? null"
           :current-device-id="currentDeviceId"
@@ -147,11 +147,13 @@
           @locate="onRoundLocate"
         />
         <!-- 回到最新：消息列表滚动条是隐藏的，上滑后新内容在视口外产生，用户既看不到
-             滚动位置也收不到「有更新」的提示（终端面板早有同款按钮）。 -->
+             滚动位置也收不到「有更新」的提示（终端面板早有同款按钮）。
+             执行中加 .is-running：外圈光环呼吸 + 箭头漂浮，提示下面仍在生成新内容。 -->
         <button
           v-if="userScrolledUp"
           type="button"
           class="scroll-bottom-btn"
+          :class="{ 'is-running': agentRunning }"
           aria-label="回到最新"
           title="回到最新"
           @click="resumeFollow"
@@ -230,7 +232,7 @@
         :cloud-project-key="isNewTaskMode ? newTaskCloudProjectKey : cloudProjectKey"
         :project-key="currentSession?.projectKey"
         :execution-mode="isNewTaskMode ? newTaskMode : executionMode"
-        :target-device-name="isNewTaskMode ? null : (currentSession?.targetDeviceName ?? null)"
+        :target-device-name="isNewTaskMode ? null : targetDeviceName"
         :target-device-online="isNewTaskMode ? null : (currentSession?.targetDeviceOnline ?? null)"
         :model-id="isNewTaskMode ? newTaskModelId : currentSession?.modelId"
         :model-supports-vision="currentModelSupportsVision"
@@ -286,6 +288,7 @@ import { useSessionStore, type TaskPhase } from '../../stores/session'
 import { useDraftStore } from '../../stores/draft'
 import { useBrowserLiveStore } from '../../stores/browserLive'
 import { isElectronClient } from '../../utils/platform'
+import { resolveSessionTargetDeviceName } from '../../utils/cloud-project'
 import { api } from '../../api'
 import { ElMessage } from 'element-plus'
 import type { QuestionAnswer } from '../../types/chat'
@@ -563,6 +566,14 @@ watch(isNewTaskMode, (enabled) => {
 })
 
 const currentSession = computed(() => sessionStore.activeSession)
+
+/**
+ * 当前会话绑定设备的显示名（横幅 / 输入区离线提示共用）：
+ * 设备清单里的最新名称优先（重命名即时生效），会话快照兜底（刷新早期设备清单未回）。
+ */
+const targetDeviceName = computed<string | null>(() =>
+  resolveSessionTargetDeviceName(currentSession.value),
+)
 
 /** 崩溃恢复后的等待只读提示；正常进程内等待仍走 ApprovalStack / QuestionPanel。 */
 const recoveredWait = computed(() => {
@@ -1052,6 +1063,60 @@ async function handleNewTaskAgentChange(id: string | null) {
 .scroll-bottom-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--aw-primary-ring);
+}
+
+/* 执行中（.is-running）：按钮外圈持续扩散一枚低透明度光环 + 箭头轻微漂浮，
+   提示「下面的内容还在不断生成」。空闲时无此 class，保持原样。
+   光环靠动画驱动 opacity，reduced-motion 关闭动画后自然不可见。 */
+.scroll-bottom-btn.is-running::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border: 1px solid var(--panel-primary-line);
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  animation: scroll-bottom-ring 2.4s ease-out infinite;
+}
+
+.scroll-bottom-btn.is-running .el-icon {
+  animation: scroll-bottom-float 2.4s ease-in-out infinite;
+}
+
+/* 悬停时停住动效，交互态稳定下来 */
+.scroll-bottom-btn.is-running:hover::after,
+.scroll-bottom-btn.is-running:hover .el-icon {
+  animation-play-state: paused;
+}
+
+/* 按下时箭头快速下沉（停掉漂浮才能让位移生效） */
+.scroll-bottom-btn:active .el-icon {
+  animation: none;
+  transform: translateY(2px);
+}
+
+@keyframes scroll-bottom-ring {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+@keyframes scroll-bottom-float {
+  0%, 100% { transform: translateY(-1px); }
+  50% { transform: translateY(1.5px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scroll-bottom-btn.is-running::after,
+  .scroll-bottom-btn.is-running .el-icon {
+    animation: none;
+  }
 }
 
 .chat-panel {
